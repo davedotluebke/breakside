@@ -764,6 +764,30 @@ mostly earns that; the app *shell* does not. Four problems, roughly by severity:
   pages still use Google Fonts (Space Grotesk); they need the network to sign
   in anyway, so they were left.
 
+  **1h — games open offline (done 2026-12-03, same branch).** Phone test of
+  1g: the offline list (1f) showed this device's games, but tapping any of
+  them alerted "Failed to resume game: Cannot load game: Offline".
+  `loadGameFromCloud()` (`store/sync.js`) checked only the pending-sync cache,
+  which empties once a game uploads, and then the server. It now falls back to
+  the copy in the saved teams when the server can't be reached, offline or a
+  request that gets no answer. An HTTP error still throws, and online the
+  server's copy still wins. Join, Review and scrimmage Track all load through
+  it. (The stats screens do too, but offline their game lists come from
+  `listServerGames()`, which then has only unsynced games; not addressed.)
+  Pinned by two tests in
+  `tests/scenarios/13-offline-team-list.spec.ts`: rejoin a synced game offline,
+  record a point, reconnect, see it on the server; review a synced finished
+  game offline.
+
+- [ ] **Games this device never opened are invisible offline.** The offline
+      list is built from the saved teams, so a team whose games were only ever
+      viewed elsewhere shows "0 games" (CUDO Fall 2026 in the 1h phone test),
+      and events don't group (they live only on the server). Options:
+      (a) remember the last online list (metadata only, small) and draw that
+      offline, marking games not on this device; (b) also keep full copies of
+      some games automatically (in-progress, the current event's), within
+      localStorage's quota. Needs a decision.
+
   **Worth knowing about the upgrade path generally:** upgrading does *not* itself
   delete data. `forceAppUpdate()` clears Cache Storage only, and the SW's
   `activate` handler deletes stale *caches*, never localStorage. The risk is
