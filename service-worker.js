@@ -93,8 +93,11 @@ self.addEventListener('fetch', e => {
 
     // For our OWN (largely unversioned) assets, bypass the browser HTTP cache on
     // the network attempt so a redeploy is picked up immediately instead of the
-    // browser handing back a stale cached landing.css/logo/etc. Cross-origin CDN
-    // assets (Google Fonts, Supabase, Font Awesome) keep their normal caching.
+    // browser handing back a stale cached landing.css/logo/etc. Cross-origin
+    // requests keep their normal HTTP caching and are never put in this cache,
+    // which is why the app shell vendors its fonts, icons and supabase-js
+    // instead of loading them from a CDN (the landing pages still use Google
+    // Fonts, and need the network to sign in anyway).
     const networkFetch = isSameOrigin
         ? fetch(reloadRequest(e.request))
         : fetch(e.request);

@@ -13,6 +13,8 @@ Run: pytest breakside_server/test_precache_manifest.py -q
 import importlib.util
 import os
 import pathlib
+import posixpath
+import re
 
 import pytest
 
@@ -72,6 +74,47 @@ class TestTheShellIsComplete:
         never be cached for offline use."""
         urls, _ = manifest
         assert '/vendor/supabase-js.min.js' in urls
+
+    def test_index_html_loads_nothing_from_another_origin(self):
+        """The worker caches only same-origin responses (service-worker.js), so
+        anything index.html pulls from a CDN is missing offline. Google-hosted
+        Poppins fell back to the system font and cdnjs's Font Awesome turned
+        every icon-only button blank until both were vendored."""
+        html = (REPO_ROOT / 'index.html').read_text()
+        remote = re.findall(
+            r'<(?:link|script|img)\b[^>]*?\b(?:href|src)\s*=\s*["\']((?:https?:)?//[^"\']+)',
+            html)
+        assert not remote, f'index.html loads from another origin: {remote}'
+
+    def test_the_shell_stylesheets_load_nothing_from_another_origin(self, manifest):
+        """The same rule one level down: a url() or @import in a stylesheet,
+        vendor/fonts/fonts.css regenerated with Google's URLs left in, say."""
+        urls, _ = manifest
+        offenders = []
+        for u in urls:
+            if u.endswith('.css'):
+                css = (REPO_ROOT / u.lstrip('/')).read_text()
+                for ref in re.findall(r'(?:url\(\s*|@import\s+)["\']?((?:https?:)?//[^"\')\s]+)', css):
+                    offenders.append(f'{u}: {ref}')
+        assert not offenders, f'stylesheets loading from another origin: {offenders[:5]}'
+
+    def test_every_woff2_the_shell_stylesheets_name_is_precached(self, manifest):
+        """A font missing from the precache is missing offline: icons render
+        blank, text falls back. Font Awesome's CSS also names .eot/.woff/.ttf/.svg
+        copies, which browsers never request (woff2 comes first and is read by
+        every supported browser), so those are not shipped and not checked."""
+        urls, _ = manifest
+        named = set()
+        for u in urls:
+            if not u.endswith('.css'):
+                continue
+            css = (REPO_ROOT / u.lstrip('/')).read_text()
+            for ref in re.findall(r'url\(\s*["\']?([^"\')?#]+\.woff2)', css):
+                named.add(posixpath.normpath(posixpath.join(posixpath.dirname(u), ref)))
+        # The vendored Font Awesome (3 files) and Poppins / JetBrains Mono.
+        assert len(named) >= 10, f'found only {sorted(named)}; is the CSS parse broken?'
+        missing = sorted(named - set(urls))
+        assert not missing, f'fonts named by shell CSS but not precached: {missing}'
 
 
 class TestTheShellIsNotBloated:
