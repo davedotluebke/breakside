@@ -829,6 +829,13 @@ The service worker implements a network-first strategy with cache fallback:
 3. On failure (or timeout), serve from cache
 4. API calls to `api.breakside.pro` are never cached
 
+Only **same-origin** responses are ever cached, so anything the app shell loads
+from a CDN is missing offline. That is why `vendor/` holds supabase-js, Font
+Awesome and the Poppins / JetBrains Mono web fonts (`scripts/vendor-fonts.py`
+regenerates the fonts). Never add a third-party `<link>` or `<script>` to
+`index.html`, or a remote `url()` to a shell stylesheet: vendor it instead.
+`breakside_server/test_precache_manifest.py` fails on either.
+
 ---
 
 ## Backend Architecture
