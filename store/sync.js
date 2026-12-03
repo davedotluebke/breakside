@@ -1317,8 +1317,39 @@ function localGameSummary(g) {
 }
 
 /**
- * Load a game from the server and deserialize it
- * @param {string} gameId 
+ * This device's saved copy of a game: the one in its stored teams
+ * (store/storage.js), which holds every game this device recorded plus any it
+ * opened from the server, as of its last save.
+ * Returned as a fresh object built the way a server download is
+ * (serialize → deserialize), so callers can't tell the two apart.
+ * @param {string} gameId
+ * @returns {Object|null}
+ */
+function savedGameOnDevice(gameId) {
+    for (const team of teams) {
+        const game = (team.games || []).find(g => g && (g.id === gameId || g.game_id === gameId));
+        if (game) {
+            const copy = deserializeGame(serializeGame(game));
+            copy.id = gameId;
+            return copy;
+        }
+    }
+    return null;
+}
+
+/**
+ * Load a game: a copy waiting to sync, else the server's, else (only when the
+ * server can't be reached) this device's saved copy.
+ *
+ * The last step is what makes a game open offline. Pending copies leave
+ * localGames once they sync, so without it the offline team list (drawn from
+ * the saved teams, teams/teamList.js) listed games that all failed with
+ * "Cannot load game: Offline" when tapped. Online the server's copy still
+ * wins: another coach may have recorded since this device last saved, and a
+ * resumed game syncs back whole (last write wins). Offline, this device's copy
+ * is the only one there is, as it already is for a game left open when the
+ * signal drops.
+ * @param {string} gameId
  * @returns {Promise<Object>} The deserialized Game object
  */
 async function loadGameFromCloud(gameId) {
@@ -1328,7 +1359,12 @@ async function loadGameFromCloud(gameId) {
     }
 
     if (!isOnline) {
-        throw new Error('Cannot load game: Offline');
+        const saved = savedGameOnDevice(gameId);
+        if (saved) {
+            log(`📴 Offline: opening the copy of ${gameId} saved on this device`);
+            return saved;
+        }
+        throw new Error("This game isn't saved on this device, and it can't be downloaded while offline");
     }
 
     try {
@@ -1346,6 +1382,16 @@ async function loadGameFromCloud(gameId) {
         return game;
 
     } catch (error) {
+        // The browser still thought it was online but the request never got
+        // an answer (a dead-zone signal, a captive portal): same as offline.
+        // An HTTP error status is an answer, and isOfflineError leaves it alone.
+        if (isOfflineError(error)) {
+            const saved = savedGameOnDevice(gameId);
+            if (saved) {
+                log(`📴 Server unreachable: opening the copy of ${gameId} saved on this device`);
+                return saved;
+            }
+        }
         console.error(`Error loading game ${gameId}:`, error);
         throw error;
     }
