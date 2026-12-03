@@ -65,7 +65,7 @@
                 see it, and what you can do about it. It should take about two minutes to read.
             </p>
             <p>
-                <strong>Last updated: 26 Sep 2026.</strong> Breakside is beta software and
+                <strong>Last updated: 3 Dec 2026.</strong> Breakside is beta software and
                 changes often; this page describes it as of that date.
             </p>
         </div>
@@ -326,19 +326,17 @@
                             the site and holds the stored data. If your team turns on email lists, AWS's email service (SES) also receives mail sent to the team's list addresses and delivers the relayed copies; received messages are kept for 30 days for review and then deleted. Messages sent with Give Feedback also go out through SES.
                         </li>
                         <li>
-                            <strong>Google Fonts</strong> — every Breakside page, including the
-                            public game viewer, loads fonts from Google, which means Google sees the
-                            visitor's IP address and browser on each page load.
-                        </li>
-                        <li>
-                            <strong>Cloudflare (cdnjs)</strong> — the app loads its icon font from
-                            cdnjs, so Cloudflare sees the same thing on app page loads.
+                            <strong>Google Fonts</strong> — the home page (where you sign in), the
+                            team invite page, the docs and this page load fonts from Google, which means Google
+                            sees the visitor's IP address and browser on each of those page loads.
+                            The app itself, including the public game viewer, serves its own fonts
+                            and icons and sends Google nothing for them.
                         </li>
                     </ul>
                     <p>
-                        That's the full list. What Supabase, Google, OpenAI, Anthropic, Amazon and
-                        Cloudflare do with what they receive is governed by their own privacy
-                        policies, not by this one.
+                        That's the full list. What Supabase, Google, OpenAI, Anthropic and Amazon
+                        do with what they receive is governed by their own privacy policies, not
+                        by this one.
                     </p>
                 </div>
             </article>
