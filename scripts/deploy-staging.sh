@@ -45,7 +45,8 @@ echo "Deploying $DIR to s3://$BUCKET (stamp: $STAMP${LABEL:+, label: $LABEL}) ..
 # and optional deployLabel into temp copies of version.json/service-worker.js.
 # The SW cacheName gets a -stg-<stamp> suffix so every staging deploy registers
 # as an SW update (purging old CacheStorage on activate) even without a commit.
-# The working tree is left untouched.
+# The working tree is left untouched. In a shallow clone the stamp refuses
+# (the count would be far too low), so this must stay before the first upload.
 STAGED_VERSION=$(mktemp)
 STAGED_SW=$(mktemp)
 (cd "$DIR" && python3 increment-version.py stamp \

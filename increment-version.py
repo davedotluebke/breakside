@@ -150,7 +150,25 @@ def bump(level):
     print(f"Version updated: {data['version']}")
 
 
+SHALLOW_CLONE_ERROR = (
+    'error: this checkout is a shallow clone, so `git rev-list --count HEAD` '
+    'counts only the fetched commits and the build number would be wrong '
+    '(far too low).\n'
+    '       Run `git fetch --unshallow origin` first, or pass --build explicitly.')
+
+
 def deploy_build_number():
+    """`git rev-list --count HEAD`, refusing in a shallow clone.
+
+    A shallow clone (Claude Code cloud sessions start with one) counts only the
+    commits it fetched, which stamps a build number far below the real one.
+    Unshallowing is a network fetch a deploy script should not do behind the
+    operator's back, so stop and say how instead.
+    """
+    shallow = subprocess.check_output(
+        ['git', 'rev-parse', '--is-shallow-repository'], text=True).strip()
+    if shallow == 'true':
+        sys.exit(SHALLOW_CLONE_ERROR)
     return subprocess.check_output(
         ['git', 'rev-list', '--count', 'HEAD'], text=True).strip()
 
@@ -208,7 +226,8 @@ def main():
         sub.add_parser(level, help=f'bump the {level} component of the committed version string')
     p_stamp = sub.add_parser('stamp', help='stamp the deploy-time build number (deploy scripts only)')
     p_stamp.add_argument('--build',
-                         help='override the build number (default: git rev-list --count HEAD)')
+                         help='override the build number (default: git rev-list '
+                              '--count HEAD; refused in a shallow clone)')
     p_stamp.add_argument('--deploy-stamp', help='deployStamp value written into version.json')
     p_stamp.add_argument('--deploy-label', help='deployLabel value written into version.json')
     p_stamp.add_argument('--cache-suffix',

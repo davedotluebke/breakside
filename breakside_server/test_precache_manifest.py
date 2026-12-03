@@ -13,6 +13,8 @@ Run: pytest breakside_server/test_precache_manifest.py -q
 import importlib.util
 import os
 import pathlib
+import shutil
+import subprocess
 
 import pytest
 
@@ -140,3 +142,70 @@ class TestStamping:
         manifest it would rot immediately and mislead local reads."""
         sw = (REPO_ROOT / 'service-worker.js').read_text()
         assert 'const PRECACHE_URLS = [];' in sw
+
+
+def _git(*args, cwd):
+    subprocess.run(['git', *args], cwd=cwd, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+@pytest.fixture
+def shallow_clone(tmp_path, monkeypatch):
+    """A three-commit repo and a depth-1 clone of it, cwd set to the clone.
+
+    Hermetic: the developer's global git config (commit signing, hooks) must
+    not reach these throwaway commits.
+    """
+    if shutil.which('git') is None:
+        pytest.skip('git not installed')
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', os.devnull)
+    monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
+    for who in ('AUTHOR', 'COMMITTER'):
+        monkeypatch.setenv(f'GIT_{who}_NAME', 'Test')
+        monkeypatch.setenv(f'GIT_{who}_EMAIL', 'test@example.invalid')
+
+    upstream = tmp_path / 'upstream'
+    upstream.mkdir()
+    _git('init', '-q', cwd=upstream)
+    for i in range(3):
+        _git('commit', '-q', '--allow-empty', '-m', f'c{i}', cwd=upstream)
+
+    clone = tmp_path / 'clone'
+    # file:// so --depth is honoured; a plain local path ignores it.
+    _git('clone', '-q', '--depth', '1', upstream.as_uri(), str(clone), cwd=tmp_path)
+    monkeypatch.chdir(clone)
+    return clone
+
+
+class TestShallowCloneBuildNumber:
+    """A shallow clone's `git rev-list --count HEAD` counts only the fetched
+    commits, so a staging deploy from a cloud session once went out with a
+    build number in the tens instead of the real count."""
+
+    def test_refuses_in_a_shallow_clone(self, iv, shallow_clone):
+        with pytest.raises(SystemExit) as exc:
+            iv.deploy_build_number()
+        message = str(exc.value.code)
+        assert 'shallow clone' in message
+        assert 'git fetch --unshallow origin' in message
+        assert '--build' in message
+
+    def test_stamp_refuses_before_writing_anything(self, iv, shallow_clone, tmp_path):
+        """deploy-staging.sh relies on this aborting before any upload."""
+        out_sw = tmp_path / 'sw.js'
+        out_version = tmp_path / 'version.json'
+        args = type('A', (), {
+            'build': None, 'deploy_stamp': None, 'deploy_label': None,
+            'cache_suffix': None, 'out_version': str(out_version),
+            'out_sw': str(out_sw),
+        })()
+        with pytest.raises(SystemExit) as exc:
+            iv.stamp(args)
+        assert 'git fetch --unshallow origin' in str(exc.value.code)
+        assert not out_sw.exists() and not out_version.exists()
+
+    def test_counts_the_full_history_once_unshallowed(self, iv, shallow_clone):
+        """The fix the error message suggests works, and a full clone gets the
+        same plain commit count it always did."""
+        _git('fetch', '-q', '--unshallow', 'origin', cwd=shallow_clone)
+        assert iv.deploy_build_number() == '3'
