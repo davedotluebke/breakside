@@ -77,6 +77,11 @@ async def sync_game(
     if "team" not in game_data or "opponent" not in game_data:
         raise HTTPException(status_code=400, detail="Invalid game data: missing team or opponent")
 
+    # A device's base belongs in the X-Base-Play header, never in the stored
+    # game: a copy pulled later would carry a token that no longer describes
+    # it. Current clients strip it; this is for any that don't.
+    game_data.pop("basePlay", None)
+
     # Erasure guard. This body is a whole game document from a client that may
     # not have synced since a player was erased — its event log and roster
     # snapshot would otherwise reinstate the name, and since every sync writes

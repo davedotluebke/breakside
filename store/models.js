@@ -169,6 +169,14 @@ function Game(teamName, opponentName, startOn, teamId = null) {
     this.gameDurationMinutes = 50;  // Default game length in minutes
     this.roundEndTime = null;       // ISO timestamp override for cap (e.g., from tournament schedule)
 
+    // The server's play token for the state this copy grew from: set by a
+    // sync of this device's play or a pull it adopted, sent back on the next
+    // sync as X-Base-Play so the server can tell a continuation from a copy
+    // that diverged (ARCHITECTURE.md § Diverged game copies). Saved with the
+    // copy in teamsData but never part of the synced game document. Null:
+    // unknown (last write wins).
+    this.basePlay = null;
+
     // Game info (store/gameInfo.js): optional facts a coach may fill in on
     // the Game Settings screen. All null until then; a blank one is shown
     // nowhere. Published to share viewers (breakside_server/routers/shares.py).

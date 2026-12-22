@@ -85,6 +85,7 @@ import './store/pointTimerNormalizer.js';
 import './store/gameInfo.js';
 import './store/localTeamView.js';
 import './store/teamListPrefs.js';
+import './store/syncConflicts.js';
 import './store/roles.js';
 import './utils/helpers.js';
 import './utils/changeStamp.js';

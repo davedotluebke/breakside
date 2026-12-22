@@ -27,6 +27,7 @@ import { isAllowedApiBase } from '../utils/apiOrigin.js';
 import {
     purgePlayerFromQueue, purgeTeamFromQueue, dropFromEntityMap, purgeDeadLetter,
 } from './erasureCleanup.js';
+import { recordSyncConflict, conflictMessage } from './syncConflicts.js';
 
 // =============================================================================
 // Configuration
@@ -467,14 +468,18 @@ async function processSyncQueue() {
 async function syncQueueItem(item) {
     const { type, action, id, data } = item;
     
-    // Strip _localOnly flag before sending to server (it's client-side only)
+    // Strip _localOnly flag before sending to server (it's client-side only),
+    // and a game's basePlay, which travels as a header (see below).
     let cleanData = data;
+    let basePlay = null;
     if (data && typeof data === 'object') {
         cleanData = { ...data };
         delete cleanData._localOnly;
+        basePlay = cleanData.basePlay || null;
+        delete cleanData.basePlay;
     }
     
-    let url, method, body;
+    let url, method, body, headers;
     
     switch (type) {
         case 'player':
@@ -519,6 +524,10 @@ async function syncQueueItem(item) {
                 url = `${API_BASE_URL}/api/games/${id}/sync`;
                 method = 'POST';
                 body = JSON.stringify(cleanData);
+                // The server state this copy grew from: lets the server tell
+                // a continuation from a diverged copy (ARCHITECTURE.md
+                // § Diverged game copies). None: last write wins, as before.
+                if (basePlay) headers = { 'X-Base-Play': basePlay };
             } else if (action === 'delete') {
                 url = `${API_BASE_URL}/api/games/${id}`;
                 method = 'DELETE';
@@ -551,7 +560,8 @@ async function syncQueueItem(item) {
     
     const response = await authFetch(url, {
         method: method,
-        body: body
+        body: body,
+        ...(headers ? { headers } : {}),
     });
     
     if (!response.ok) {
@@ -561,8 +571,93 @@ async function syncQueueItem(item) {
     
     const result = await response.json();
     log(`✅ Synced ${type} ${id}:`, result);
+
+    if (type === 'game' && method === 'POST' && result) {
+        await afterGameSync(id, cleanData, result);
+    }
     
     return result;
+}
+
+/**
+ * Act on what a game sync's response says about divergence
+ * (breakside_server/storage/game_conflict.py):
+ *
+ *   play      this device's play was stored: it is the new base.
+ *   kept      'server': another device's copy recorded more recently and was
+ *             kept, so this device takes it over (adoptServerCopyOfGame)
+ *             before anything else of this game is synced from the old copy.
+ *   conflict  the losing copy held play of its own and was backed up on the
+ *             server: tell the coach, and remember it.
+ *
+ * Never throws: the sync itself succeeded, and a failure here must not put
+ * the item back in the queue.
+ */
+async function afterGameSync(gameId, sent, result) {
+    try {
+        if (result.play) setBaseOnDevice(gameId, result.play);
+        if (result.kept === 'server') await adoptServerCopyOfGame(gameId);
+        if (result.conflict) {
+            const detail = {
+                gameId, kept: result.conflict.kept, backup: result.conflict.backup || null,
+                team: sent && sent.team, opponent: sent && sent.opponent,
+            };
+            recordSyncConflict(detail);
+            log(`⚠️ Sync conflict on ${gameId}: kept the ${detail.kept === 'incoming' ? "device's" : "server's"} copy; backup ${detail.backup}`);
+            showControllerToast(conflictMessage(detail), 'warning', 12000);
+            document.dispatchEvent(new CustomEvent('breakside:sync-conflict', { detail }));
+        }
+    } catch (error) {
+        console.error(`Handling the sync result for ${gameId} failed:`, error);
+    }
+}
+
+/**
+ * Replace this device's copy of a game with the server's, after the server
+ * kept its own copy over one this device sent. The game on screen is
+ * refreshed in place (and the screen told: `breakside:game-replaced`); a
+ * saved copy elsewhere is swapped. Only then does the base move to the
+ * server's play: until it has, a sync from the old copy still reads as
+ * diverged, so nothing the coach records in the meantime is lost.
+ * @returns {Promise<boolean>} whether a copy was replaced
+ */
+async function adoptServerCopyOfGame(gameId) {
+    const onScreen = typeof currentGame === 'function' ? currentGame() : null;
+    if (onScreen && onScreen.id === gameId) {
+        const result = await refreshGameStateFromCloud(gameId);   // sets the base
+        if (!result.refreshed) return false;
+        saveAllTeamsData({ syncCurrentGame: false });
+        document.dispatchEvent(new CustomEvent('breakside:game-replaced', { detail: { gameId } }));
+        return true;
+    }
+
+    const isThis = g => g && (g.id === gameId || g.game_id === gameId);   // as savedGameOnDevice
+    const holders = teams.filter(team => (team.games || []).some(isThis));
+    if (holders.length === 0) return false;   // nothing saved here to replace
+    const response = await authFetch(`${API_BASE_URL}/api/games/${gameId}`);
+    if (!response.ok) return false;
+    const play = response.headers.get('X-Game-Play');
+    const fresh = deserializeGame(await response.json());
+    fresh.id = gameId;
+    fresh.basePlay = play || null;
+    holders.forEach(team => {
+        team.games = team.games.map(g => (isThis(g) ? fresh : g));
+    });
+    saveAllTeamsData({ syncCurrentGame: false });   // the copy and its base, together
+    log(`📥 Took over the server's copy of ${gameId}`);
+    return true;
+}
+
+/**
+ * This device's play of `gameId` was stored on the server as `play`: every
+ * copy of the game held in memory grew from it. Saved with the copy at the
+ * next save; until then the saved copy keeps its older base, which errs
+ * toward the server checking for divergence, never away from it.
+ */
+function setBaseOnDevice(gameId, play) {
+    teams.forEach(team => (team.games || []).forEach(g => {
+        if (g && (g.id === gameId || g.game_id === gameId)) g.basePlay = play;
+    }));
 }
 
 /**
@@ -1247,6 +1342,10 @@ async function syncGameToCloud(game) {
     }
     
     const gameData = prepareGameForSync(game);
+    // The server state this snapshot grew from. Rides on the queued data (and
+    // the localGames copy, so a pending game reopened offline keeps it), and
+    // leaves as the X-Base-Play header, never in the body (syncQueueItem).
+    gameData.basePlay = game.basePlay || null;
     
     // Queue for sync
     addToSyncQueue('game', 'sync', game.id, gameData);
@@ -1330,6 +1429,7 @@ function savedGameOnDevice(gameId) {
         const game = (team.games || []).find(g => g && (g.id === gameId || g.game_id === gameId));
         if (game) {
             const copy = deserializeGame(serializeGame(game));
+            copy.basePlay = game.basePlay || null;
             copy.id = gameId;
             return copy;
         }
@@ -1345,10 +1445,14 @@ function savedGameOnDevice(gameId) {
  * localGames once they sync, so without it the offline team list (drawn from
  * the saved teams, teams/teamList.js) listed games that all failed with
  * "Cannot load game: Offline" when tapped. Online the server's copy still
- * wins: another coach may have recorded since this device last saved, and a
- * resumed game syncs back whole (last write wins). Offline, this device's copy
- * is the only one there is, as it already is for a game left open when the
- * signal drops.
+ * wins: another coach may have recorded since this device last saved. Offline,
+ * this device's copy is the only one there is, as it already is for a game
+ * left open when the signal drops; if the game moves on elsewhere meanwhile,
+ * the copies have diverged, and the sync on reconnect keeps the one with the
+ * most recent play (ARCHITECTURE.md § Diverged game copies).
+ *
+ * A copy from the server carries the play token it matches (`basePlay`): if
+ * the caller keeps it (Resume, Review), that is what its next sync grew from.
  * @param {string} gameId
  * @returns {Promise<Object>} The deserialized Game object
  */
@@ -1373,12 +1477,14 @@ async function loadGameFromCloud(gameId) {
             throw new Error(`Failed to load game: ${response.statusText}`);
         }
 
+        const play = response.headers.get('X-Game-Play');
         const gameData = await response.json();
 
         // deserializeGame comes from storage.js, which always loads before
         // this file (it also rebuilds points via deserializePointsFromServer)
         const game = deserializeGame(gameData);
         game.id = gameId;
+        game.basePlay = play || null;
         return game;
 
     } catch (error) {
@@ -1558,6 +1664,8 @@ async function refreshGameStateFromCloud(gameId) {
         // instances via the shared helper from storage.js
         if (gameData.points && Array.isArray(gameData.points)) {
             game.points = deserializePointsFromServer(gameData.points);
+            // This device's play is now the server's: so is its base.
+            game.basePlay = response.headers.get('X-Game-Play') || null;
         }
 
         // Update other game metadata

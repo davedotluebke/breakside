@@ -10,8 +10,11 @@
  * Real offline, not a mocked failure: the point is the path a coach on a field
  * actually takes.
  */
-import { test, expect, Page } from '@playwright/test';
-import { TEST_PARAMS } from '../helpers/constants';
+import { test, expect, Page, APIRequestContext } from '@playwright/test';
+import fs from 'fs';
+import path from 'path';
+import { TEST_PARAMS, BACKEND_URL } from '../helpers/constants';
+import { coachHeaders } from '../helpers/controllerApi';
 import {
   setupTeamWithPlayers, startGame, selectAllPlayers, startPoint, weScoreSkip, endGame,
   expectScore, expectFinalScore, completePullDialog,
@@ -207,6 +210,152 @@ test.describe('offline team list', () => {
     } finally {
       await context.setOffline(false);
     }
+  });
+});
+
+/**
+ * Two devices recorded into the same game without seeing each other: this one
+ * offline (the field case), another online. On reconnect the server keeps the
+ * copy with the most recent recorded play, backs the other up to the game's
+ * conflicts/ folder and says so (breakside_server/storage/game_conflict.py,
+ * store/sync.js afterGameSync). Before 2026-12 the last sync silently won.
+ *
+ * The other device is played by direct API syncs: it takes the server's copy
+ * and appends a point recorded at a chosen time, sending the play token it
+ * grew from as a device would.
+ */
+test.describe('diverged copies of a game', () => {
+  const DATA_DIR = path.resolve(__dirname, '..', 'test-data-dir');
+
+  async function startSyncedGame(page: Page, team: string) {
+    await page.goto(`/?${TEST_PARAMS}&testUserId=${COACH}`);
+    await expect(page.locator('#selectTeamScreen')).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('#splashScreen')).toHaveCount(0, { timeout: 10_000 });
+    await setupTeamWithPlayers(page, team);
+    await startGame(page, 'offense');
+    await selectAllPlayers(page);
+    await startPoint(page);
+    await weScoreSkip(page);
+    await expectScore(page, 1, 0);
+    await waitForEverythingSynced(page);
+    return page.evaluate(() => (window as any).currentGame().id as string);
+  }
+
+  /** The other device: the server's copy plus one point we score, recorded at `atMs`. */
+  async function otherDeviceScores(request: APIRequestContext, gameId: string, atMs: number) {
+    const got = await request.get(`${BACKEND_URL}/api/games/${gameId}`, { headers: coachHeaders(COACH) });
+    expect(got.ok()).toBeTruthy();
+    const base = got.headers()['x-game-play'];
+    expect(base, 'GET carries the play token').toBeTruthy();
+    const doc = await got.json();
+    const point = JSON.parse(JSON.stringify(doc.points[0]));
+    point.startTimestamp = new Date(atMs - 30_000).toISOString();
+    point.endTimestamp = new Date(atMs).toISOString();
+    point.possessions.forEach((p: any) => p.events.forEach((e: any) => { e.at = atMs; }));
+    doc.points.push(point);
+    doc.scores = { ...doc.scores, team: (doc.scores.team || 0) + 1 };
+    const res = await request.post(`${BACKEND_URL}/api/games/${gameId}/sync`, {
+      headers: { ...coachHeaders(COACH), 'X-Base-Play': base }, data: doc,
+    });
+    expect(res.ok()).toBeTruthy();
+    expect((await res.json()).kept, 'the other device continued from the current state').toBeUndefined();
+  }
+
+  async function serverGame(request: APIRequestContext, gameId: string) {
+    const r = await request.get(`${BACKEND_URL}/api/games/${gameId}`, { headers: coachHeaders(COACH) });
+    return r.json();
+  }
+
+  function conflictFiles(gameId: string) {
+    const dir = path.join(DATA_DIR, 'games', gameId, 'conflicts');
+    return fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+  }
+
+  async function lastConflict(page: Page) {
+    return page.evaluate(() => JSON.parse(localStorage.getItem('breakside_sync_conflicts') || '[]')[0] || null);
+  }
+
+  test('the offline copy recorded last is kept; the other is backed up and reported', async ({
+    page, context, request,
+  }) => {
+    const gameId = await startSyncedGame(page, `${TEAM} Diverge Kept`);
+
+    await context.setOffline(true);
+    try {
+      // Elsewhere, a point is recorded (a minute ago)...
+      await otherDeviceScores(request, gameId, Date.now() - 60_000);
+      // ...while this phone, offline, records one of its own now.
+      await selectAllPlayers(page);
+      await startPoint(page);
+      await completePullDialog(page, 'Alice', 'Good Pull');
+      await weScoreSkip(page);
+      await expectScore(page, 2, 0);
+    } finally {
+      await context.setOffline(false);
+    }
+
+    await waitForEverythingSynced(page);
+    await expect(page.locator('#toastContainer')).toContainText('also recorded on another device', { timeout: 10_000 });
+    const record = await lastConflict(page);
+    expect(record).toMatchObject({ gameId, kept: 'incoming' });
+    expect(record.backup).toMatch(/-server\.json$/);
+
+    // The phone's play is the server's now; the other device's point is in the backup.
+    const stored = await serverGame(request, gameId);
+    expect(stored.points).toHaveLength(2);
+    expect(stored.scores.team).toBe(2);
+    expect(conflictFiles(gameId)).toEqual([record.backup]);
+    const backup = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'games', gameId, 'conflicts', record.backup), 'utf8'));
+    expect(backup.points).toHaveLength(2);
+    expect(new Date(backup.points[1].endTimestamp).getTime()).toBeLessThan(new Date(stored.points[1].endTimestamp).getTime());
+    await expectScore(page, 2, 0);
+  });
+
+  test('a copy recorded more recently elsewhere wins; this phone takes it over', async ({
+    page, context, request,
+  }) => {
+    const gameId = await startSyncedGame(page, `${TEAM} Diverge Lost`);
+
+    await context.setOffline(true);
+    try {
+      // This phone, offline, records a point now (a theyScore would do as
+      // well; any play of its own)...
+      await selectAllPlayers(page);
+      await startPoint(page);
+      await completePullDialog(page, 'Alice', 'Good Pull');
+      await weScoreSkip(page);
+      await expectScore(page, 2, 0);
+      // ...and the other device records twice, the last a minute from now.
+      await otherDeviceScores(request, gameId, Date.now() + 30_000);
+      await otherDeviceScores(request, gameId, Date.now() + 60_000);
+    } finally {
+      await context.setOffline(false);
+    }
+
+    await waitForEverythingSynced(page);
+    await expect(page.locator('#toastContainer')).toContainText('recorded more recently on another device', { timeout: 10_000 });
+    const record = await lastConflict(page);
+    expect(record).toMatchObject({ gameId, kept: 'server' });
+    expect(record.backup).toMatch(/-incoming\.json$/);
+
+    // The server kept the other device's three points; the phone shows them.
+    const stored = await serverGame(request, gameId);
+    expect(stored.points).toHaveLength(3);
+    expect(stored.scores.team).toBe(3);
+    await expectScore(page, 3, 0);
+    const backup = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'games', gameId, 'conflicts', record.backup), 'utf8'));
+    expect(backup.points).toHaveLength(2);
+
+    // And the phone carries on from the server's copy: its next point is a
+    // plain continuation, no second conflict.
+    await selectAllPlayers(page);
+    await startPoint(page);
+    await completePullDialog(page, 'Alice', 'Good Pull');
+    await weScoreSkip(page);
+    await expectScore(page, 4, 0);
+    await waitForEverythingSynced(page);
+    expect((await serverGame(request, gameId)).points).toHaveLength(4);
+    expect(conflictFiles(gameId)).toHaveLength(1);
   });
 });
 

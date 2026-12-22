@@ -1928,8 +1928,8 @@ The point is privacy. A coach who wants to give a player (or a parent) their num
 
 Every sync operation sends the **complete game state**:
 
-- Average game size: ~6 KB (compresses to ~1.2 KB)
-- Sync time: ~25-50ms
+- Game size grows with play-by-play, not with anything else. Measured 2026-12-22 by serializing synthetic 28-point games with the app's own `serializeGame` (25-player roster): Simple mode (points only) ~15 K characters, ~1.5 KB gzipped; Full PBP at ~27 events a point (756 events) ~110 K, ~11 KB gzipped; the same in Field mode, every throw with coordinates, ~150 K, ~19 KB gzipped; an extreme 35-point Field game of 2,275 events ~410 K, ~52 KB gzipped. Version backups live only on the server; a device holds one copy of a synced game (in `teamsData`), plus one queued snapshot and one `localGames` copy while a sync is pending.
+- That matters for the device's storage: localStorage is about 5 MB a site, and `teamsData` is rewritten whole on every save, so on the order of 30-40 Full-PBP games saved on one device would fill it. Keeping copies of more games on a device (TODO: games never opened here are invisible offline) wants IndexedDB, not localStorage.
 - Simple, idempotent, easy to debug
 
 ```javascript
@@ -1972,8 +1972,19 @@ User creates/edits while offline:
 When online:
 4. Process sync queue
 5. POST to server
-6. Handle conflicts (last-write-wins)
+6. Diverged copies: the most recent play wins, the other is backed up (below)
 ```
+
+### Diverged game copies
+
+A whole-game sync used to be last-write-wins, so a phone that resumed a synced game offline and recorded into it silently overwrote anything recorded elsewhere meanwhile on reconnect, or was overwritten. Since 2026-12:
+
+- **Play token.** The server hashes a game's `points` into a short *play token* (`play_token`, `breakside_server/storage/game_conflict.py`). It leaves out scores, lines, squads and the end stamp, which move without anyone recording play. It is handed out on a sync that stored the writer's play (`play` in the response) and on `GET /api/games/{id}` (`X-Game-Play` header, exposed through CORS like `X-Game-Stamp`).
+- **Base.** Each Game on a device carries `basePlay`, the token of the server state its copy grew from. It is set by a sync of its play, by a pull it adopted (`loadGameFromCloud`, `refreshGameStateFromCloud`, `adoptServerCopyOfGame`), and saved with the copy in `teamsData` (`serializeTeam`), never in `serializeGame`, whose output is what syncs and exports. A saved copy and its base are written in the same `setItem`, so a base can be older than its copy (an app killed between a sync and the next save) but never newer. An older base can only cause a needless divergence check; a newer one would let a stale copy pass as a continuation. A queued snapshot carries its base as a field that `syncQueueItem` strips into the `X-Base-Play` request header. The server also drops a `basePlay` found in a body.
+- **Decision** (`resolve_divergence`, inside `save_game_version`'s lock, authoritative writers only). No base (a client older than this) means last-write-wins, as before. A base equal to the stored token is a straight continuation (recording, an undo, a Review edit) and is stored as before. Otherwise, if the play differs, the copies **diverged**: the one whose most recent recorded play is newer is kept (`newest_recorded_ms`: the latest event `at`, point start or point end; the incoming copy wins a tie). When the stored copy wins, it is kept the way a non-authoritative sync keeps it (`pendingNextLine` merged, squad and end adopted).
+- **Conflict.** If the losing copy holds play the kept one lacks (`unique_play`: point starts, events and results counted as a multiset, so the point clock ticking on one phone is not play), it is written to `games/<id>/conflicts/<timestamp>-<server|incoming>.json`, a folder version pruning never touches, and the response carries `conflict`. A loser with nothing of its own (a stale copy resynced, a copy that only caught up) is dropped without a backup or a report.
+- **Client** (`afterGameSync`, `store/sync.js`). `kept: "server"` makes the device take over the server's copy before it syncs that game again: in place if it is on screen (`breakside:game-replaced` redraws it), else in its saved team. Its base moves only after the swap, so a point recorded during the swap still reads as diverged and is not lost. A `conflict` shows a warning toast (`store/syncConflicts.js` `conflictMessage`) and is kept in `breakside_sync_conflicts` (last 20, cleared on sign-out), since a background sync's toast is easy to miss.
+- **Not covered**: a Line Coach's sync (its play is ignored anyway); version restore (written verbatim); and an undo made from a copy whose base is stale, which can read as the older copy and lose to the server's. Restoring a backup from `conflicts/` is by hand for now. Tests: `breakside_server/test_game_conflict.py`, `tests/unit/syncConflicts.test.mjs`, `tests/scenarios/13-offline-team-list.spec.ts` (§ diverged copies of a game).
 
 ---
 

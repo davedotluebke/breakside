@@ -363,3 +363,8 @@ class TestSyncEndpoint:
         game_storage._prune_versions(versions, max_versions=1)
         assert len(list(versions.iterdir())) < before
         assert len(_conflict_files(seeded)) == 1
+
+    def test_a_base_sent_in_the_body_is_never_stored(self, client, seeded):
+        _as(COACH)
+        _sync(client, seeded, {**game(P1, SERVER_P2), "basePlay": "abc"}, base=play_token(game(P1)))
+        assert "basePlay" not in _stored(seeded)

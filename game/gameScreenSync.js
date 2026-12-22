@@ -1187,6 +1187,18 @@ document.addEventListener('breakside:squad-changed', (e) => {
     }
 });
 
+// The server kept another device's copy of the game on screen over this
+// device's (it recorded more recently; store/sync.js adoptServerCopyOfGame
+// has already put it in place and the toast says so). Redraw from it.
+document.addEventListener('breakside:game-replaced', (e) => {
+    const game = currentGameFn();
+    if (!game || !e.detail || game.id !== e.detail.gameId) return;
+    if (isGameScreenVisible()) {
+        updateGameScreenAfterRefresh();
+        updatePlayByPlayPanelState();
+    }
+});
+
 // --- ES-module exports ---
 export {
     enterGameScreen, exitGameScreen,
