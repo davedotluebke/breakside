@@ -779,14 +779,49 @@ mostly earns that; the app *shell* does not. Four problems, roughly by severity:
   record a point, reconnect, see it on the server; review a synced finished
   game offline.
 
+  **1i — diverged copies keep the newest play (done 2026-12-22, same branch;
+  backend change, deploy the backend before or with the frontend).** 1h's
+  caveat: a game resumed offline synced back whole, last write wins, over
+  anything recorded elsewhere meanwhile. Maintainer's rule: keep the copy
+  with the most recently recorded play, back up the other, report the
+  conflict. A device now sends the server's play token its copy grew from
+  (`X-Base-Play`). When the server has moved on since, it keeps the newer
+  play, writes a losing copy that held play of its own to
+  `games/<id>/conflicts/` (never pruned) and says so; the device shows a
+  warning toast and, when it lost, takes over the server's copy. Undo and
+  ordinary recording are continuations and unaffected; old clients keep
+  last-write-wins. Design and limits: ARCHITECTURE.md § Diverged game copies.
+  Restoring from `conflicts/` is by hand for now; the device keeps the
+  reports in `breakside_sync_conflicts` but there is no screen for them yet.
+  Tests: `breakside_server/test_game_conflict.py` (27), e2e spec 13 (both
+  ways round). Not yet seen on a phone.
+
+  **Team card order (done 2026-12-22, same branch).** Phone-test feedback: the
+  Scrimmages group now leads each team card, and events and loose games
+  follow newest first as before. It starts collapsed when anything listed
+  below it is newer (`yieldsToNewer`, `store/teamListGroups.js`), so a newer
+  game isn't pushed down the screen by an open group of older scrimmages.
+
 - [ ] **Games this device never opened are invisible offline.** The offline
       list is built from the saved teams, so a team whose games were only ever
       viewed elsewhere shows "0 games" (CUDO Fall 2026 in the 1h phone test),
       and events don't group (they live only on the server). Options:
       (a) remember the last online list (metadata only, small) and draw that
       offline, marking games not on this device; (b) also keep full copies of
-      some games automatically (in-progress, the current event's), within
-      localStorage's quota. Needs a decision.
+      some games automatically (in-progress, the current event's). Needs a
+      decision.
+      *Sizing (2026-12-22), for (b):* version backups exist only on the
+      server; a device holds one copy of a synced game. A game's size is its
+      play-by-play: about 15 K characters in Simple mode, 110 K Full PBP,
+      150 K Field mode (28 points; ARCHITECTURE.md § Full Game Sync). Against
+      localStorage's ~5 MB per site, rewritten whole on every save, that is
+      30-40 Full-PBP games, so "every game" does not fit there. Gzipped the
+      same games are 1.5 / 11 / 19 KB, and IndexedDB allows hundreds of MB,
+      so latest-state copies of every game of the coach's teams would fit
+      easily in IndexedDB. Suggested shape: (a), plus latest-state copies in
+      IndexedDB, fetched in the background only when a game's play token
+      (`X-Game-Play`, from 1i) has changed. Heavy users' `teamsData` is
+      itself a latent quota risk and worth watching.
 
   **Worth knowing about the upgrade path generally:** upgrading does *not* itself
   delete data. `forceAppUpdate()` clears Cache Storage only, and the SW's
