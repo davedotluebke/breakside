@@ -14,6 +14,7 @@ from .game_storage import (
     update_squad_definition,
     end_game,
 )
+from .game_conflict import play_token
 
 from .player_storage import (
     generate_player_id,
@@ -213,6 +214,7 @@ __all__ = [
     "get_game_current_mtime_ns",
     "get_game_version",
     "list_game_versions",
+    "play_token",
     "game_exists",
     "delete_game",
     "list_all_games",

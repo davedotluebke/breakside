@@ -123,7 +123,7 @@ app.add_middleware(
     # header if it is CORS-safelisted or named here. X-Game-Stamp is neither
     # safelisted nor covered by the wildcard above, so without this the header
     # arrives on the wire and reads back as null in fetch().
-    expose_headers=["X-Game-Stamp"],
+    expose_headers=["X-Game-Stamp", "X-Game-Play"],
 )
 
 
