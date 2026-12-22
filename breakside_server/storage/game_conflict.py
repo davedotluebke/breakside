@@ -29,9 +29,19 @@ test_game_conflict.py.
 """
 import hashlib
 import json
+import math
+import time
 from collections import Counter
 from datetime import datetime
 from typing import Any, Dict, Optional
+
+# A recorded-play stamp is believed only inside this window: from before the
+# app existed to a day past the server's clock. Outside it (a phone whose clock
+# is badly wrong, a crafted body) the stamp is ignored, as if absent, so it can
+# neither win every later divergence nor reach a date conversion that
+# overflows. A day of slack covers any honest clock drift.
+_EARLIEST_MS = 1_420_070_400_000          # 2015-01-01T00:00:00Z
+_FUTURE_SLACK_MS = 24 * 60 * 60 * 1000
 
 
 def play_token(game: Optional[dict]) -> str:
@@ -49,35 +59,55 @@ def play_token(game: Optional[dict]) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
-def _ms(value: Any) -> float:
-    """Epoch ms from an event's ``at`` (a number) or a point's ISO stamp."""
+def _list(value: Any) -> list:
+    """``value`` if it is a list, else empty: a sync body is client JSON, and
+    nothing in it may be trusted to have the shape the app writes."""
+    return value if isinstance(value, list) else []
+
+
+def _key(value: Any) -> str:
+    """A hashable, order-stable form of any JSON value, for the play multiset."""
+    return json.dumps(value, sort_keys=True)
+
+
+def _ms(value: Any, now_ms: float) -> float:
+    """Epoch ms from an event's ``at`` (a number) or a point's ISO stamp;
+    0 for anything missing, malformed, non-finite or outside the window."""
+    ms = 0.0
     if value is None or isinstance(value, bool):
         return 0.0
     if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str) and value:
+        ms = float(value)
+    elif isinstance(value, str) and value:
         try:
-            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000.0
-        except ValueError:
+            ms = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000.0
+        except (ValueError, OverflowError, OSError):
             return 0.0
-    return 0.0
+    if not math.isfinite(ms) or ms < _EARLIEST_MS or ms > now_ms + _FUTURE_SLACK_MS:
+        return 0.0
+    return ms
 
 
-def newest_recorded_ms(game: Optional[dict]) -> float:
+def newest_recorded_ms(game: Optional[dict], now_ms: Optional[float] = None) -> float:
     """When the most recent play in this copy was recorded, epoch ms (0: none).
 
     Events carry ``at`` from 2026-09 on; the point stamps cover older games
-    and Simple mode, where a point is recorded with no events at all.
+    and Simple mode, where a point is recorded with no events at all. Stamps
+    outside the believable window are ignored (see _EARLIEST_MS).
     """
+    now_ms = time.time() * 1000.0 if now_ms is None else now_ms
     newest = 0.0
-    for point in (game or {}).get("points") or []:
+    for point in _list((game or {}).get("points")):
         if not isinstance(point, dict):
             continue
-        newest = max(newest, _ms(point.get("startTimestamp")), _ms(point.get("endTimestamp")))
-        for possession in point.get("possessions") or []:
-            for event in (possession or {}).get("events") or []:
+        newest = max(newest, _ms(point.get("startTimestamp"), now_ms),
+                     _ms(point.get("endTimestamp"), now_ms))
+        for possession in _list(point.get("possessions")):
+            if not isinstance(possession, dict):
+                continue
+            for event in _list(possession.get("events")):
                 if isinstance(event, dict):
-                    newest = max(newest, _ms(event.get("at")))
+                    newest = max(newest, _ms(event.get("at"), now_ms))
     return newest
 
 
@@ -89,15 +119,17 @@ def _play_items(game: Optional[dict]) -> Counter:
     left out, so a clock running on one phone is not "play".
     """
     items: Counter = Counter()
-    for i, point in enumerate((game or {}).get("points") or []):
+    for i, point in enumerate(_list((game or {}).get("points"))):
         if not isinstance(point, dict):
             continue
-        items[("start", i, point.get("startTimestamp"))] += 1
-        for possession in point.get("possessions") or []:
-            for event in (possession or {}).get("events") or []:
-                items[("event", i, json.dumps(event, sort_keys=True))] += 1
+        items[("start", i, _key(point.get("startTimestamp")))] += 1
+        for possession in _list(point.get("possessions")):
+            if not isinstance(possession, dict):
+                continue
+            for event in _list(possession.get("events")):
+                items[("event", i, _key(event))] += 1
         if point.get("winner"):
-            items[("result", i, point.get("winner"), point.get("endTimestamp"))] += 1
+            items[("result", i, _key(point.get("winner")), _key(point.get("endTimestamp")))] += 1
     return items
 
 

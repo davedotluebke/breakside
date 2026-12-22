@@ -448,6 +448,29 @@ class TestPlayerErasure:
             assert alice["id"] not in blob
             assert alice["name"] not in blob
 
+    def test_conflict_backups_are_scrubbed_and_counted(self, env):
+        """A diverged sync's losing copy (games/<id>/conflicts/, see
+        storage/game_conflict.py) is a whole game document like a version
+        backup: it names the player, so it is scrubbed, counted with the
+        backups and previewed the same way."""
+        from storage import erase_player
+        alice = env["alice"]
+        game_dir = env["root"] / "games" / env["game_id"]
+        conflicts = game_dir / "conflicts"
+        conflicts.mkdir()
+        (conflicts / "2026-12-22T10-00-00-000000-incoming.json").write_bytes(
+            (game_dir / "current.json").read_bytes())
+
+        preview = erase_player(alice["id"], dry_run=True)
+        assert preview["counts"]["versions"] == 4   # 3 version backups + 1 conflict backup
+
+        result = erase_player(alice["id"])
+        assert result["counts"]["versions"] == 4
+        blob = (conflicts / "2026-12-22T10-00-00-000000-incoming.json").read_text()
+        assert alice["id"] not in blob
+        assert alice["name"] not in blob
+        assert_absent(env["root"], alice["name"], "name")
+
     def test_legacy_name_only_event_is_scrubbed_and_reported(self, env):
         from storage import erase_player, get_game_current, TOMBSTONE_NAME
         alice = env["alice"]
@@ -611,6 +634,26 @@ class TestBlockedErasure:
                 erase_player(env["alice"]["id"])
         finally:
             versions.chmod(0o700)
+
+        assert snapshot_tree(env["root"]) == before, (
+            "a refused erasure must leave the tree byte-identical"
+        )
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    def test_unwritable_conflicts_dir_refuses_before_touching_anything(self, env):
+        from storage import erase_player, ErasureBlocked
+        game_dir = env["root"] / "games" / env["game_id"]
+        conflicts = game_dir / "conflicts"
+        conflicts.mkdir()
+        (conflicts / "2026-12-22T10-00-00-000000-incoming.json").write_bytes(
+            (game_dir / "current.json").read_bytes())
+        before = snapshot_tree(env["root"])
+        conflicts.chmod(0o500)
+        try:
+            with pytest.raises(ErasureBlocked):
+                erase_player(env["alice"]["id"])
+        finally:
+            conflicts.chmod(0o700)
 
         assert snapshot_tree(env["root"]) == before, (
             "a refused erasure must leave the tree byte-identical"
