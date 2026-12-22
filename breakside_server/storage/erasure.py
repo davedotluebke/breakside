@@ -28,7 +28,9 @@ playByPlay/fullPbp.js). Erased and unattributed must stay distinguishable.
 WHY THE VERSION BACKUPS DOMINATE THE DESIGN
 -------------------------------------------
 Every sync writes a full copy of the game document to ``games/<id>/versions/``.
-Production holds thousands of them. Each one contains the roster snapshot and
+Production holds thousands of them. (A sync whose copy diverged from the
+stored one also leaves the losing copy in ``games/<id>/conflicts/``; those are
+scrubbed and counted exactly like version backups.) Each one contains the roster snapshot and
 the whole event log, so skipping them leaves the name in thousands of files and
 the "erasure" is theatre. They are scrubbed with the same traversal as
 ``current.json``.
@@ -704,11 +706,15 @@ def _iter_candidate_files(needles: List[bytes]) -> Iterable[Tuple[Path, str]]:
             current = game_dir / "current.json"
             if current.exists() and mentions(current):
                 yield current, "game"
-            versions = game_dir / "versions"
-            if versions.is_dir():
-                for version_file in sorted(versions.glob("*.json")):
-                    if mentions(version_file):
-                        yield version_file, "game"
+            # Version backups, and the losing copies of diverged syncs
+            # (storage/game_conflict.py): both are whole game documents with
+            # the roster snapshot and the event log.
+            for backups in ("versions", "conflicts"):
+                backup_dir = game_dir / backups
+                if backup_dir.is_dir():
+                    for backup_file in sorted(backup_dir.glob("*.json")):
+                        if mentions(backup_file):
+                            yield backup_file, "game"
 
     teams_dir = Path(team_storage.TEAMS_DIR)
     if teams_dir.exists():
@@ -905,8 +911,8 @@ def erase_player(player_id: str, *, dry_run: bool = False,
 
     Deletes the player record and rewrites every reference to them — in team
     rosters and lines, in tournament-event rosters, in each game's
-    ``current.json`` and in **every file under its ``versions/``** — to an
-    opaque tombstone.
+    ``current.json`` and in **every file under its ``versions/`` and
+    ``conflicts/``** — to an opaque tombstone.
 
     Args:
         player_id: The player to erase.
@@ -919,7 +925,8 @@ def erase_player(player_id: str, *, dry_run: bool = False,
     Returns:
         ``{"playerId", "tombstoneId", "dryRun", "counts", "warnings"}``.
         ``counts`` uses the shared preview shape; for a player erasure
-        ``games`` counts games *scrubbed* (not deleted), ``rosters`` counts
+        ``games`` counts games *scrubbed* (not deleted), ``versions`` counts
+        backups rewritten (version and conflict backups), ``rosters`` counts
         team documents edited, and teams/memberships/shares/invites are always
         zero.
 

@@ -381,8 +381,13 @@ def _record_divergence(game_dir: Path, game_id: str, existing: dict,
         backup_name = None
 
     def iso(ms):
-        return (datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).isoformat()
-                if ms else None)
+        # Never raises: game_conflict already ignores implausible stamps, and a
+        # report must not turn a sync that has been decided into a 500.
+        try:
+            return (datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).isoformat()
+                    if ms else None)
+        except (OverflowError, ValueError, OSError):
+            return None
 
     decision["record"] = {
         "kept": kept,

@@ -159,6 +159,50 @@ class TestResolveDivergence:
         assert unique_play(game(P1, ticking), game(P1, live)) == 0
 
 
+class TestImplausibleInput:
+    """A sync body is client JSON. A stamp from a wildly wrong clock or a
+    crafted body must neither win every later divergence nor crash the
+    decision, and no shape of points may raise."""
+
+    NOW = T0 + 30 * 24 * 60 * MIN   # a month after T0
+
+    def test_stamps_outside_the_window_are_ignored(self):
+        for absurd in (1e300, float("inf"), float("nan"), -5, 0, 1_000_000_000_000,
+                       self.NOW + 2 * 24 * 60 * MIN):
+            g = game(point(T0, [(absurd, "Alice", "Bob")], winner=""))
+            assert newest_recorded_ms(g, now_ms=self.NOW) == T0, absurd
+
+    def test_a_clock_running_a_little_fast_still_counts(self):
+        ahead = self.NOW + 60 * MIN
+        g = game(point(T0, [(ahead, "Alice", "Bob")], winner=""))
+        assert newest_recorded_ms(g, now_ms=self.NOW) == ahead
+
+    def test_absurd_point_stamps_are_ignored_too(self):
+        p = point(T0, [], winner="team", end_ms=T0 + MIN)
+        p["startTimestamp"] = "9999-12-31T23:59:59Z"
+        p["endTimestamp"] = "0001-01-01T00:00:00Z"
+        assert newest_recorded_ms(game(p), now_ms=self.NOW) == 0
+
+    def test_malformed_shapes_never_raise(self):
+        bad = [
+            {"points": 5},
+            {"points": "abc"},
+            {"points": [{"possessions": 7}]},
+            {"points": [{"possessions": ["x", {"events": 3}]}]},
+            {"points": [{"startTimestamp": {"a": 1}, "winner": [1], "endTimestamp": [2],
+                         "possessions": [{"events": [{"at": {}}, "str", 4]}]}]},
+            {"points": [None, True, 1.5]},
+        ]
+        good = game(P1)
+        for b in bad:
+            newest_recorded_ms(b)
+            unique_play(b, good)
+            unique_play(good, b)
+            play_token(b)
+            assert resolve_divergence(good, b, "stale") is not None
+            assert resolve_divergence(b, good, "stale") is not None
+
+
 # ── Through the sync endpoint ──────────────────────────────────────────────
 
 COACH = {"id": "conflict-coach", "email": "coach@test", "role": "authenticated"}
@@ -392,3 +436,39 @@ class TestSyncEndpoint:
             res = _sync(client, seeded, phone, base=base)
             assert res["conflict"]["backup"]
         assert [f.name for f in _conflict_files(seeded)] == [res["conflict"]["backup"]]
+
+    def test_an_absurd_stored_stamp_neither_crashes_nor_wins_later_syncs(self, client, seeded):
+        """A copy stored with an event stamped at 1e300 used to make every
+        later diverged sync of the game a 500, and would have won every
+        divergence after it."""
+        _as(COACH)
+        base = play_token(_stored(seeded))
+        absurd = point(T0 + 9 * MIN, [(1e300, "Bob", "Alice")], end_ms=T0 + 10 * MIN)
+        absurd["startTimestamp"] = "9999-12-31T23:59:59Z"
+        absurd["endTimestamp"] = "9999-12-31T23:59:59Z"
+        _sync(client, seeded, game(P1, absurd), base=base)
+
+        phone = game(P1, point(T0 + 14 * MIN, [(T0 + 15 * MIN, "Alice", "Bob")], end_ms=T0 + 16 * MIN))
+        res = _sync(client, seeded, phone, base=base)   # asserts a 200
+        assert res["kept"] == "incoming"
+        assert res["conflict"]["otherNewestAt"].startswith("2025-12-22T10:42")   # P1's end, not 1e300
+        assert _stored(seeded)["points"] == phone["points"]
+
+    def test_a_malformed_body_from_a_stale_base_is_not_a_500(self, client, seeded):
+        _as(COACH)
+        base = play_token(_stored(seeded))
+        _sync(client, seeded, game(P1, SERVER_P2), base=base)
+        crafted = game(P1, {"startTimestamp": {"x": 1}, "winner": ["team"], "endTimestamp": [1],
+                            "possessions": [{"events": [{"at": "soon"}, 7]}, "junk"]})
+        _sync(client, seeded, crafted, base=base)   # asserts a 200
+
+    def test_the_conflict_report_tolerates_any_reading(self, seeded):
+        """Belt and braces: the report's date conversion can never raise,
+        even if an implausible reading got past game_conflict."""
+        from storage import game_storage
+        game_dir = game_storage.GAMES_DIR / GAME_ID
+        decision = {"kept": "incoming", "conflict": True, "lostItems": 1,
+                    "keptNewestMs": 1e300, "otherNewestMs": float("nan")}
+        game_storage._record_divergence(game_dir, GAME_ID, game(P1), game(P1), decision)
+        assert decision["record"]["keptNewestAt"] is None
+        assert decision["record"]["otherNewestAt"] is None
