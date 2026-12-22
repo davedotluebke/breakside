@@ -787,7 +787,8 @@ mostly earns that; the app *shell* does not. Four problems, roughly by severity:
   conflict. A device now sends the server's play token its copy grew from
   (`X-Base-Play`). When the server has moved on since, it keeps the newer
   play, writes a losing copy that held play of its own to
-  `games/<id>/conflicts/` (never pruned) and says so; the device shows a
+  `games/<id>/conflicts/` (apart from version pruning; newest 100 kept)
+  and says so; the device shows a
   warning toast and, when it lost, takes over the server's copy. Undo and
   ordinary recording are continuations and unaffected; old clients keep
   last-write-wins. Design and limits: ARCHITECTURE.md § Diverged game copies.

@@ -368,3 +368,27 @@ class TestSyncEndpoint:
         _as(COACH)
         _sync(client, seeded, {**game(P1, SERVER_P2), "basePlay": "abc"}, base=play_token(game(P1)))
         assert "basePlay" not in _stored(seeded)
+
+    def test_conflict_backups_are_capped_oldest_first(self, client, seeded):
+        """Kept apart from version pruning, but bounded: a coach account
+        crafting divergent syncs must not be able to fill the disk."""
+        from storage import game_storage
+        d = game_storage.GAMES_DIR / GAME_ID / "conflicts"
+        d.mkdir()
+        for i in range(5):
+            (d / f"2026-01-0{i + 1}T00-00-00-000000-server.json").write_text("{}")
+        game_storage._prune_conflict_backups(d, keep=3)
+        assert sorted(p.name[:10] for p in d.iterdir()) == ["2026-01-03", "2026-01-04", "2026-01-05"]
+
+    def test_the_cap_is_applied_when_a_conflict_is_written(self, client, seeded, monkeypatch):
+        from storage import game_storage
+        monkeypatch.setattr(game_storage, "MAX_CONFLICT_BACKUPS", 1)
+        _as(COACH)
+        base = play_token(_stored(seeded))
+        _sync(client, seeded, game(P1, SERVER_P2), base=base)
+        for minute in (14, 24):
+            phone = game(P1, point(T0 + minute * MIN, [(T0 + (minute + 1) * MIN, "Alice", "Bob")],
+                                   end_ms=T0 + (minute + 2) * MIN))
+            res = _sync(client, seeded, phone, base=base)
+            assert res["conflict"]["backup"]
+        assert [f.name for f in _conflict_files(seeded)] == [res["conflict"]["backup"]]

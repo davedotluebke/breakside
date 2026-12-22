@@ -18,8 +18,10 @@ Until 2026-12 the server kept whichever arrived last. Now:
   stamp, point start or point end), the incoming copy on a tie.
 - If the losing copy holds play the kept one does not (``unique_play``), it
   is a **conflict**: the loser is written to the game's ``conflicts/`` folder,
-  which is never pruned, and the sync response reports it so the coach is
-  told. A loser with nothing of its own (a stale copy resynced, a copy that
+  which version pruning leaves alone (it keeps the newest
+  MAX_CONFLICT_BACKUPS per game, far more than real play produces, so a
+  coach account crafting divergent syncs cannot grow it without bound), and
+  the sync response reports it so the coach is told. A loser with nothing of its own (a stale copy resynced, a copy that
   only caught up) is dropped silently: nothing was lost.
 
 Pure: no I/O. storage/game_storage.py decides inside its save lock; tests in

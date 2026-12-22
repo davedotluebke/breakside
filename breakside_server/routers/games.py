@@ -66,7 +66,7 @@ async def sync_game(
     moved on since, the copy with the most recent recorded play is kept and
     the response says which (`kept`), and when the losing copy held play of
     its own, `conflict` describes the backup written to the game's
-    conflicts/ folder. `play` is the stored play's token, present only when
+    conflicts/ folder (the newest 100 kept per game). `play` is the stored play's token, present only when
     this writer's play was stored: the client's next base. A client with
     `kept: "server"` must pull the game before it syncs again.
 

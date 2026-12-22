@@ -27,6 +27,12 @@ ENABLE_GIT_VERSIONING = config.ENABLE_GIT_VERSIONING
 # few seconds for hours otherwise produces thousands of full-state copies).
 MAX_VERSIONS = int(os.getenv("BREAKSIDE_MAX_VERSIONS", "200"))
 
+# Conflict backups (storage/game_conflict.py) are kept apart from the version
+# pruning above, but not without limit: real conflicts are a handful a game,
+# and an uncapped folder would let any coach account fill the disk with
+# crafted divergent syncs. The oldest beyond this many are deleted.
+MAX_CONFLICT_BACKUPS = int(os.getenv("BREAKSIDE_MAX_CONFLICT_BACKUPS", "100"))
+
 
 # Serializes the read-merge-write of current.json so two coaches syncing at
 # the same instant can't interleave and lose each other's edits.
@@ -239,7 +245,8 @@ def save_game_version(game_id: str, game_data: dict,
         with the most recent recorded play is kept (the stored one is then
         kept the way a non-authoritative sync keeps it, lines and squads
         still merged in), and a loser with play of its own is written to
-        ``conflicts/``, which pruning never touches.
+        ``conflicts/``, which version pruning leaves alone (capped at the
+        newest MAX_CONFLICT_BACKUPS).
 
     Args:
         game_id: Unique game identifier
@@ -331,6 +338,19 @@ def save_game_version(game_id: str, game_data: dict,
     return path
 
 
+def _prune_conflict_backups(conflicts_dir: Path,
+                            keep: Optional[int] = None) -> None:
+    """Delete all but the newest ``keep`` conflict backups (names start with
+    their timestamp, so name order is age order)."""
+    keep = MAX_CONFLICT_BACKUPS if keep is None else keep
+    backups = sorted(p for p in conflicts_dir.glob("*.json") if p.is_file())
+    for old in backups[:max(0, len(backups) - keep)]:
+        try:
+            old.unlink()
+        except OSError:
+            logger.warning("Could not prune conflict backup %s", old, exc_info=True)
+
+
 def _record_divergence(game_dir: Path, game_id: str, existing: dict,
                        incoming: dict, decision: dict) -> None:
     """Back up the losing copy of a conflict to ``conflicts/`` and log it.
@@ -354,6 +374,7 @@ def _record_divergence(game_dir: Path, game_id: str, existing: dict,
         stem = _unique_version_file(conflicts_dir)
         backup_name = f"{stem}-{'server' if kept == 'incoming' else 'incoming'}.json"
         atomic_write_json(conflicts_dir / backup_name, loser)
+        _prune_conflict_backups(conflicts_dir)
     except OSError:
         logger.error("CONFLICT BACKUP FAILED for game %s in %s", game_id, conflicts_dir,
                      exc_info=True)
