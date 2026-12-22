@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
@@ -31,6 +31,7 @@ from ._shared import (
     is_admin,
     list_all_games,
     list_game_versions,
+    play_token,
     remove_game_from_event,
     require_game_sync_recorder,
     require_game_team_access,
@@ -51,7 +52,8 @@ router = APIRouter()
 async def sync_game(
     game_id: str,
     game_data: Dict[str, Any] = Depends(get_json_body),
-    user: dict = Depends(require_game_sync_recorder)
+    user: dict = Depends(require_game_sync_recorder),
+    x_base_play: Optional[str] = Header(default=None),
 ):
     """
     Full game sync - replaces entire game state.
@@ -59,12 +61,26 @@ async def sync_game(
 
     Creates a new version on each sync.
 
+    Diverged copies (storage/game_conflict.py): the client sends the play
+    token its copy grew from as `X-Base-Play`. When the server's play has
+    moved on since, the copy with the most recent recorded play is kept and
+    the response says which (`kept`), and when the losing copy held play of
+    its own, `conflict` describes the backup written to the game's
+    conflicts/ folder (the newest 100 kept per game). `play` is the stored play's token, present only when
+    this writer's play was stored: the client's next base. A client with
+    `kept: "server"` must pull the game before it syncs again.
+
     Requires: Coach or Stat Keeper access to the game's team (for a new
     game, the team claimed by the body's teamId — the same parsed body that
     gets stored).
     """
     if "team" not in game_data or "opponent" not in game_data:
         raise HTTPException(status_code=400, detail="Invalid game data: missing team or opponent")
+
+    # A device's base belongs in the X-Base-Play header, never in the stored
+    # game: a copy pulled later would carry a token that no longer describes
+    # it. Current clients strip it; this is for any that don't.
+    game_data.pop("basePlay", None)
 
     # Erasure guard. This body is a whole game document from a client that may
     # not have synced since a player was erased — its event log and roster
@@ -103,9 +119,12 @@ async def sync_game(
     # Save with versioning. Run off the event loop: the storage write does
     # fsync'd file I/O (and optional blocking git subprocess calls) that would
     # otherwise stall the whole single-worker server during every sync.
+    outcome: Dict[str, Any] = {}
     version_file = await run_in_threadpool(
         save_game_version, game_id, game_data,
         authoritative_game_data=authoritative,
+        base_play=x_base_play or None,
+        outcome=outcome,
     )
     version_timestamp = Path(version_file).stem
 
@@ -113,7 +132,8 @@ async def sync_game(
         "status": "synced",
         "game_id": game_id,
         "version": version_timestamp,
-        "timestamp": datetime.now().isoformat()
+        "timestamp": datetime.now().isoformat(),
+        **outcome,
     }
 
 
@@ -146,6 +166,10 @@ async def get_game(game_id: str, user: dict = Depends(require_game_team_access))
     game_data = get_game_current(game_id)
 
     headers = {"X-Game-Stamp": str(stamp)} if stamp is not None else {}
+    # The play token of exactly this payload: what a client that adopts it
+    # sends back as X-Base-Play (see sync_game). A header for the same reason
+    # as the stamp: the body is the game, and the client syncs it back.
+    headers["X-Game-Play"] = play_token(game_data)
     return JSONResponse(content=jsonable_encoder(game_data), headers=headers)
 
 

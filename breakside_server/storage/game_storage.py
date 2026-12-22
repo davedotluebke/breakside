@@ -13,6 +13,7 @@ import shutil
 
 from ._config import config
 from .file_utils import atomic_write_json
+from .game_conflict import play_token, resolve_divergence
 from .index_storage import update_index_for_game
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,12 @@ ENABLE_GIT_VERSIONING = config.ENABLE_GIT_VERSIONING
 # history survives without unbounded accumulation (a live game synced every
 # few seconds for hours otherwise produces thousands of full-state copies).
 MAX_VERSIONS = int(os.getenv("BREAKSIDE_MAX_VERSIONS", "200"))
+
+# Conflict backups (storage/game_conflict.py) are kept apart from the version
+# pruning above, but not without limit: real conflicts are a handful a game,
+# and an uncapped folder would let any coach account fill the disk with
+# crafted divergent syncs. The oldest beyond this many are deleted.
+MAX_CONFLICT_BACKUPS = int(os.getenv("BREAKSIDE_MAX_CONFLICT_BACKUPS", "100"))
 
 
 # Serializes the read-merge-write of current.json so two coaches syncing at
@@ -202,7 +209,9 @@ def _adopt_game_end(final_data: dict, other: Optional[dict]) -> bool:
 
 def save_game_version(game_id: str, game_data: dict,
                       authoritative_game_data: bool = True,
-                      merge_pending_lines: bool = True) -> str:
+                      merge_pending_lines: bool = True,
+                      base_play: Optional[str] = None,
+                      outcome: Optional[dict] = None) -> str:
     """
     Save game with versioning.
 
@@ -230,6 +239,14 @@ def save_game_version(game_id: str, game_data: dict,
         verbatim as the new current state. Used by version restore, which must
         be a faithful rollback — a pendingNextLine newer than the snapshot
         being restored must not survive the restore.
+      - base_play, from an authoritative writer, is the play token its copy
+        grew from (storage/game_conflict.py). When it is not the stored
+        play's token and the play differs, the two copies diverged: the one
+        with the most recent recorded play is kept (the stored one is then
+        kept the way a non-authoritative sync keeps it, lines and squads
+        still merged in), and a loser with play of its own is written to
+        ``conflicts/``, which version pruning leaves alone (capped at the
+        newest MAX_CONFLICT_BACKUPS).
 
     Args:
         game_id: Unique game identifier
@@ -237,6 +254,14 @@ def save_game_version(game_id: str, game_data: dict,
         authoritative_game_data: Whether this writer owns the play data
         merge_pending_lines: Merge pendingNextLine against current state
             (False = write game_data verbatim; implies authoritative)
+        base_play: The writer's base play token (None: an old client; no
+            divergence check)
+        outcome: If given, filled in place with what the save did:
+            ``play`` (the stored play token, set only when the writer's
+            play was stored, so a client may adopt it as its base),
+            ``kept`` ('incoming' | 'server', set only on a divergence) and
+            ``conflict`` (the conflict record, set only when play was lost
+            from the kept copy's point of view and backed up)
 
     Returns:
         Path to the version file that was created. Best-effort: if the
@@ -266,6 +291,16 @@ def save_game_version(game_id: str, game_data: dict,
             except (json.JSONDecodeError, OSError):
                 existing = None
 
+        decision = None
+        if existing is not None and merge_pending_lines and authoritative_game_data:
+            decision = resolve_divergence(existing, game_data, base_play)
+            if decision is not None:
+                _record_divergence(game_dir, game_id, existing, game_data, decision)
+                if decision["kept"] == "server":
+                    # The stored copy recorded more recently: keep its play,
+                    # exactly as for a writer that does not own the play.
+                    authoritative_game_data = False
+
         if existing is not None and merge_pending_lines:
             merged_pnl = merge_pending_next_line(
                 existing.get("pendingNextLine"), game_data.get("pendingNextLine")
@@ -290,8 +325,75 @@ def save_game_version(game_id: str, game_data: dict,
             # merge_pending_lines=False restore (snapshot written verbatim).
             final_data = game_data
 
-        return _write_game_version(game_dir, versions_dir, current_file,
+        path = _write_game_version(game_dir, versions_dir, current_file,
                                    game_id, final_data)
+
+    if outcome is not None:
+        if authoritative_game_data:
+            outcome["play"] = play_token(final_data)
+        if decision is not None:
+            outcome["kept"] = decision["kept"]
+            if decision.get("record"):
+                outcome["conflict"] = decision["record"]
+    return path
+
+
+def _prune_conflict_backups(conflicts_dir: Path,
+                            keep: Optional[int] = None) -> None:
+    """Delete all but the newest ``keep`` conflict backups (names start with
+    their timestamp, so name order is age order)."""
+    keep = MAX_CONFLICT_BACKUPS if keep is None else keep
+    backups = sorted(p for p in conflicts_dir.glob("*.json") if p.is_file())
+    for old in backups[:max(0, len(backups) - keep)]:
+        try:
+            old.unlink()
+        except OSError:
+            logger.warning("Could not prune conflict backup %s", old, exc_info=True)
+
+
+def _record_divergence(game_dir: Path, game_id: str, existing: dict,
+                       incoming: dict, decision: dict) -> None:
+    """Back up the losing copy of a conflict to ``conflicts/`` and log it.
+
+    Called under _SAVE_LOCK. Sets ``decision["record"]`` (what the sync
+    response reports) when there was something to back up. A divergence
+    where the loser held no play of its own is only logged. A failed backup
+    write is logged and reported without a file name, never raised: the
+    sync itself must still land, as for the version backups.
+    """
+    kept = decision["kept"]
+    if not decision["conflict"]:
+        logger.info("Game %s: diverged copies, kept %s; the other held no play of its own",
+                    game_id, kept)
+        return
+    loser = existing if kept == "incoming" else incoming
+    conflicts_dir = game_dir / "conflicts"
+    backup_name = None
+    try:
+        conflicts_dir.mkdir(exist_ok=True)
+        stem = _unique_version_file(conflicts_dir)
+        backup_name = f"{stem}-{'server' if kept == 'incoming' else 'incoming'}.json"
+        atomic_write_json(conflicts_dir / backup_name, loser)
+        _prune_conflict_backups(conflicts_dir)
+    except OSError:
+        logger.error("CONFLICT BACKUP FAILED for game %s in %s", game_id, conflicts_dir,
+                     exc_info=True)
+        backup_name = None
+
+    def iso(ms):
+        return (datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).isoformat()
+                if ms else None)
+
+    decision["record"] = {
+        "kept": kept,
+        "backup": backup_name,
+        "lostItems": decision["lostItems"],
+        "keptNewestAt": iso(decision["keptNewestMs"]),
+        "otherNewestAt": iso(decision["otherNewestMs"]),
+    }
+    logger.warning("Game %s: CONFLICT between diverged copies; kept %s, %d play item(s) "
+                   "only in the other, backed up as %s",
+                   game_id, kept, decision["lostItems"], backup_name)
 
 
 def _prune_versions(versions_dir: Path, max_versions: int = MAX_VERSIONS) -> None:
