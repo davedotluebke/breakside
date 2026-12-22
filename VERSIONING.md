@@ -15,7 +15,11 @@ At deploy time, both deploy paths run `increment-version.py stamp`, which:
 
 1. Computes the build number as **`git rev-list --count HEAD`** — the commit
    count of the deployed tree. Deterministic, monotonic on `main`, and requires
-   no committed state, bot commits, or hooks.
+   no committed state, bot commits, or hooks. A shallow clone counts only its
+   fetched commits, so `stamp` refuses to run in one: Claude Code cloud
+   sessions start shallow, so run `git fetch --unshallow origin` before
+   `deploy-staging.sh` there (or pass `--build`). CI checks out with
+   `fetch-depth: 0`.
 2. Writes the build number, a fresh UTC `lastUpdated`, and a `deployStamp`
    (staging also gets `deployLabel`) into the **deployed** `version.json`.
 3. Rewrites the service-worker `cacheName` to `build-<n>` (staging:

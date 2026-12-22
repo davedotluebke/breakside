@@ -48,7 +48,7 @@ API auto-routes to `http://localhost:8000` on localhost. `?testMode=true` (local
 ```bash
 ./scripts/deploy-staging.sh "<feature> v2"
 ```
-Deploys the **working directory** of the checkout containing the script (not committed state) to S3 and invalidates CloudFront. **Always change the label between redeploys**: the client detects a redeploy by `deployStamp` inequality, and the stamp derives from the label, so a repeated label shows no "Update now" prompt. Only one feature can be on staging at a time. `?api=<url>` overrides the API endpoint (saved to localStorage), `?api=reset` clears it.
+Deploys the **working directory** of the checkout containing the script (not committed state) to S3 and invalidates CloudFront. **Always change the label between redeploys**: the client detects a redeploy by `deployStamp` inequality, and the stamp derives from the label, so a repeated label shows no "Update now" prompt. Only one feature can be on staging at a time. In a shallow clone (cloud sessions start with one), run `git fetch --unshallow origin` first: the stamp refuses otherwise, because the build number would be far too low. `?api=<url>` overrides the API endpoint (saved to localStorage), `?api=reset` clears it.
 
 ### Production deployment
 - **Frontend**: push to `main`. GitHub Actions syncs S3 and invalidates CloudFront. No restart.
