@@ -625,10 +625,11 @@ function buildTeamSection(team, role, { teamGames, teamEvents, pinned }) {
     });
     const standaloneGames = realGames.filter(g => !eventGameIds.has(g.game_id));
 
-    // Build interleaved list: events, the Scrimmages group and standalone
-    // games sorted by most recent activity. Events and the Scrimmages group
-    // are collapsible; which start open is store/teamListGroups.js's call
-    // (the newest, and any with a coach in a game right now).
+    // Build the list: the Scrimmages group first, then events and standalone
+    // games interleaved, newest first by most recent activity. Events and the
+    // Scrimmages group are collapsible; which start open is
+    // store/teamListGroups.js's call (the newest, and any with a coach in a
+    // game right now; the Scrimmages group only when nothing listed is newer).
     const renderItems = [];
 
     if (scrimmages.length > 0) {
@@ -637,6 +638,7 @@ function buildTeamSection(team, role, { teamGames, teamEvents, pinned }) {
             key: groupKey(team.id, 'scrimmages'),
             sortTs: Math.max(...scrimmages.map(s => s.startTs || 0)),
             active: scrimmages.some(s => s.games.some(isGameActive)),
+            yieldsToNewer: true,
         });
     }
 
@@ -658,10 +660,13 @@ function buildTeamSection(team, role, { teamGames, teamEvents, pinned }) {
         renderItems.push({ type: 'game', game: game, sortTs: ts });
     });
 
-    // Sort newest first
-    renderItems.sort((a, b) => b.sortTs - a.sortTs);
+    // Newest first, with the Scrimmages group always leading.
+    const leads = item => (item.type === 'scrimmages' ? 1 : 0);
+    renderItems.sort((a, b) => (leads(b) - leads(a)) || (b.sortTs - a.sortTs));
 
-    _groupStates = seedGroupStates(_groupStates, renderItems.filter(item => item.key));
+    // Every item, loose games included: a newer game is what keeps the
+    // Scrimmages group from starting open.
+    _groupStates = seedGroupStates(_groupStates, renderItems);
 
     if (renderItems.length === 0 && teamEvents.length === 0) {
         const noGamesMsg = document.createElement('div');

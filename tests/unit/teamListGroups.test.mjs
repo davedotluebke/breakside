@@ -100,3 +100,45 @@ test('setGroupOpen ignores an empty key and never mutates its input', () => {
     assert.equal(states.get('a'), true);
     assert.equal(flipped.get('a'), false);
 });
+
+// ── The Scrimmages group leads its card, so it yields to anything newer ──
+// (field request 2026-12-22: scrimmages first, but collapsed when a newer
+// game or event is listed). Loose games carry no key: they are never opened,
+// but they count as "newer".
+
+const scrim = { key: 'T1|scrimmages', sortTs: T0 - 2 * DAY, yieldsToNewer: true };
+
+test('yieldsToNewer: the Scrimmages group opens when it is the newest thing listed', () => {
+    const list = [scrim, { sortTs: T0 - 5 * DAY }, { key: 'T1|event:fall', sortTs: T0 - 9 * DAY }];
+    assert.deepEqual([...defaultOpenKeys(list)], ['T1|scrimmages']);
+});
+
+test('yieldsToNewer: a newer loose game keeps it collapsed, and opens nothing else', () => {
+    const list = [scrim, { sortTs: T0 }, { key: 'T1|event:fall', sortTs: T0 - 9 * DAY }];
+    assert.deepEqual([...defaultOpenKeys(list)], []);
+});
+
+test('yieldsToNewer: a newer event opens instead', () => {
+    const list = [scrim, { key: 'T1|event:fall', sortTs: T0 }];
+    assert.deepEqual([...defaultOpenKeys(list)], ['T1|event:fall']);
+});
+
+test('yieldsToNewer: a scrimmage being tracked right now still opens it', () => {
+    const list = [{ ...scrim, active: true }, { sortTs: T0 }];
+    assert.deepEqual([...defaultOpenKeys(list)], ['T1|scrimmages']);
+});
+
+test('yieldsToNewer: only something strictly newer counts', () => {
+    const list = [scrim, { sortTs: scrim.sortTs }];
+    assert.deepEqual([...defaultOpenKeys(list)], ['T1|scrimmages']);
+});
+
+test('loose games do not change the rule for events: the newest event still opens', () => {
+    const list = [{ key: 'T1|event:fall', sortTs: T0 - DAY }, { sortTs: T0 }];
+    assert.deepEqual([...defaultOpenKeys(list)], ['T1|event:fall']);
+});
+
+test('seedGroupStates skips loose games: they get no state of their own', () => {
+    const states = seedGroupStates(new Map(), [scrim, { sortTs: T0 }]);
+    assert.deepEqual([...states], [['T1|scrimmages', false]]);
+});
