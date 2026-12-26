@@ -4,7 +4,8 @@
  * A team card lists its events, its Scrimmages group and, inside that, one
  * sub-card per scrimmage. Each is a collapsible group. What starts open:
  * every group with a game being coached right now, and the most recent
- * group; everything else starts collapsed, so a season of events reads as
+ * group (but not the Scrimmages group when a newer game or event is listed;
+ * see yieldsToNewer); everything else starts collapsed, so a season of events reads as
  * one line each with the current one open. Once the coach has toggled a
  * group, that choice holds for the rest of the session — the list redraws
  * every few seconds, and a card that snapped shut under a finger would be
@@ -16,28 +17,38 @@
  */
 
 /**
- * @typedef {{key: string, sortTs: number, active?: boolean}} GroupSpec
- *   key: unique across the whole list (team id plus event or scrimmage id);
+ * @typedef {{key?: string, sortTs: number, active?: boolean, yieldsToNewer?: boolean}} GroupSpec
+ *   key: unique across the whole list (team id plus event or scrimmage id).
+ *     An item without one (a loose game) is never opened, but its sortTs
+ *     still counts as "something newer" for a group that yieldsToNewer;
  *   sortTs: the group's most recent activity, epoch ms (0 for none);
- *   active: a game in the group has a coach in it right now.
+ *   active: a game in the group has a coach in it right now;
+ *   yieldsToNewer: start collapsed, even as the newest group, when anything
+ *     listed is newer than it. The Scrimmages group: it sits first in its team
+ *     card whatever its age, so open by default it would push the newer games
+ *     below it down the screen.
  */
 
 /**
  * The keys that should start open among `groups`: each active one, plus the
- * most recent one (the first given, when several tie).
+ * most recent one (the first given, when several tie) unless it
+ * yieldsToNewer and something newer is listed.
  * @param {GroupSpec[]} groups
  * @returns {Set<string>}
  */
 export function defaultOpenKeys(groups) {
     const open = new Set();
     let newest = null;
+    let newestOfAll = -Infinity;
     for (const g of groups || []) {
-        if (!g || !g.key) continue;
-        if (g.active) open.add(g.key);
+        if (!g) continue;
         const ts = Number(g.sortTs) || 0;
-        if (!newest || ts > newest.ts) newest = { key: g.key, ts };
+        if (ts > newestOfAll) newestOfAll = ts;
+        if (!g.key) continue;
+        if (g.active) open.add(g.key);
+        if (!newest || ts > newest.ts) newest = { key: g.key, ts, yields: !!g.yieldsToNewer };
     }
-    if (newest) open.add(newest.key);
+    if (newest && !(newest.yields && newest.ts < newestOfAll)) open.add(newest.key);
     return open;
 }
 

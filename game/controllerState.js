@@ -15,6 +15,7 @@ import { authFetch, API_BASE_URL, refreshGameStateFromCloud } from '../store/syn
 import { isTestGame } from '../store/models.js';
 import { currentGame } from '../utils/helpers.js';
 import { normalizeStamp, stampSaysChanged } from '../utils/changeStamp.js';
+import { announceNewCopies } from '../utils/otherCopies.js';
 import { logEvent } from '../ui/eventLogDisplay.js';
 import { showSelectTeamScreen } from '../teams/teamList.js';
 import { log } from '../utils/logger.js';
@@ -70,9 +71,17 @@ let currentPingIntervalMs = null;
 // the buttons anyway. This one is evidence-only — a manual button reveal is no
 // reason to triple our request rate.
 let multiCoachSeen = false;
-// Edge-trigger for the "you're open twice" warning, so it fires on the
-// transition rather than on every ping. Reset by stopControllerPolling().
+// Latch for the "you're open twice" warning against a server that only sends
+// the duplicate flag: once per game on screen. A server that names the other
+// copies gets once per copy instead (utils/otherCopies.js). Reset by
+// stopControllerPolling().
 let duplicateInstanceWarned = false;
+// Whether the last ping saw another live copy of this account in this game.
+// Roles are held by the account, so the copies share them: see
+// hasOtherCopyInGame(). Reset by stopControllerPolling().
+let otherCopyLive = false;
+// The "open twice" toast now showing, so a second one replaces it.
+let duplicateAccountToast = null;
 // Only used when sessionStorage is unavailable; see getInstanceId().
 let instanceIdFallback = null;
 
@@ -313,25 +322,65 @@ function getPingGameStamp(gameId) {
 }
 
 /**
- * Tell the coach once when the server sees this account pinging the same game
- * from two places. Edge-triggered: warn on the transition into the duplicate
- * state, and re-arm when it clears, so closing the second copy and reopening it
- * later warns again but a sustained duplicate doesn't nag every ping.
- * @param {boolean} isDuplicate
+ * Tell the coach when the server sees this account in the same game from
+ * another copy of the app. Once per other copy, not once per transition into
+ * the duplicate state: the server ages a copy out after a few missed pings
+ * (a tab in the background, a phone in a dead zone or in airplane mode), so
+ * the state flaps whenever either device is put down, and a warning re-armed
+ * by each clear came back every time the other copy did.
+ *
+ * @param {boolean} isDuplicate - the ping's `duplicateInstance`
+ * @param {string[]|undefined} otherInstances - the ping's `otherInstances`:
+ *     opaque tokens for this account's other live copies. Absent on a server
+ *     that predates it, which gets one warning per game on screen instead.
  */
-function warnOnDuplicateInstance(isDuplicate) {
-    if (isDuplicate === duplicateInstanceWarned) return;
-    duplicateInstanceWarned = isDuplicate;
-    if (!isDuplicate) return;
+function warnOnDuplicateInstance(isDuplicate, otherInstances) {
+    let warn;
+    if (Array.isArray(otherInstances)) {
+        warn = announceNewCopies(otherInstances);
+    } else {
+        warn = isDuplicate && !duplicateInstanceWarned;
+        if (isDuplicate) duplicateInstanceWarned = true;
+    }
+    if (!warn) return;
 
-    showControllerToast(
-        'This account is open on another device or tab. '
-        + 'Breakside tracks one coach per account, so the two copies can '
-        + 'overwrite each other — record from one of them.',
+    showDuplicateAccountToast();
+    log('🎮 Another copy of this account is in this game');
+}
+
+/**
+ * The "this account is open twice" toast. Shown when another copy is first
+ * seen (warnOnDuplicateInstance) and whenever a role button is tapped while
+ * one is in the game (handleRoleClick): roles are held by the account, so two
+ * copies of it cannot hold different ones, and the last line says what does
+ * give two devices their own roles.
+ */
+function showDuplicateAccountToast() {
+    if (duplicateAccountToast && duplicateAccountToast.parentElement) {
+        dismissToast(duplicateAccountToast);
+    }
+    duplicateAccountToast = showControllerToast(
+        'This account also has this game open on another device or tab. '
+        + 'Record on one at a time: if both record at once, only the most '
+        + 'recent play is kept.'
+        + '<br>To assign play-by-play and line-calling roles, create a '
+        + 'separate coach account at breakside.pro.',
         'warning',
-        8000
+        10000
     );
-    log('🎮 Duplicate instance detected for this account');
+}
+
+/**
+ * Whether another copy of this account was in this game at the last ping.
+ *
+ * The copies are one coach to the server: roles are keyed by user, so what
+ * one copy claims or releases, both do. Callers use this to keep one copy
+ * from giving up roles the other is still using (leaving the game), and to
+ * explain a role tap that cannot do what it looks like it does.
+ * @returns {boolean}
+ */
+function hasOtherCopyInGame() {
+    return otherCopyLive;
 }
 
 /**
@@ -404,7 +453,8 @@ async function pingController(gameId) {
             // No-ops unless the effective cadence actually moved.
             if (controllerPollIntervalId) installPingInterval();
 
-            warnOnDuplicateInstance(data.duplicateInstance === true);
+            otherCopyLive = data.duplicateInstance === true;
+            warnOnDuplicateInstance(otherCopyLive, data.otherInstances);
 
             // Stash the game change stamp for the in-game refresh loop. An
             // absent field (old server) stores null, which reads as "no
@@ -753,6 +803,7 @@ function stopControllerPolling() {
     currentPingIntervalMs = null;
     multiCoachSeen = false;
     duplicateInstanceWarned = false;
+    otherCopyLive = false;
     log('🎮 Controller polling stopped');
 }
 
@@ -854,8 +905,28 @@ document.addEventListener('visibilitychange', async () => {
         // Refresh game data from cloud to detect if another coach ended the game
         if (typeof refreshGameStateFromCloud === 'function') {
             try {
-                const result = await refreshGameStateFromCloud(gameId);
+                // A device that was recording keeps any play the server has
+                // not stored yet (offline play still in the queue): the pull
+                // must not replace it with the server's older copy. See
+                // store/sync.js refreshGameStateFromCloud.
+                const wasRecorder = controllerState.isActiveCoach;
+                const result = await refreshGameStateFromCloud(gameId, { keepUnsyncedPlay: wasRecorder });
                 if (result?.refreshed) recoveredStamp = result.stamp ?? null;
+                // Play arrived while this device was away: redraw from it,
+                // and, for a recorder, say that another device recorded it
+                // (game/gameScreenSync.js). The refresh loop will not: it is
+                // handed this pull's stamp below and skips its first tick.
+                if (result?.playChanged) {
+                    document.dispatchEvent(new CustomEvent('breakside:game-replaced', {
+                        detail: {
+                            gameId,
+                            source: wasRecorder ? 'other-device' : 'wake',
+                            scoreChanged: !!result.scoreChanged,
+                            pointCountChanged: !!result.pointCountChanged,
+                            first: !!result.first,
+                        },
+                    }));
+                }
             } catch (e) {
                 console.warn('🎮 Failed to refresh game state on wake:', e);
             }
@@ -1644,47 +1715,55 @@ function hideHandoffRequestUI() {
 }
 
 /**
- * Handle click on Active Coach button
+ * A tap on a role button: release the role if this account holds it, claim
+ * it (or ask its holder for it) if not.
+ *
+ * With another copy of this account in the game, the tap also explains
+ * itself: the role belongs to the account, so it cannot be given to this
+ * device and not that one. And a release is then only carried out when there
+ * is another coach to pass the role to. With nobody else in the game it would
+ * take the role from both copies and hand it to no one.
+ *
+ * @param {'activeCoach'|'lineCoach'} role
  */
-async function handleActiveCoachClick() {
+async function handleRoleClick(role) {
     const gameId = currentGameIdForPolling;
     if (!gameId) {
         showControllerToast('No active game', 'warning');
         return;
     }
-    
+
     const myUserId = getCurrentUserId();
-    const iHaveRole = controllerState.activeCoach?.userId === myUserId;
-    
+    const iHaveRole = controllerState[role]?.userId === myUserId;
+
+    if (otherCopyLive) {
+        showDuplicateAccountToast();
+        const anotherCoach = (controllerState.connectedCoaches?.length || 0) > 1;
+        if (iHaveRole && !anotherCoach) return;
+    }
+
     if (iHaveRole) {
         // Already have role - release it (no confirmation needed)
-        await releaseControllerRole(gameId, 'activeCoach');
-    } else {
-        // Request the role
+        await releaseControllerRole(gameId, role);
+    } else if (role === 'activeCoach') {
         await claimActiveCoach(gameId);
+    } else {
+        await claimLineCoach(gameId);
     }
+}
+
+/**
+ * Handle click on Active Coach button
+ */
+async function handleActiveCoachClick() {
+    await handleRoleClick('activeCoach');
 }
 
 /**
  * Handle click on Line Coach button
  */
 async function handleLineCoachClick() {
-    const gameId = currentGameIdForPolling;
-    if (!gameId) {
-        showControllerToast('No active game', 'warning');
-        return;
-    }
-    
-    const myUserId = getCurrentUserId();
-    const iHaveRole = controllerState.lineCoach?.userId === myUserId;
-    
-    if (iHaveRole) {
-        // Already have role - release it (no confirmation needed)
-        await releaseControllerRole(gameId, 'lineCoach');
-    } else {
-        // Request the role
-        await claimLineCoach(gameId);
-    }
+    await handleRoleClick('lineCoach');
 }
 
 /**
@@ -1752,6 +1831,10 @@ export {
     // game-screen role buttons (its old typeof-guarded bare references went
     // silently dead at C6a when this file became a module).
     handleActiveCoachClick, handleLineCoachClick,
+    hasOtherCopyInGame,
+    // showControllerToast writes its message as HTML: a caller that puts
+    // free text in one (a name, anything typed or synced) escapes it first.
+    escapeToastText,
 };
 // window survivor: late-bound back-edge hook (called window-qualified by
 // ui/panelSystem.js, which evaluates before this file)

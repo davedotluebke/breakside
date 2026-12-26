@@ -233,6 +233,89 @@ test.describe('solo ping backoff', () => {
     }
   });
 
+  test('the open-twice warning is given once per other copy, not each time it returns', async ({
+    page,
+    request,
+  }) => {
+    /**
+     * The server ages a copy out after a few missed pings, so the duplicate
+     * state flaps whenever the other device is put down: a tab in the
+     * background, a phone in a dead zone or in airplane mode. The warning
+     * used to re-arm on each clear and fire again on each return, which on a
+     * sideline is over and over. It is about a copy, not a moment: a copy
+     * that comes back is the same copy.
+     */
+    const gameId = await soloCoachInSettledGame(page, request, 'Backoff Returning Copy Team');
+    const warning = page.locator('.toast:not(.toast-hiding)', { hasText: 'open on another device' });
+
+    /** A second copy of the app, pinging until stopped. */
+    const runCopy = (instance: string) => {
+      let running = true;
+      const loop = (async () => {
+        while (running) {
+          await request
+            .post(`${BACKEND_URL}/api/games/${gameId}/ping`, {
+              headers: { ...coachHeaders(COACH_A), 'X-Breakside-Instance': instance },
+            })
+            .catch(() => {});
+          await new Promise((r) => setTimeout(r, PING_INTERVAL_MULTI_MS));
+        }
+      })();
+      return async () => { running = false; await loop; };
+    };
+
+    /** The page's own next ping that reports the duplicate state as `wanted`. */
+    const pageSeesDuplicate = (wanted: boolean) =>
+      page.waitForResponse(
+        async (r) =>
+          r.request().method() === 'POST' &&
+          r.url().endsWith(`/api/games/${gameId}/ping`) &&
+          r.ok() &&
+          (await r.json().catch(() => ({}))).duplicateInstance === wanted,
+        { timeout: PING_INTERVAL_SOLO_MS * 6 },
+      );
+
+    // The other copy arrives: warned, once, and told how two devices can
+    // hold different roles (two copies of one account cannot).
+    let stop = runCopy('the-phone');
+    try {
+      await expect(warning).toBeVisible({ timeout: PING_INTERVAL_SOLO_MS * 2 });
+      await expect(warning).toContainText(
+        'To assign play-by-play and line-calling roles, create a separate coach account at breakside.pro.',
+      );
+    } finally {
+      await stop();
+    }
+    await warning.locator('.toast-close').click();
+    await expect(warning).toHaveCount(0);
+
+    // It drops off (the page is told it is alone again) and comes back, twice.
+    for (let visit = 0; visit < 2; visit++) {
+      await pageSeesDuplicate(false);
+      const seenAgain = pageSeesDuplicate(true);
+      stop = runCopy('the-phone');
+      try {
+        await seenAgain;
+        // The response has been handled by the time the next ping answers.
+        await pageSeesDuplicate(true);
+        // Counted now, not awaited: toHaveCount(0) would wait out a warning
+        // that did fire (it dismisses itself after 8s) and then pass.
+        expect(await warning.count(), 'the same copy returning must not warn again').toBe(0);
+      } finally {
+        await stop();
+      }
+    }
+
+    // A different copy is news.
+    await pageSeesDuplicate(false);
+    stop = runCopy('a-tablet');
+    try {
+      await expect(warning).toBeVisible({ timeout: PING_INTERVAL_SOLO_MS * 2 });
+    } finally {
+      await stop();
+    }
+  });
+
   test('a backed-off coach keeps its roles', async ({ page, request }) => {
     /**
      * The failure this guards is silent and severe: ping slower than the

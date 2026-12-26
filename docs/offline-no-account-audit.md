@@ -31,6 +31,10 @@
 > (`store/localTeamView.js`, pinned by `tests/scenarios/13-offline-team-list.spec.ts`).
 > The other half of §2 — reaching that list with **no account at all** — is
 > unchanged and still blocked behind §1.
+>
+> **Update (2026-12-03):** §4's lesson applied to the rest of the shell. Font
+> Awesome (cdnjs) and Poppins / JetBrains Mono (Google Fonts) are now vendored
+> too, so icons and text no longer depend on a CDN offline. TODO.md § 1g.
 
 > **Closed out (2026-08-17, v2.0.0).** Everything above that was going to ship
 > has shipped and is live in production. **§1, the account-free half of §2, and

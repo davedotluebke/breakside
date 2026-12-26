@@ -32,7 +32,6 @@ import path from 'path';
 import { goToApp, openEditRoster, addPlayer, backToStartGame } from '../helpers/app';
 import { PHONES, Phone, userAgentFor } from './phones';
 import { auditLayout, installLayoutAudit, reachOf, LayoutIssue } from './layout-audit';
-import { serveFontsLocally } from './offline-fonts';
 
 const OUT = path.join(__dirname, 'shots', 'viewport');
 const DATA_DIR = path.join(__dirname, '..', 'test-data-dir');
@@ -175,7 +174,6 @@ for (const phone of phones) {
       // A clean team list for every phone: the list is membership-scoped, so
       // dropping the memberships hides the previous phones' teams.
       fs.rmSync(path.join(DATA_DIR, 'memberships'), { recursive: true, force: true });
-      await serveFontsLocally(page);
       await installLayoutAudit(page);
       await page.addInitScript(() => {
         localStorage.setItem('breakside_advanced_settings',

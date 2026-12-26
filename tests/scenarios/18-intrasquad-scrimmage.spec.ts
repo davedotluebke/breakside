@@ -648,4 +648,68 @@ test.describe('intrasquad scrimmage', () => {
     expect(blueEnded.points).toEqual([]);
     expect(blueEnded.scrimmageName).toBe('Tuesday practice');
   });
+  /**
+   * Where the Scrimmages group sits in the card (field request 2026-12-22):
+   * always first, but collapsed when a newer game is listed below it, so the
+   * newest game stays on screen; open when the scrimmage is the newest thing.
+   * The games are synced straight to the server: the order and the default
+   * open state are all this is about.
+   */
+  test('the Scrimmages group leads the card; it starts collapsed under a newer game', async ({ page }) => {
+    const ORDERER = 'scrimmage-orderer';
+    const OLDER = uniqueTeamName('Scrim Older Test');
+    const NEWER = uniqueTeamName('Scrim Newer Test');
+    const DAY = 86_400_000;
+    const now = Date.now();
+
+    await goToTeams(page, ORDERER);
+    for (const name of [OLDER, NEWER]) {
+      await createTeam(page, name);
+      await goToTeams(page, ORDERER);
+    }
+
+    const sync = async (teamName: string, id: string, startMs: number, extra: object) => {
+      const teamId = await serverTeamId(page, ORDERER, teamName);
+      const resp = await page.request.post(`${BACKEND_URL}/api/games/${id}/sync`, {
+        headers: coachHeaders(ORDERER),
+        data: {
+          id, teamId, team: teamName, opponent: 'Opp', startingPosition: 'offense',
+          scores: { team: 0, opponent: 0 }, points: [],
+          gameStartTimestamp: new Date(startMs).toISOString(), gameEndTimestamp: null,
+          ...extra,
+        },
+      });
+      expect(resp.ok(), `sync ${id}`).toBeTruthy();
+    };
+    const scrimmage = async (teamName: string, sid: string, startMs: number) => {
+      await sync(teamName, `${sid}-x`, startMs, { team: 'Red', opponent: 'Blue', scrimmageId: sid, scrimmageSquad: 'X' });
+      await sync(teamName, `${sid}-y`, startMs, { team: 'Blue', opponent: 'Red', scrimmageId: sid, scrimmageSquad: 'Y' });
+    };
+    const tag = Date.now().toString(36);
+
+    // OLDER: scrimmage two days ago, a game today, a game a week ago.
+    await scrimmage(OLDER, `scrim-old-${tag}`, now - 2 * DAY);
+    await sync(OLDER, `today-${tag}`, now - 60_000, { opponent: 'Newest Opp' });
+    await sync(OLDER, `lastweek-${tag}`, now - 7 * DAY, { opponent: 'Oldest Opp' });
+    // NEWER: scrimmage an hour ago, a game yesterday.
+    await scrimmage(NEWER, `scrim-new-${tag}`, now - 3_600_000);
+    await sync(NEWER, `yday-${tag}`, now - DAY, { opponent: 'Yesterday Opp' });
+
+    await goToTeams(page, ORDERER);
+
+    // Scrimmages first, then newest first; the group yields to today's game.
+    await expandCard(page, OLDER);
+    const olderRows = card(page, OLDER).locator('.team-games-container > *');
+    await expect(olderRows.nth(0)).toHaveClass(/scrimmages-group/);
+    await expect(olderRows.nth(0)).toHaveClass(/collapsed/);
+    await expect(olderRows.nth(1)).toContainText('Newest Opp');
+    await expect(olderRows.nth(2)).toContainText('Oldest Opp');
+
+    // The scrimmage is the newest thing on this card: open.
+    await expandCard(page, NEWER);
+    const newerRows = card(page, NEWER).locator('.team-games-container > *');
+    await expect(newerRows.nth(0)).toHaveClass(/scrimmages-group/);
+    await expect(newerRows.nth(0)).not.toHaveClass(/collapsed/);
+    await expect(newerRows.nth(1)).toContainText('Yesterday Opp');
+  });
 });

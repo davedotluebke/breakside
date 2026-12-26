@@ -23,7 +23,7 @@ Choices that matter:
 - **Clicks go through `press()`,** which clicks the way a finger could: directly, or by scrolling a real scroll container. It deliberately avoids Playwright's scrollIntoView, which will happily scroll an `overflow: hidden` box that no finger can scroll. A control nobody could reach is recorded as `unclickable` and clicked through the DOM so the walk goes on.
 - **The audit measures against the phone's width, not `window.innerWidth`.** Once anything overflows, a mobile browser widens the layout viewport to fit it, so `innerWidth` reports the overflow as normal (ARCHITECTURE.md § CSS Styling Gotchas).
 - **Clipping follows the containing-block chain.** An `overflow: hidden` ancestor does not clip a `position: fixed` or out-of-flow absolute descendant. The first version of the audit got this wrong and reported the whole game menu as hidden.
-- **Cloud sessions can't reach cdnjs,** so Font Awesome and the Google fonts are served from local npm packages when `BREAKSIDE_SWEEP_FONTS` points at them (`tests/sweep/offline-fonts.ts`). Without that, icon buttons render at the wrong width and the audit measures a layout no user sees.
+- **The audit needs the real fonts.** Without Font Awesome, icon buttons render at the wrong width; without Poppins, text measures narrower than users see. Both are vendored under `vendor/` since 2026-12, so the sweep gets them from the dev server with no setup. (Before that, the sweep served them from local npm packages through a `BREAKSIDE_SWEEP_FONTS` shim, because some cloud sessions could not reach cdnjs.)
 - **Chromium only.** Safari-specific behaviour (the `vh` unit, toolbar resizing) is invisible here; see ARCHITECTURE.md § CSS Styling Gotchas.
 
 ## What it found (2026-09-29, before the fixes)

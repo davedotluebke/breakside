@@ -562,10 +562,65 @@ def test_the_reported_copies_are_capped_and_fixed_size():
     """An instance id is whatever a client put in a header."""
     from storage.controller_storage import MAX_REPORTED_INSTANCES
     for i in range(MAX_REPORTED_INSTANCES + 5):
-        record_coach_ping("game-1", "user-alice", "Alice", f"inst-{i}-" + "x" * 500)
+        record_coach_ping("game-1", "user-alice", "Alice", f"inst-{i}-" + "x" * 40)
     result = record_coach_ping("game-1", "user-alice", "Alice", "inst-me")
     assert len(result["otherInstances"]) == MAX_REPORTED_INSTANCES
     assert all(len(t) == 12 for t in result["otherInstances"])
+
+
+@pytest.mark.parametrize("odd_id", [
+    "x" * 65,                      # one past the longest id kept
+    "x" * 8000,
+    "",
+    "has a space",
+    "semi;colon",
+    "slash/id",
+    "caf\u00e9",
+    "line\nbreak",
+    "trailing-newline\n",
+])
+def test_an_instance_id_not_of_the_expected_form_counts_as_none(odd_id):
+    """Such an id is not kept, not hashed, and never makes a duplicate."""
+    record_coach_ping("game-1", "user-alice", "Alice", "inst-phone")
+    result = record_coach_ping("game-1", "user-alice", "Alice", odd_id)
+
+    assert result["duplicateInstance"] is False
+    assert result["otherInstances"] == []
+    with _lock:
+        kept = _connected_coaches["game-1"]["user-alice"]["instances"]
+        assert list(kept) == ["inst-phone"]
+
+
+@pytest.mark.parametrize("app_id", [
+    "mb3k9x2a-4f7q1z0p",           # getInstanceId: time and random, base 36
+    "nostore-1a2b3c4d",            # its fallback without sessionStorage
+    "3f2b8c1e-9d4a-4c6b-8e21-0a7f5d9c2b10",
+    "x" * 64,                      # the longest id kept
+    "under_score-OK",
+])
+def test_the_ids_the_app_sends_are_kept(app_id):
+    record_coach_ping("game-1", "user-alice", "Alice", "inst-phone")
+    result = record_coach_ping("game-1", "user-alice", "Alice", app_id)
+
+    assert result["duplicateInstance"] is True
+    assert len(result["otherInstances"]) == 1
+
+
+def test_the_copies_kept_per_account_are_bounded_least_recent_first():
+    from storage.controller_storage import MAX_TRACKED_INSTANCES
+    for i in range(MAX_TRACKED_INSTANCES + 4):
+        record_coach_ping("game-1", "user-alice", "Alice", f"inst-{i}")
+
+    with _lock:
+        kept = _connected_coaches["game-1"]["user-alice"]["instances"]
+        assert len(kept) == MAX_TRACKED_INSTANCES
+        # The four seen longest ago went; the one that just pinged stayed.
+        assert not any(f"inst-{i}" in kept for i in range(4))
+        assert f"inst-{MAX_TRACKED_INSTANCES + 3}" in kept
+
+    # Another account in the same game has its own allowance.
+    bob = record_coach_ping("game-1", "user-bob", "Bob", "inst-bob")
+    assert bob["duplicateInstance"] is False
 
 
 def test_absent_instance_id_never_reports_a_duplicate():

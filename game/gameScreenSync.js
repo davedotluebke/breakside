@@ -12,6 +12,7 @@ import {
     saveAllTeamsData,
 } from '../store/storage.js';
 import { isScrimmageGame, describeSquadChange, pruneLinesToSquad } from '../store/scrimmage.js';
+import { otherDeviceMessage } from '../store/syncConflicts.js';
 import { currentGame, isPointInProgress } from '../utils/helpers.js';
 import { normalizeStamp, stampSaysChanged } from '../utils/changeStamp.js';
 import { eventRosterDiffers, describeEventRosterChange } from '../utils/gameRoster.js';
@@ -22,7 +23,7 @@ import {
 import {
     isGameScreenVisible, showGameScreen, hideGameScreen, resetAllPanelStates,
     getPanelState, setPanelState, MIN_PANEL_HEIGHT, FOLLOW_MIN_HEIGHT, updatePanelsForRole,
-    resetMultiCoachDetected,
+    resetMultiCoachDetected, isMultiCoachDetected,
 } from '../ui/panelSystem.js';
 import { startActiveGamePolling, stopActiveGamePolling } from '../teams/activeGamePolling.js';
 import { powerManager } from '../utils/powerManager.js';
@@ -457,15 +458,26 @@ function updateGameScreenRoleButtons(state) {
     
     // Show warning toast when both roles become unclaimed (once per transition)
     // Delay showing the warning to allow auto-assign to happen on first join
+    //
+    // Only while roles are in play: a second coach has been seen this game,
+    // or the role buttons were turned on from the menu (the panelSystem
+    // latch, which is also what shows the buttons and what the edit checks
+    // enforce roles by). With one account in the game, on one device or
+    // several, unclaimed roles block nothing and there is no button to tap.
+    // They are unclaimed there for up to a minute whenever a role was
+    // released: leaving a game and coming back, or another copy of the
+    // account leaving (the server holds off re-assigning after a release).
     const bothUnclaimed = !state.activeCoach && !state.lineCoach;
+    const rolesInPlay = isMultiCoachDetected() || (state.connectedCoaches?.length || 0) > 1;
+    const unclaimedMatters = bothUnclaimed && rolesInPlay;
     const timeSinceEntry = gameScreenEnteredAt ? (Date.now() - gameScreenEnteredAt) : 0;
     const delayElapsed = timeSinceEntry >= NO_ROLES_WARNING_DELAY_MS;
     
-    if (bothUnclaimed && !noRolesWarningToast && delayElapsed) {
+    if (unclaimedMatters && !noRolesWarningToast && delayElapsed) {
         if (typeof showControllerToast === 'function') {
             noRolesWarningToast = showControllerToast('No coach has claimed a role. Tap a role to claim it.', 'warning', 0);
         }
-    } else if (!bothUnclaimed && noRolesWarningToast) {
+    } else if (!unclaimedMatters && noRolesWarningToast) {
         // Dismiss the warning toast when someone claims a role
         if (typeof dismissToast === 'function') {
             dismissToast(noRolesWarningToast);
@@ -1186,6 +1198,56 @@ document.addEventListener('breakside:squad-changed', (e) => {
         if (text) showControllerToast(text, 'info', 8000);
     }
 });
+
+// The play of the game on screen was replaced with the server's, outside the
+// Line Coach / viewer refresh above (store/sync.js has already put it in
+// place). Redraw from it, and say so when it is news:
+//
+//   'other-device'  play recorded on another device was taken with nothing
+//                   of this device's set aside: the recorder's pull found it
+//                   (takeOtherDevicePlay), a sync from a stale copy was told
+//                   of it, or it arrived while this device was asleep.
+//                   Announced here, whatever tab is open.
+//   'conflict'      the server kept its copy over play this device sent; the
+//                   conflict toast (store/sync.js afterGameSync) says so.
+//   'wake'          a Line Coach or viewer woke to newer play: just redraw.
+document.addEventListener('breakside:game-replaced', (e) => {
+    const game = currentGameFn();
+    if (!game || !e.detail || game.id !== e.detail.gameId) return;
+    if (isGameScreenVisible()) {
+        updateGameScreenAfterRefresh();
+        updatePlayByPlayPanelState();
+    }
+    announceOtherDevicePlay(game, e.detail);
+});
+
+// The toast for play taken from another device, kept so a newer one replaces
+// it rather than stacking under it.
+let otherDeviceToast = null;
+
+/**
+ * Tell the coach that another device recorded into the game on screen. Two
+ * copies of one account both record as the Active Coach, so neither is the
+ * other's viewer: without this the play just changes under the coach.
+ *
+ * Not for every event the other device records: when its first play arrives
+ * since this device last recorded (`first`), and whenever the score or the
+ * number of points changes. In between, the log simply follows along, as it
+ * does for a Line Coach.
+ * @param {object} game - the Game on screen
+ * @param {{source: string, first: boolean, scoreChanged: boolean,
+ *     pointCountChanged: boolean}} detail
+ */
+function announceOtherDevicePlay(game, detail) {
+    if (detail.source !== 'other-device') return;
+    if (!detail.first && !detail.scoreChanged && !detail.pointCountChanged) return;
+    if (otherDeviceToast && otherDeviceToast.parentElement) dismissToast(otherDeviceToast);
+    otherDeviceToast = showControllerToast(otherDeviceMessage({
+        scoreChanged: detail.scoreChanged,
+        us: game.scores ? game.scores[Role.TEAM] : undefined,
+        them: game.scores ? game.scores[Role.OPPONENT] : undefined,
+    }), 'info', 6000);
+}
 
 // --- ES-module exports ---
 export {

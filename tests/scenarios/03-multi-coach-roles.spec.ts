@@ -8,8 +8,10 @@
  * Uses X-Test-User-Id header to distinguish coaches on the backend.
  */
 import { test, expect, Page, APIRequestContext } from '@playwright/test';
-import { BACKEND_URL, TEST_PARAMS } from '../helpers/constants';
-import { setupTeamWithPlayers, startGame } from '../helpers/app';
+import { BACKEND_URL, TEST_PARAMS, PING_INTERVAL_MULTI_MS, PING_INTERVAL_SOLO_MS } from '../helpers/constants';
+import {
+  setupTeamWithPlayers, startGame, selectAllPlayers, startPoint, weScoreSkip, expectScore,
+} from '../helpers/app';
 import { waitForGameOnServer, waitForMultiCoachSeen } from '../helpers/controllerApi';
 
 // ─── API helpers for Coach B ────────────────────────────────────────────────
@@ -274,5 +276,242 @@ test.describe('multi-coach roles', () => {
     expect(state.state.activeCoach.userId).toBe(COACH_A);
     expect(state.state.lineCoach.userId).toBe(COACH_A);
     expect(state.state.pendingHandoff).toBeNull();
+  });
+});
+
+// ─── One account on two devices ──────────────────────────────────────────────
+
+/**
+ * Roles are held by the account (keyed by user id), so two copies of one
+ * account are one coach to the server: what one claims or releases, both do.
+ * These cover what that means for the copy the coach is looking at.
+ *
+ * The other copy is simulated over the API with the same test user and a
+ * different X-Breakside-Instance, which is what a second copy of the app sends.
+ */
+test.describe('one account on two devices', () => {
+  test.describe.configure({ timeout: 120_000 });
+
+  const COACH = 'twice-coach';
+  const OTHER_COACH = 'twice-other-coach';
+  // The warning waits this long after entering the game (gameScreenSync.js
+  // NO_ROLES_WARNING_DELAY_MS) and is then raised on the next ping.
+  const WARNING_SETTLE_MS = 3000 + PING_INTERVAL_SOLO_MS * 2;
+
+  const noRolesWarning = (page: Page) =>
+    page.locator('#toastContainer .toast', { hasText: 'No coach has claimed a role' });
+  const openTwiceToast = (page: Page) =>
+    page.locator('#toastContainer .toast:not(.toast-hiding)', { hasText: 'open on another device' });
+
+  /** Team ids hash from the name: keep runs and repeats apart. */
+  const uniqueTeam = (name: string) => {
+    const info = test.info();
+    return `${name} ${info.workerIndex}-${info.repeatEachIndex}`;
+  };
+
+  /** The coach in a game on the server, holding both roles. */
+  async function coachInGame(page: Page, request: APIRequestContext, team: string) {
+    await page.goto(`/?${TEST_PARAMS}&testUserId=${COACH}`);
+    await expect(page.locator('#selectTeamScreen')).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('#splashScreen')).toHaveCount(0, { timeout: 10_000 });
+    await setupTeamWithPlayers(page, team);
+    await startGame(page, 'offense');
+    const gameId = await getGameId(page);
+    await waitForGameOnServer(request, gameId, COACH);
+    await expect
+      .poll(() => page.evaluate(() => (window as any).getControllerState?.()?.isActiveCoach === true), {
+        message: 'the page never got its roles', timeout: 15_000, intervals: [250],
+      })
+      .toBe(true);
+    return gameId;
+  }
+
+  /** Another copy of the app on this account, pinging until stopped. */
+  function runCopy(request: APIRequestContext, gameId: string, user: string, instance: string) {
+    let running = true;
+    const loop = (async () => {
+      while (running) {
+        await request
+          .post(`${BACKEND_URL}/api/games/${gameId}/ping`, {
+            headers: { ...coachHeaders(user), 'X-Breakside-Instance': instance },
+          })
+          .catch(() => {});
+        await new Promise((r) => setTimeout(r, PING_INTERVAL_MULTI_MS));
+      }
+    })();
+    return async () => { running = false; await loop; };
+  }
+
+  /** The page's next ping whose answer satisfies `wanted`. */
+  const pagePing = (page: Page, gameId: string, wanted: (body: any) => boolean) =>
+    page.waitForResponse(
+      async (r) =>
+        r.request().method() === 'POST' &&
+        r.url().endsWith(`/api/games/${gameId}/ping`) &&
+        r.ok() &&
+        wanted(await r.json().catch(() => ({}))),
+      { timeout: 15_000 },
+    );
+  const rolesVacant = (b: any) => !b.controllerState?.activeCoach && !b.controllerState?.lineCoach;
+
+  async function leaveGameFromMenu(page: Page) {
+    page.on('dialog', (d) => d.accept());   // "Leave this game?" (skipped for test teams)
+    await page.click('#gameMenuBtn');
+    await page.click('#menuLeaveGame');
+    await expect(page.locator('#selectTeamScreen')).toBeVisible({ timeout: 10_000 });
+  }
+
+  const release = (request: APIRequestContext, gameId: string, role: 'activeCoach' | 'lineCoach') =>
+    request.post(`${BACKEND_URL}/api/games/${gameId}/release`, {
+      headers: coachHeaders(COACH), data: { role },
+    });
+
+  async function recordAPoint(page: Page) {
+    await selectAllPlayers(page);
+    await startPoint(page);
+    await weScoreSkip(page);
+    await expectScore(page, 1, 0);
+  }
+
+  test('a coach alone who leaves and comes straight back is not told to claim a role', async ({
+    page, request,
+  }) => {
+    /**
+     * Leaving releases the roles, and the server holds off re-assigning them
+     * to that coach for a minute. Back in the game inside that minute, both
+     * roles read unclaimed. Alone, that blocks nothing and there are no role
+     * buttons on screen, so "Tap a role to claim it" has nothing to tap.
+     */
+    const team = uniqueTeam('Twice Rejoin Team');
+    const gameId = await coachInGame(page, request, team);
+    await leaveGameFromMenu(page);
+
+    const section = page.locator('.team-section', {
+      has: page.locator('.team-header-name', { hasText: team }),
+    });
+    await expect(section).toBeVisible({ timeout: 15_000 });
+    const games = section.locator('.team-games-container');
+    if (!(await games.isVisible())) await section.locator('.team-header-name').click();
+    const vacantSeen = pagePing(page, gameId, rolesVacant);
+    await section.locator('.game-item button', { hasText: 'Join' }).click();
+    await expect(page.locator('.game-screen-container')).toBeVisible({ timeout: 8_000 });
+    await vacantSeen;
+
+    await page.waitForTimeout(WARNING_SETTLE_MS);
+    // The warning never times out, so one that was raised is still up.
+    expect(await noRolesWarning(page).count()).toBe(0);
+    await recordAPoint(page);
+  });
+
+  test('roles released by the other copy: no "claim a role" warning here, and this copy still records', async ({
+    page, request,
+  }) => {
+    /**
+     * What a coach saw with one account on two phones: the other phone left
+     * the game (or an older build of it did), which released the account's
+     * roles on both, and both then showed the warning. Nothing is blocked:
+     * with one account in the game there is no one to arbitrate between.
+     */
+    const gameId = await coachInGame(page, request, uniqueTeam('Twice Released Team'));
+    const stop = runCopy(request, gameId, COACH, 'the-phone');
+    try {
+      await pagePing(page, gameId, (b) => b.duplicateInstance === true);
+      const vacantSeen = pagePing(page, gameId, rolesVacant);
+      expect((await release(request, gameId, 'activeCoach')).ok()).toBeTruthy();
+      expect((await release(request, gameId, 'lineCoach')).ok()).toBeTruthy();
+      await vacantSeen;
+
+      await page.waitForTimeout(WARNING_SETTLE_MS);
+      expect(await noRolesWarning(page).count()).toBe(0);
+      await recordAPoint(page);
+    } finally {
+      await stop();
+    }
+  });
+
+  test('one copy leaving the game leaves the roles with the copy still in it', async ({
+    page, request,
+  }) => {
+    const gameId = await coachInGame(page, request, uniqueTeam('Twice Leaving Team'));
+    const stop = runCopy(request, gameId, COACH, 'the-phone');
+    try {
+      await pagePing(page, gameId, (b) => b.duplicateInstance === true);
+      // Handled by the time the next one answers.
+      await pagePing(page, gameId, (b) => b.duplicateInstance === true);
+      await leaveGameFromMenu(page);
+
+      await page.waitForTimeout(PING_INTERVAL_MULTI_MS * 3);   // a release would have landed
+      const state = await getControllerState(request, gameId, COACH);
+      expect(state.state.activeCoach?.userId, 'the copy still in the game keeps Play-by-Play').toBe(COACH);
+      expect(state.state.lineCoach?.userId, 'the copy still in the game keeps Next Line').toBe(COACH);
+      expect(await page.locator('#toastContainer .toast', { hasText: 'Released' }).count()).toBe(0);
+    } finally {
+      await stop();
+    }
+  });
+
+  test('a coach alone who leaves still gives the roles up at once', async ({ page, request }) => {
+    const gameId = await coachInGame(page, request, uniqueTeam('Twice Solo Leave Team'));
+    await leaveGameFromMenu(page);
+    // Well inside the stale timeout, which would vacate them anyway.
+    await expect
+      .poll(async () => {
+        const s = await getControllerState(request, gameId, COACH);
+        return !s.state.activeCoach && !s.state.lineCoach;
+      }, { timeout: 2_000, intervals: [100] })
+      .toBe(true);
+  });
+
+  test('a role tap from one of two copies explains itself and gives nothing up', async ({
+    page, request,
+  }) => {
+    /**
+     * The role is the account's: it cannot go to this device and not that
+     * one. Tapping "You" used to release it for both, with nobody else in
+     * the game to take it.
+     */
+    const gameId = await coachInGame(page, request, uniqueTeam('Twice Role Tap Team'));
+    const stop = runCopy(request, gameId, COACH, 'the-phone');
+    try {
+      const toast = openTwiceToast(page);
+      await expect(toast).toBeVisible({ timeout: PING_INTERVAL_SOLO_MS * 3 });
+      await expect(toast).toContainText('create a separate coach account at breakside.pro');
+      await toast.locator('.toast-close').click();
+      await expect(toast).toHaveCount(0);
+
+      // Alone on the account, the role buttons are hidden: turn them on.
+      await page.click('#gameMenuBtn');
+      await page.click('#menuToggleRoleButtons');
+      await expect(page.locator('#gameActiveCoachBtn')).toBeVisible();
+      await expect(page.locator('#gameActiveCoachHolder')).toHaveText('You');
+
+      await page.click('#gameActiveCoachBtn');
+      await expect(toast).toBeVisible();
+      await expect(toast).toContainText('create a separate coach account at breakside.pro');
+
+      await page.waitForTimeout(PING_INTERVAL_MULTI_MS * 4);
+      const state = await getControllerState(request, gameId, COACH);
+      expect(state.state.activeCoach?.userId, 'the tap must not release the role').toBe(COACH);
+      await expect(page.locator('#gameActiveCoachHolder')).toHaveText('You');
+    } finally {
+      await stop();
+    }
+  });
+
+  test('with a second coach in the game, unclaimed roles are still warned about', async ({
+    page, request,
+  }) => {
+    /** The warning's real job: roles are enforced, the buttons are on screen. */
+    const gameId = await coachInGame(page, request, uniqueTeam('Twice Second Coach Team'));
+    const stop = runCopy(request, gameId, OTHER_COACH, 'another-coach');
+    try {
+      await waitForMultiCoachSeen(page);
+      await expect(page.locator('#gameActiveCoachBtn')).toBeVisible();
+    } finally {
+      await stop();   // gone again, so nothing re-assigns the roles to them
+    }
+    expect((await release(request, gameId, 'activeCoach')).ok()).toBeTruthy();
+    expect((await release(request, gameId, 'lineCoach')).ok()).toBeTruthy();
+    await expect(noRolesWarning(page)).toBeVisible({ timeout: 10_000 });
   });
 });

@@ -245,8 +245,17 @@ function serializeTeam(team) {
         // Legacy: embedded roster (kept for backward compatibility)
         teamRoster: team.teamRoster.map(player => serializePlayer(player)),
         
-        // Legacy: embedded games (kept for backward compatibility during migration)
-        games: team.games.map(game => serializeGame(game)),
+        // Legacy: embedded games (kept for backward compatibility during migration).
+        // basePlay and its mark are saved with the copy they describe, never
+        // in serializeGame: that output is what syncs and exports
+        // (ARCHITECTURE.md § Diverged game copies).
+        games: team.games.map(game => (game.basePlay
+            ? {
+                ...serializeGame(game),
+                basePlay: game.basePlay,
+                ...(game.baseMark ? { baseMark: game.baseMark } : {}),
+            }
+            : serializeGame(game))),
         
         lines: team.lines
     };
@@ -592,6 +601,8 @@ function deserializeGame(gameData) {
     // Phase 6b: Timer/cap settings
     game.gameDurationMinutes = gameData.gameDurationMinutes ?? 50;
     game.roundEndTime = gameData.roundEndTime || null;
+    game.basePlay = (typeof gameData.basePlay === 'string' && gameData.basePlay) || null;
+    game.baseMark = (game.basePlay && typeof gameData.baseMark === 'string' && gameData.baseMark) || null;
     applyGameInfo(game, gameData);
     
     // Phase 6b: Pending next line selections (migrate from existing games)

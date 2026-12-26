@@ -829,6 +829,13 @@ The service worker implements a network-first strategy with cache fallback:
 3. On failure (or timeout), serve from cache
 4. API calls to `api.breakside.pro` are never cached
 
+Only **same-origin** responses are ever cached, so anything the app shell loads
+from a CDN is missing offline. That is why `vendor/` holds supabase-js, Font
+Awesome and the Poppins / JetBrains Mono web fonts (`scripts/vendor-fonts.py`
+regenerates the fonts). Never add a third-party `<link>` or `<script>` to
+`index.html`, or a remote `url()` to a shell stylesheet: vendor it instead.
+`breakside_server/test_precache_manifest.py` fails on either.
+
 ---
 
 ## Backend Architecture
@@ -1558,7 +1565,7 @@ Events carry an ordered, free-form **phases** list, and each game carries an opt
 
 #### Team list groups
 
-Events, the Scrimmages group (§ Intrasquad Scrimmages) and each scrimmage inside it render through one frame, `buildGroupCard` in `teams/teamList.js`: a header whose top row (name, record, chevron) toggles the group, a button row and a body that hide while it is collapsed, so a closed group is one line. Standalone games are not groups. Which groups start open is the pure rule in `store/teamListGroups.js` (unit-tested): among a team's events and its Scrimmages group, the newest by activity and any with a coach in a game right now; the same rule again among the scrimmage sub-cards. A coach's toggle is remembered for the session in a module-level Map keyed `teamId|event:<id>` (and `|scrimmages`, `|scrimmage:<id>`), the same contract as the team cards' own expand state: the list redraws every few seconds and must not close a card under a finger. Scrimmages are deliberately *not* stored as a `TournamentEvent`: the two squad-games already say everything about themselves, an event's unit is the single game (the pairing into one scrimmage is what the card exists to show), `eventId` would pull the squad-games into every event consumer (the Line tab's event stats, event roster, `startNewEventGame`, the admin grouping script), and creation would need the server. The reuse is at the rendering layer only.
+Events, the Scrimmages group (§ Intrasquad Scrimmages) and each scrimmage inside it render through one frame, `buildGroupCard` in `teams/teamList.js`: a header whose top row (name, record, chevron) toggles the group, a button row and a body that hide while it is collapsed, so a closed group is one line. Standalone games are not groups. **Order**: the Scrimmages group leads the card whatever its age, then events and standalone games interleaved newest first (an event by its newest game, else its creation). Which groups start open is the pure rule in `store/teamListGroups.js` (unit-tested): among a team's events and its Scrimmages group, the newest by activity and any with a coach in a game right now; but the Scrimmages group (`yieldsToNewer`) starts collapsed when anything listed below it is newer, a standalone game included, so a newer game is never pushed down the screen by an open group of older scrimmages; the same rule again among the scrimmage sub-cards. A coach's toggle is remembered for the session in a module-level Map keyed `teamId|event:<id>` (and `|scrimmages`, `|scrimmage:<id>`), the same contract as the team cards' own expand state: the list redraws every few seconds and must not close a card under a finger. Scrimmages are deliberately *not* stored as a `TournamentEvent`: the two squad-games already say everything about themselves, an event's unit is the single game (the pairing into one scrimmage is what the card exists to show), `eventId` would pull the squad-games into every event consumer (the Line tab's event stats, event roster, `startNewEventGame`, the admin grouping script), and creation would need the server. The reuse is at the rendering layer only.
 
 ### Intrasquad Scrimmages
 
@@ -1921,8 +1928,8 @@ The point is privacy. A coach who wants to give a player (or a parent) their num
 
 Every sync operation sends the **complete game state**:
 
-- Average game size: ~6 KB (compresses to ~1.2 KB)
-- Sync time: ~25-50ms
+- Game size grows with play-by-play, not with anything else. Measured 2026-12-22 by serializing synthetic 28-point games with the app's own `serializeGame` (25-player roster): Simple mode (points only) ~15 K characters, ~1.5 KB gzipped; Full PBP at ~27 events a point (756 events) ~110 K, ~11 KB gzipped; the same in Field mode, every throw with coordinates, ~150 K, ~19 KB gzipped; an extreme 35-point Field game of 2,275 events ~410 K, ~52 KB gzipped. Version backups live only on the server; a device holds one copy of a synced game (in `teamsData`), plus one queued snapshot and one `localGames` copy while a sync is pending.
+- That matters for the device's storage: localStorage is about 5 MB a site, and `teamsData` is rewritten whole on every save, so on the order of 30-40 Full-PBP games saved on one device would fill it. Keeping copies of more games on a device (TODO: games never opened here are invisible offline) wants IndexedDB, not localStorage.
 - Simple, idempotent, easy to debug
 
 ```javascript
@@ -1965,8 +1972,23 @@ User creates/edits while offline:
 When online:
 4. Process sync queue
 5. POST to server
-6. Handle conflicts (last-write-wins)
+6. Diverged copies: the most recent play wins, the other is backed up (below)
 ```
+
+### Diverged game copies
+
+A whole-game sync used to be last-write-wins, so a phone that resumed a synced game offline and recorded into it silently overwrote anything recorded elsewhere meanwhile on reconnect, or was overwritten. Since 2026-12:
+
+- **Play token.** The server hashes a game's `points` into a short *play token* (`play_token`, `breakside_server/storage/game_conflict.py`). It leaves out scores, lines, squads and the end stamp, which move without anyone recording play. It is handed out on a sync that stored the writer's play (`play` in the response) and on `GET /api/games/{id}` (`X-Game-Play` header, exposed through CORS like `X-Game-Stamp`).
+- **Base.** Each Game on a device carries `basePlay`, the token of the server state its copy grew from. It is set by a sync of its play, by a pull it adopted (`loadGameFromCloud`, `refreshGameStateFromCloud`, `adoptServerCopyOfGame`), and saved with the copy in `teamsData` (`serializeTeam`), never in `serializeGame`, whose output is what syncs and exports. A saved copy and its base are written in the same `setItem`, so a base can be older than its copy (an app killed between a sync and the next save) but never newer. An older base can only cause a needless divergence check; a newer one would let a stale copy pass as a continuation. A queued snapshot carries its base as a field that `syncQueueItem` strips into the `X-Base-Play` request header. The server also drops a `basePlay` found in a body.
+- **Decision** (`resolve_divergence`, inside `save_game_version`'s lock, authoritative writers only). No base (a client older than this) means last-write-wins, as before. A base equal to the stored token is a straight continuation (recording, an undo, a Review edit) and is stored as before. Otherwise, if the play differs, the copies **diverged**: the one whose most recent recorded play is newer is kept (`newest_recorded_ms`: the latest event `at`, point start or point end; the incoming copy wins a tie). The rule trusts device clocks, so a stamp is believed only between 2015 and a day past the server's clock; outside that (a wildly wrong clock, a crafted body) it is ignored as if absent, so it can neither win every later divergence nor break the date conversion in the report. The body is client JSON throughout: no shape of `points` may raise. When the stored copy wins, it is kept the way a non-authoritative sync keeps it (`pendingNextLine` merged, squad and end adopted).
+- **Conflict.** If the losing copy holds play the kept one lacks (`unique_play`: point starts, events and results counted as a multiset, so the point clock ticking on one phone is not play), it is written to `games/<id>/conflicts/<timestamp>-<server|incoming>.json`, a folder version pruning leaves alone, and the response carries `conflict`. The folder keeps the newest 100 per game (`MAX_CONFLICT_BACKUPS`, env `BREAKSIDE_MAX_CONFLICT_BACKUPS`): real conflicts are a handful a game, and without a cap any coach account could fill the disk with crafted divergent syncs. They are whole game documents, so player erasure (`storage/erasure.py`) scrubs and counts them with the version backups. A loser with nothing of its own (a stale copy resynced, a copy that only caught up) is dropped without a backup or a report.
+- **Client** (`afterGameSync`, `store/sync.js`). `kept: "server"` makes the device take over the server's copy before it syncs that game again: in place if it is on screen (`breakside:game-replaced` redraws it), else in its saved team. Its base moves only after the swap, so a point recorded during the swap still reads as diverged and is not lost. A `conflict` shows a warning toast (`store/syncConflicts.js` `conflictMessage`, escaped with `escapeToastText` at the call: `showControllerToast` writes its message as HTML and this one names the team and opponent as typed) and is kept in `breakside_sync_conflicts` (last 20, cleared on sign-out), since a background sync's toast is easy to miss.
+- **Play mark.** The token is computed over the stored JSON and cannot be recomputed on a device, so a device cannot ask "is my play still my base?" with it. Its own counterpart is `baseMark` (`store/playMark.js`): a hash of the play as the device serializes it (each point's start, each event, each result; not the point clock), taken whenever `basePlay` is set and saved next to it. From a sync it is the mark of the snapshot that was *sent*, so play recorded while the request was in flight reads as unsynced. `holdsUnsyncedPlay` (`store/sync.js`) is the one test every replacement of a recorder's play goes through: a sync of the game waiting or in flight, a mark that no longer matches, or no mark at all (a copy from an older build) all mean "holds play the server has not judged", and that play is never replaced by a pull.
+- **Following the other copy.** The Active Coach pushes play and never pulled it, which is right between two coaches and wrong for two copies of *one* account: both hold the role (it is keyed by user), so each showed the other's play only when it next recorded something itself, by which time the two had diverged and one side's play was set aside. Now the recorder's pull (`refreshPendingLineFromCloud`, already fetching the whole document for the pending line) compares `X-Game-Play` with the copy's base, and `takeOtherDevicePlay` takes the server's play when it differs, the device holds nothing unsynced, and the base did not move while the pull was in flight (`baseEpoch`: a pull served before this device's own sync was stored must not roll it back). The same happens when a sync from a stale copy is answered `kept: "server"` with no conflict (a line edit made on a copy that had not caught up), and on wake. `breakside:game-replaced` carries `source: "other-device"` and the game screen (`announceOtherDevicePlay`, `game/gameScreenSync.js`) shows "This game was updated on another device", whatever tab is open: for the first play taken since this device last recorded, and whenever the score or the number of points changes. In between it follows quietly, as a Line Coach's screen does. A device that *does* hold unsynced play is left alone; it sends it and the rule above decides.
+- **Wake.** Wake recovery pulls the whole game for every role, the Active Coach included (to learn that the game ended). For a device that was recording it now passes `keepUnsyncedPlay`, and `refreshGameStateFromCloud` applies everything except the play when `holdsUnsyncedPlay`. Before, a phone woken with offline play still on its way up could pull the server's older copy over it; the queued snapshot then synced, but the screen went on from the old copy and the next save wrote it back over that play.
+- **The queue keeps the newest snapshot.** `addToSyncQueue` replaces an entity's waiting item, and `processSyncQueue` used to remove by type and id after a success, which also removed a newer snapshot queued while the older one was in flight: on a slow uplink the last thing recorded stayed on the phone until something else was saved. It now removes the item it sent, skips one that was replaced, and runs again at once for anything queued meanwhile. When a sync's play is stored, a newer snapshot of the same game still waiting has its base moved to it (`setBaseOnDevice`): it was taken from the same copy afterwards, and left on the old base an undo made in between would be judged against the play it undid.
+- **Not covered**: a Line Coach's sync (its play is ignored anyway); version restore (written verbatim); and an undo made on a device that is offline while another records, which can read as the older copy and lose to the server's (online, the other copy now takes the undo with the rest of the play). Restoring a backup from `conflicts/` is by hand for now. Tests: `breakside_server/test_game_conflict.py`, `tests/unit/syncConflicts.test.mjs`, `tests/unit/playMark.test.mjs`, `tests/scenarios/13-offline-team-list.spec.ts` (§ diverged copies of a game).
 
 ---
 
@@ -3202,6 +3224,47 @@ Four things about it are load-bearing:
   *only* to detect that, hold both copies fast, and warn. It is deliberately not
   an identity: sessionStorage only, never persisted, never keys connected
   coaches, and absent means "can't tell" rather than "duplicate". See TODO.md.
+  The warning is once per other *copy*, not once per transition into the
+  duplicate state: a copy ages out after 2.5 missed pings, so the state flaps
+  whenever either device is put down (a tab in the background, airplane mode),
+  and a warning re-armed by each clear came back every time the other copy did.
+  The ping names the account's other live copies (`otherInstances`: a 12-hex
+  hash of each instance id, at most 8, never the id itself, which is whatever a
+  client put in a header), and `utils/otherCopies.js` remembers which it has
+  announced, in sessionStorage like the instance id. The server keeps an id
+  only when it is of the form the app generates (at most 64 characters of
+  `[A-Za-z0-9_-]`; anything else counts as no id) and at most 16 per account
+  and game, dropping the copy seen least recently (`_usable_instance_id`,
+  `MAX_TRACKED_INSTANCES`). Against a server that
+  sends only the flag, the client warns once per game on screen. What the two
+  copies do about each other's play is § Diverged game copies (Following the
+  other copy).
+- **Two copies of one account share its roles.** Roles are keyed by user id
+  too, so what one copy claims or releases, both do, and a role cannot be
+  given to one device and not the other. Three places act on that
+  (`hasOtherCopyInGame`, `game/controllerState.js`, true while the last ping
+  reported another live copy):
+  - *Leave Game* releases the leaver's roles, and the server then holds off
+    auto-assigning to that user for `RELEASE_COOLDOWN_SECONDS` (60). From one
+    of two copies that took the roles from the copy still in the game for a
+    minute, so a copy that is not alone leaves without releasing. (Two
+    copies that leave together both skip it; the roles then lapse at the
+    stale timeout, as they do when a tab is simply closed.)
+  - A *role button* tapped from one of two copies shows the open-twice toast
+    again, whose last line says how two devices do get their own roles (a
+    separate coach account). A release is carried out only when another
+    coach is connected to take the role; with nobody else in the game it
+    would only strip it from both copies. Claims go through, so a vacant
+    role can always be taken back.
+  - The *"No coach has claimed a role"* warning is raised only while roles
+    are in play: the role-button latch is set (`isMultiCoachDetected`, a
+    second coach seen or the buttons turned on from the menu), which is also
+    what the edit checks enforce roles by. With one account in the game, on
+    one device or several, unclaimed roles block nothing and there is no
+    button to tap; they are unclaimed there for up to a minute after any
+    release, including a coach alone leaving a game and coming straight back.
+  Tests: `tests/scenarios/03-multi-coach-roles.spec.ts` (§ one account on two
+  devices).
 
 Two things about the instance header that look like problems and aren't. It
 doesn't add a CORS round trip — the ping already carries `Authorization` and a

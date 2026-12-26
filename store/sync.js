@@ -18,7 +18,7 @@ import { currentGame } from '../utils/helpers.js';
 // Import cycle with controllerState.js (it imports authFetch/API_BASE_URL from
 // here) — safe: both sides export hoisted function declarations used only at
 // call time, and neither top level calls into the other at eval time.
-import { showControllerToast } from '../game/controllerState.js';
+import { showControllerToast, escapeToastText } from '../game/controllerState.js';
 import { mergePendingNextLine } from './pendingLineLogic.js';
 import { newerSquadDefinition, applySquadDefinition, squadDefinition } from './scrimmage.js';
 import { makeAuthFetch } from './authFetchLogic.js';
@@ -27,6 +27,8 @@ import { isAllowedApiBase } from '../utils/apiOrigin.js';
 import {
     purgePlayerFromQueue, purgeTeamFromQueue, dropFromEntityMap, purgeDeadLetter,
 } from './erasureCleanup.js';
+import { recordSyncConflict, conflictMessage } from './syncConflicts.js';
+import { playMark } from './playMark.js';
 
 // =============================================================================
 // Configuration
@@ -385,19 +387,33 @@ async function processSyncQueue() {
         return (typeOrder[a.type] || 3) - (typeOrder[b.type] || 3);
     });
     
+    // Whether an item was left in the queue by a failure (it waits before the
+    // retry), as opposed to items queued while this pass ran (they go at once).
+    let failed = false;
+
     for (const item of sortedQueue) {
+        // Replaced while an earlier item was in flight (a newer save of the
+        // same entity): the newer snapshot is in the queue and goes on the
+        // next pass. Sending this stale one would only be overwritten.
+        if (!syncQueue.includes(item)) continue;
+
         try {
             await syncQueueItem(item);
-            
-            // Remove from queue on success
-            syncQueue = syncQueue.filter(qItem => 
-                !(qItem.type === item.type && qItem.id === item.id)
-            );
+
+            // Remove THIS item on success, not every item for the entity. A
+            // save made while it was in flight replaced it in the queue with
+            // a newer snapshot (addToSyncQueue), and removing by type and id
+            // dropped that one unsent: on a slow uplink the last thing
+            // recorded could sit on the phone until something else was saved.
+            const superseded = syncQueue.some(qItem =>
+                qItem !== item && qItem.type === item.type && qItem.id === item.id);
+            syncQueue = syncQueue.filter(qItem => qItem !== item);
             saveSyncQueue();
-            
-            // Clear _localOnly flag from local storage
-            clearLocalOnlyFlag(item.type, item.id);
-            
+
+            // Clear _localOnly flag from local storage (and the pending
+            // cache), unless a newer snapshot of the entity is still waiting.
+            if (!superseded) clearLocalOnlyFlag(item.type, item.id);
+
         } catch (error) {
             console.error(`❌ Failed to sync ${item.type} ${item.id}:`, error);
 
@@ -447,6 +463,8 @@ async function processSyncQueue() {
                         !(q.type === item.type && q.id === item.id)
                     );
                     quarantineSyncItem(queueItem);
+                } else {
+                    failed = true;
                 }
                 saveSyncQueue();
             }
@@ -455,9 +473,10 @@ async function processSyncQueue() {
     
     isSyncing = false;
     
-    // Retry remaining items after delay if still online
+    // What is left: an item that failed is retried after a delay; anything
+    // queued while this pass was running has not been tried yet and goes now.
     if (syncQueue.length > 0 && isOnline) {
-        setTimeout(processSyncQueue, 5000);
+        setTimeout(processSyncQueue, failed ? 5000 : 0);
     }
 }
 
@@ -467,14 +486,18 @@ async function processSyncQueue() {
 async function syncQueueItem(item) {
     const { type, action, id, data } = item;
     
-    // Strip _localOnly flag before sending to server (it's client-side only)
+    // Strip _localOnly flag before sending to server (it's client-side only),
+    // and a game's basePlay, which travels as a header (see below).
     let cleanData = data;
+    let basePlay = null;
     if (data && typeof data === 'object') {
         cleanData = { ...data };
         delete cleanData._localOnly;
+        basePlay = cleanData.basePlay || null;
+        delete cleanData.basePlay;
     }
     
-    let url, method, body;
+    let url, method, body, headers;
     
     switch (type) {
         case 'player':
@@ -519,6 +542,10 @@ async function syncQueueItem(item) {
                 url = `${API_BASE_URL}/api/games/${id}/sync`;
                 method = 'POST';
                 body = JSON.stringify(cleanData);
+                // The server state this copy grew from: lets the server tell
+                // a continuation from a diverged copy (ARCHITECTURE.md
+                // § Diverged game copies). None: last write wins, as before.
+                if (basePlay) headers = { 'X-Base-Play': basePlay };
             } else if (action === 'delete') {
                 url = `${API_BASE_URL}/api/games/${id}`;
                 method = 'DELETE';
@@ -551,7 +578,8 @@ async function syncQueueItem(item) {
     
     const response = await authFetch(url, {
         method: method,
-        body: body
+        body: body,
+        ...(headers ? { headers } : {}),
     });
     
     if (!response.ok) {
@@ -561,8 +589,280 @@ async function syncQueueItem(item) {
     
     const result = await response.json();
     log(`✅ Synced ${type} ${id}:`, result);
+
+    if (type === 'game' && method === 'POST' && result) {
+        await afterGameSync(id, cleanData, result);
+    }
     
     return result;
+}
+
+// =============================================================================
+// Play this device holds, and play recorded elsewhere
+// (ARCHITECTURE.md § Diverged game copies)
+// =============================================================================
+
+/**
+ * Moves whenever a copy's base does: a sync of this device's play was stored,
+ * or the server's play was taken. A pull that was in flight across such a
+ * move may show the server as it was before it, so it is never used to
+ * replace a recorder's play (takeOtherDevicePlay, refreshGameStateFromCloud).
+ */
+let baseEpoch = 0;
+
+/**
+ * The play last taken from the server: {gameId, mark}. While a copy's base
+ * mark still equals it, this device has recorded nothing since, so the next
+ * play taken continues the same run from the other device (not `first`).
+ */
+let lastTakenPlay = null;
+
+/** The mark of the play a Game holds now (store/playMark.js); null if unreadable. */
+function markOfGame(game) {
+    try {
+        return playMark(serializeGame(game).points);
+    } catch (error) {
+        console.warn('Could not mark the play of a game:', error);
+        return null;
+    }
+}
+
+/**
+ * Whether this device holds play of this game that the server has not
+ * stored: a sync of the game waiting or in flight, or play that differs from
+ * what its base was set from. A copy with no mark (saved by an older build,
+ * or still waiting for its first sync) counts as holding some: "unknown"
+ * must never read as "safe to replace".
+ */
+function holdsUnsyncedPlay(game) {
+    if (!game) return false;
+    if (hasPendingSync('game', game.id)) return true;
+    if (!game.baseMark) return true;
+    return markOfGame(game) !== game.baseMark;
+}
+
+/**
+ * Replace the play of the game on screen with the server's: points, scores,
+ * the last line used, and the base they now are (token and mark).
+ * @param {object} game - the Game on screen
+ * @param {object} gameData - the server's document for it
+ * @param {string|null} serverPlay - its play token (X-Game-Play)
+ * @returns {{scoreChanged: boolean, pointCountChanged: boolean,
+ *     playChanged: boolean, first: boolean}} `playChanged`: the server held
+ *     play this device had not seen. `first`: and it is the first taken since
+ *     this device last recorded its own, which is when the game screen
+ *     announces it; it stays quiet while the other device keeps recording.
+ */
+function applyServerPlay(game, gameData, serverPlay) {
+    const oldScores = game.scores ? { ...game.scores } : {};
+    const oldPointCount = game.points ? game.points.length : 0;
+    const previousBase = game.basePlay || null;
+    const continues = !!lastTakenPlay && lastTakenPlay.gameId === game.id
+        && !!game.baseMark && lastTakenPlay.mark === game.baseMark;
+
+    if (gameData.scores) {
+        game.scores = gameData.scores;
+    }
+
+    // The points array (the main game data), rebuilt as class instances via
+    // the shared helper from storage.js.
+    let replaced = false;
+    if (gameData.points && Array.isArray(gameData.points)) {
+        game.points = deserializePointsFromServer(gameData.points);
+        // This device's play is now the server's: so is its base.
+        game.basePlay = serverPlay || null;
+        game.baseMark = serverPlay ? markOfGame(game) : null;
+        baseEpoch += 1;
+        replaced = true;
+    }
+    if (gameData.lastLineUsed) {
+        game.lastLineUsed = gameData.lastLineUsed;
+    }
+
+    const newScores = game.scores || {};
+    const scoreChanged = newScores[Role.TEAM] !== oldScores[Role.TEAM]
+        || newScores[Role.OPPONENT] !== oldScores[Role.OPPONENT];
+    const pointCountChanged = (game.points ? game.points.length : 0) !== oldPointCount;
+    // Without tokens to compare (an older server), what can be seen stands in.
+    const playChanged = replaced && (previousBase && serverPlay
+        ? serverPlay !== previousBase
+        : (scoreChanged || pointCountChanged));
+    const first = playChanged && !continues;
+    if (playChanged) lastTakenPlay = { gameId: game.id, mark: game.baseMark };
+    return { scoreChanged, pointCountChanged, playChanged, first };
+}
+
+/**
+ * Tell the game screen that the play of the game on screen was replaced with
+ * the server's (game/gameScreenSync.js redraws, and announces play taken
+ * from another device).
+ * @param {string} gameId
+ * @param {'other-device'|'conflict'} source - 'other-device': play recorded
+ *     elsewhere was taken and nothing of this device's was set aside;
+ *     'conflict': the server kept its copy over play this device sent, and
+ *     the conflict toast already says so.
+ * @param {object} change - from applyServerPlay
+ */
+function announceGameReplaced(gameId, source, change = {}) {
+    document.dispatchEvent(new CustomEvent('breakside:game-replaced', {
+        detail: {
+            gameId, source,
+            scoreChanged: !!change.scoreChanged,
+            pointCountChanged: !!change.pointCountChanged,
+            first: !!change.first,
+        },
+    }));
+}
+
+/**
+ * The recorder's pull found play on the server that this device has not
+ * seen: take it, when that loses nothing.
+ *
+ * The Active Coach pushes play and otherwise never pulls it, which is right
+ * between two coaches but leaves two copies of ONE account blind to each
+ * other (both hold the role: it is keyed by user). Each then showed the
+ * other's play only when it next recorded something itself, by which time
+ * the two had diverged and one side's play was set aside. Taking the other
+ * copy's play as it lands means the next thing recorded here builds on it.
+ *
+ * Only when the server's play is not this copy's base (someone else stored
+ * it), this device holds nothing unsynced, and the base did not move while
+ * the pull was in flight. Otherwise nothing happens here: a device with play
+ * of its own sends it, and the server's rule decides.
+ *
+ * @param {object} game - the Game on screen
+ * @param {object} gameData - the server's document, just pulled
+ * @param {string|null} serverPlay - its play token (X-Game-Play)
+ * @param {number} epochAtRequest - baseEpoch when the pull was sent
+ * @returns {boolean} whether the play was taken
+ */
+function takeOtherDevicePlay(game, gameData, serverPlay, epochAtRequest) {
+    if (!serverPlay || !game.basePlay || serverPlay === game.basePlay) return false;
+    if (baseEpoch !== epochAtRequest || holdsUnsyncedPlay(game)) return false;
+    const change = applyServerPlay(game, gameData, serverPlay);
+    saveAllTeamsData({ syncCurrentGame: false });   // the copy and its base, together
+    log(`📥 Took play recorded on another device for ${game.id}`);
+    announceGameReplaced(game.id, 'other-device', change);
+    return true;
+}
+
+/**
+ * Act on what a game sync's response says about divergence
+ * (breakside_server/storage/game_conflict.py):
+ *
+ *   play      this device's play was stored: it is the new base.
+ *   kept      'server': another device's copy recorded more recently and was
+ *             kept, so this device takes it over (adoptServerCopyOfGame)
+ *             before anything else of this game is synced from the old copy.
+ *   conflict  the losing copy held play of its own and was backed up on the
+ *             server: tell the coach, and remember it.
+ *
+ * Never throws: the sync itself succeeded, and a failure here must not put
+ * the item back in the queue.
+ */
+async function afterGameSync(gameId, sent, result) {
+    try {
+        // What was sent, not what the device holds now: the coach may have
+        // recorded more while the request was in flight.
+        const sentMark = sent && Array.isArray(sent.points) ? playMark(sent.points) : null;
+        if (result.play) setBaseOnDevice(gameId, result.play, sentMark);
+        if (result.kept === 'server') {
+            await adoptServerCopyOfGame(gameId, { sentMark, conflict: !!result.conflict });
+        }
+        if (result.conflict) {
+            const detail = {
+                gameId, kept: result.conflict.kept, backup: result.conflict.backup || null,
+                team: sent && sent.team, opponent: sent && sent.opponent,
+            };
+            recordSyncConflict(detail);
+            log(`⚠️ Sync conflict on ${gameId}: kept the ${detail.kept === 'incoming' ? "device's" : "server's"} copy; backup ${detail.backup}`);
+            // The toast helper writes its message as HTML, and this one
+            // names the team and the opponent, which are free text.
+            showControllerToast(escapeToastText(conflictMessage(detail)), 'warning', 12000);
+            document.dispatchEvent(new CustomEvent('breakside:sync-conflict', { detail }));
+        }
+    } catch (error) {
+        console.error(`Handling the sync result for ${gameId} failed:`, error);
+    }
+}
+
+/**
+ * Replace this device's copy of a game with the server's, after the server
+ * kept its own copy over one this device sent. The game on screen is
+ * refreshed in place (and the screen told: `breakside:game-replaced`); a
+ * saved copy elsewhere is swapped. Only then does the base move to the
+ * server's play: until it has, a sync from the old copy still reads as
+ * diverged, so nothing the coach records in the meantime is lost. For the
+ * same reason the game on screen is left alone if the coach has recorded
+ * since the copy the server judged was sent (`sentMark`): that play goes up
+ * with the next sync, from the old base, and is judged in its turn.
+ * @param {string} gameId
+ * @param {{sentMark?: string|null, conflict?: boolean}} [options] - the mark
+ *     of the play that was sent; whether the server reported a conflict
+ *     (its toast then says what happened, so the screen adds nothing)
+ * @returns {Promise<boolean>} whether a copy was replaced
+ */
+async function adoptServerCopyOfGame(gameId, { sentMark = null, conflict = false } = {}) {
+    const onScreen = typeof currentGame === 'function' ? currentGame() : null;
+    if (onScreen && onScreen.id === gameId) {
+        const result = await refreshGameStateFromCloud(gameId, { onlyIfPlayMark: sentMark });   // sets the base
+        if (!result.refreshed || result.heldBack) return false;
+        saveAllTeamsData({ syncCurrentGame: false });
+        announceGameReplaced(gameId, conflict ? 'conflict' : 'other-device', result);
+        return true;
+    }
+
+    const isThis = g => g && (g.id === gameId || g.game_id === gameId);   // as savedGameOnDevice
+    const holders = teams.filter(team => (team.games || []).some(isThis));
+    if (holders.length === 0) return false;   // nothing saved here to replace
+    const response = await authFetch(`${API_BASE_URL}/api/games/${gameId}`);
+    if (!response.ok) return false;
+    const play = response.headers.get('X-Game-Play');
+    const fresh = deserializeGame(await response.json());
+    fresh.id = gameId;
+    fresh.basePlay = play || null;
+    fresh.baseMark = play ? markOfGame(fresh) : null;
+    holders.forEach(team => {
+        team.games = team.games.map(g => (isThis(g) ? fresh : g));
+    });
+    saveAllTeamsData({ syncCurrentGame: false });   // the copy and its base, together
+    log(`📥 Took over the server's copy of ${gameId}`);
+    return true;
+}
+
+/**
+ * This device's play of `gameId` was stored on the server as `play`: every
+ * copy of the game held in memory grew from it. `mark` is the mark of the
+ * play that was sent, so play recorded since reads as unsynced
+ * (holdsUnsyncedPlay). Saved with the copy at the next save; until then the
+ * saved copy keeps its older base, which errs toward the server checking for
+ * divergence, never away from it.
+ */
+function setBaseOnDevice(gameId, play, mark = null) {
+    teams.forEach(team => (team.games || []).forEach(g => {
+        if (g && (g.id === gameId || g.game_id === gameId)) {
+            g.basePlay = play;
+            g.baseMark = mark;
+        }
+    }));
+    // A newer snapshot of this game still waiting to go (saved while the one
+    // just stored was in flight) was taken from the same copy afterwards: it
+    // continues from what was stored, not from the base it was queued with.
+    // Left on the old base it would read as diverged, and an undo made in
+    // between would be judged against the play it undid.
+    let requeued = false;
+    syncQueue.forEach(item => {
+        if (item.type === 'game' && item.id === gameId && item.data && typeof item.data === 'object') {
+            item.data.basePlay = play;
+            requeued = true;
+        }
+    });
+    if (requeued) saveSyncQueue();
+    if (localGames[gameId]) {
+        localGames[gameId].basePlay = play;
+        saveLocalGames();
+    }
+    baseEpoch += 1;
 }
 
 /**
@@ -1247,6 +1547,10 @@ async function syncGameToCloud(game) {
     }
     
     const gameData = prepareGameForSync(game);
+    // The server state this snapshot grew from. Rides on the queued data (and
+    // the localGames copy, so a pending game reopened offline keeps it), and
+    // leaves as the X-Base-Play header, never in the body (syncQueueItem).
+    gameData.basePlay = game.basePlay || null;
     
     // Queue for sync
     addToSyncQueue('game', 'sync', game.id, gameData);
@@ -1317,8 +1621,45 @@ function localGameSummary(g) {
 }
 
 /**
- * Load a game from the server and deserialize it
- * @param {string} gameId 
+ * This device's saved copy of a game: the one in its stored teams
+ * (store/storage.js), which holds every game this device recorded plus any it
+ * opened from the server, as of its last save.
+ * Returned as a fresh object built the way a server download is
+ * (serialize → deserialize), so callers can't tell the two apart.
+ * @param {string} gameId
+ * @returns {Object|null}
+ */
+function savedGameOnDevice(gameId) {
+    for (const team of teams) {
+        const game = (team.games || []).find(g => g && (g.id === gameId || g.game_id === gameId));
+        if (game) {
+            const copy = deserializeGame(serializeGame(game));
+            copy.basePlay = game.basePlay || null;
+            copy.baseMark = game.baseMark || null;
+            copy.id = gameId;
+            return copy;
+        }
+    }
+    return null;
+}
+
+/**
+ * Load a game: a copy waiting to sync, else the server's, else (only when the
+ * server can't be reached) this device's saved copy.
+ *
+ * The last step is what makes a game open offline. Pending copies leave
+ * localGames once they sync, so without it the offline team list (drawn from
+ * the saved teams, teams/teamList.js) listed games that all failed with
+ * "Cannot load game: Offline" when tapped. Online the server's copy still
+ * wins: another coach may have recorded since this device last saved. Offline,
+ * this device's copy is the only one there is, as it already is for a game
+ * left open when the signal drops; if the game moves on elsewhere meanwhile,
+ * the copies have diverged, and the sync on reconnect keeps the one with the
+ * most recent play (ARCHITECTURE.md § Diverged game copies).
+ *
+ * A copy from the server carries the play token it matches (`basePlay`): if
+ * the caller keeps it (Resume, Review), that is what its next sync grew from.
+ * @param {string} gameId
  * @returns {Promise<Object>} The deserialized Game object
  */
 async function loadGameFromCloud(gameId) {
@@ -1328,7 +1669,12 @@ async function loadGameFromCloud(gameId) {
     }
 
     if (!isOnline) {
-        throw new Error('Cannot load game: Offline');
+        const saved = savedGameOnDevice(gameId);
+        if (saved) {
+            log(`📴 Offline: opening the copy of ${gameId} saved on this device`);
+            return saved;
+        }
+        throw new Error("This game isn't saved on this device, and it can't be downloaded while offline");
     }
 
     try {
@@ -1337,15 +1683,28 @@ async function loadGameFromCloud(gameId) {
             throw new Error(`Failed to load game: ${response.statusText}`);
         }
 
+        const play = response.headers.get('X-Game-Play');
         const gameData = await response.json();
 
         // deserializeGame comes from storage.js, which always loads before
         // this file (it also rebuilds points via deserializePointsFromServer)
         const game = deserializeGame(gameData);
         game.id = gameId;
+        game.basePlay = play || null;
+        game.baseMark = play ? markOfGame(game) : null;
         return game;
 
     } catch (error) {
+        // The browser still thought it was online but the request never got
+        // an answer (a dead-zone signal, a captive portal): same as offline.
+        // An HTTP error status is an answer, and isOfflineError leaves it alone.
+        if (isOfflineError(error)) {
+            const saved = savedGameOnDevice(gameId);
+            if (saved) {
+                log(`📴 Server unreachable: opening the copy of ${gameId} saved on this device`);
+                return saved;
+            }
+        }
         console.error(`Error loading game ${gameId}:`, error);
         throw error;
     }
@@ -1383,7 +1742,11 @@ async function fetchGameStamp(gameId) {
 /**
  * Refresh pending line selections from the cloud for the current game.
  * Used during active games to sync line selections between coaches.
- * Only updates pendingNextLine, not points or other game data.
+ * Updates pendingNextLine and the squad, not points or other game data: the
+ * caller is the Active Coach, whose play is the authority. The one exception
+ * is play another copy of the same account recorded, which is taken when
+ * this device holds nothing the server lacks (takeOtherDevicePlay); the game
+ * screen hears of it through `breakside:game-replaced`, not the return value.
  *
  * Three-valued on purpose, because the in-game refresh loop has to tell
  * "nothing to apply" apart from "we never reached the server" — it records a
@@ -1408,12 +1771,14 @@ async function refreshPendingLineFromCloud(gameId) {
     }
 
     try {
+        const epoch = baseEpoch;   // before the request: see takeOtherDevicePlay
         const response = await authFetch(`${API_BASE_URL}/api/games/${gameId}`);
         if (!response.ok) {
             console.warn('Failed to refresh pending line from cloud');
             return false;
         }
 
+        const serverPlay = response.headers.get('X-Game-Play');
         const gameData = await response.json();
 
         // Get the current game
@@ -1425,6 +1790,11 @@ async function refreshPendingLineFromCloud(gameId) {
         // Before the pending-line check: a squad edit can land on a game
         // with no planned line at all.
         adoptServerSquadDefinition(game, gameData);
+
+        // Play recorded on another copy of this account, if taking it loses
+        // nothing here. Before the end check below, which must still see
+        // this device's own gameEndTimestamp.
+        takeOtherDevicePlay(game, gameData, serverPlay, epoch);
 
         // Merge pendingNextLine - use server data if it's newer. A game with
         // no planned line yet (nobody has touched the Line tab) merges an
@@ -1457,18 +1827,39 @@ async function refreshPendingLineFromCloud(gameId) {
 
 /**
  * Refresh full game state from the cloud (points, scores, events).
- * Used by non-Active-Coach users to see game updates in real-time.
- * Active Coach should NOT call this - they are the authoritative source.
+ * Used by non-Active-Coach users to see game updates in real-time. The
+ * Active Coach is the authority on play and does not run this in the refresh
+ * loop; the two callers that do run it for a recorder say when the play must
+ * be left alone:
+ *
+ *   keepUnsyncedPlay  wake recovery, for a device that held the Active Coach
+ *                     role: play it holds that the server has not stored
+ *                     (holdsUnsyncedPlay) is kept. Without this, a phone
+ *                     woken with its offline play still queued could pull
+ *                     the server's older copy over it; the queued snapshot
+ *                     then synced, but the screen went on from the old copy
+ *                     and the next save wrote it back over the offline play.
+ *   onlyIfPlayMark    adoptServerCopyOfGame: replace only if the device
+ *                     still holds exactly the play it sent.
+ *
+ * Everything else in the document (end of game, pending line, squad) is
+ * applied either way.
+ *
  * @param {string} gameId - Game ID to refresh
+ * @param {{keepUnsyncedPlay?: boolean, onlyIfPlayMark?: string|null}} [options]
  * @returns {Promise<{refreshed: boolean, scoreChanged: boolean,
- *     pointCountChanged: boolean, gameJustEnded: boolean}>}
- *     refreshed=false means nothing was applied.
+ *     pointCountChanged: boolean, gameJustEnded: boolean, playChanged: boolean,
+ *     first: boolean, heldBack: boolean}>}
+ *     refreshed=false means nothing was applied. heldBack: the document was
+ *     applied but this device's play was left alone. playChanged / first:
+ *     see applyServerPlay.
  */
-async function refreshGameStateFromCloud(gameId) {
+async function refreshGameStateFromCloud(gameId, { keepUnsyncedPlay = false, onlyIfPlayMark = null } = {}) {
     // Uniform return shape: refreshed=false means nothing was applied
     // (offline, fetch failed, or the current game doesn't match gameId).
     const notRefreshed = {
         refreshed: false, scoreChanged: false, pointCountChanged: false, gameJustEnded: false,
+        playChanged: false, first: false, heldBack: false,
         // No payload was applied, so we hold no stamp to claim.
         stamp: null,
     };
@@ -1477,6 +1868,7 @@ async function refreshGameStateFromCloud(gameId) {
     }
 
     try {
+        const epoch = baseEpoch;   // before the request: see takeOtherDevicePlay
         const response = await authFetch(`${API_BASE_URL}/api/games/${gameId}`);
         if (!response.ok) {
             console.warn('Failed to refresh game state from cloud');
@@ -1498,30 +1890,25 @@ async function refreshGameStateFromCloud(gameId) {
             return notRefreshed;
         }
 
-        // Capture current state before overwriting to detect changes
-        const oldScores = game.scores ? { ...game.scores } : {};
-        const oldPointCount = game.points ? game.points.length : 0;
         const oldGameEnded = !!game.gameEndTimestamp;
 
-        // Update scores
-        if (gameData.scores) {
-            game.scores = gameData.scores;
-        }
-        
-        // Update points array (the main game data), rebuilding class
-        // instances via the shared helper from storage.js
-        if (gameData.points && Array.isArray(gameData.points)) {
-            game.points = deserializePointsFromServer(gameData.points);
-        }
+        // The play (scores, points, last line used), unless the caller says
+        // this device's own must be kept: decided here, after the response
+        // and with nothing awaited before it is applied.
+        let heldBack = false;
+        if (keepUnsyncedPlay) heldBack = baseEpoch !== epoch || holdsUnsyncedPlay(game);
+        if (onlyIfPlayMark) heldBack = heldBack || markOfGame(game) !== onlyIfPlayMark;
+        const change = heldBack
+            ? { scoreChanged: false, pointCountChanged: false, playChanged: false, first: false }
+            : applyServerPlay(game, gameData, response.headers.get('X-Game-Play'));
+        if (heldBack) log(`📥 Kept this device's unsynced play of ${gameId} over the server's copy`);
+        const { scoreChanged, pointCountChanged } = change;
 
         // Update other game metadata
         if (gameData.gameEndTimestamp) {
             game.gameEndTimestamp = new Date(gameData.gameEndTimestamp);
         }
-        if (gameData.lastLineUsed) {
-            game.lastLineUsed = gameData.lastLineUsed;
-        }
-        
+
         // Also update pendingNextLine (line selections) using same logic
         if (gameData.pendingNextLine) {
             game.pendingNextLine = mergePendingNextLine(
@@ -1532,12 +1919,7 @@ async function refreshGameStateFromCloud(gameId) {
         const squadChanged = adoptServerSquadDefinition(game, gameData);
 
         // Detect what changed
-        const newScores = game.scores || {};
-        const newPointCount = game.points ? game.points.length : 0;
         const gameJustEnded = !oldGameEnded && !!game.gameEndTimestamp;
-        const scoreChanged = newScores[Role.TEAM] !== oldScores[Role.TEAM]
-            || newScores[Role.OPPONENT] !== oldScores[Role.OPPONENT];
-        const pointCountChanged = newPointCount !== oldPointCount;
 
         if (scoreChanged || pointCountChanged || gameJustEnded) {
             log('📥 Refreshed game state from cloud — changes detected',
@@ -1545,7 +1927,10 @@ async function refreshGameStateFromCloud(gameId) {
         }
 
         // Return change details so callers can react (e.g. show a toast)
-        return { refreshed: true, scoreChanged, pointCountChanged, gameJustEnded, squadChanged, stamp };
+        return {
+            refreshed: true, scoreChanged, pointCountChanged, gameJustEnded, squadChanged, stamp,
+            playChanged: change.playChanged, first: change.first, heldBack,
+        };
 
     } catch (error) {
         console.error('Error refreshing game state:', error);
