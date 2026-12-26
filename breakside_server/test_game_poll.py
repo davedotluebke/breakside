@@ -327,6 +327,9 @@ class TestPingNamesTheCadence:
 
         assert body["duplicateInstance"] is True
         assert body["pingInterval"] == PING_INTERVAL_MULTI_MS
+        # The other copy is named, opaquely, so the client warns once per copy.
+        assert len(body["otherInstances"]) == 1
+        assert "inst-phone" not in body["otherInstances"][0]
 
 
 class TestFullGameCarriesItsStamp:
