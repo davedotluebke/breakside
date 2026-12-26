@@ -8,7 +8,7 @@ import {
     getSyncQueueItems, clearSyncQueue,
 } from '../store/sync.js';
 import { populateCloudTeamsAndGames } from './teamList.js';
-import { showControllerToast } from '../game/controllerState.js';
+import { showControllerToast, escapeToastText } from '../game/controllerState.js';
 import { escapeHtml } from '../utils/gameLogRenderer.js';
 import { isDiagnosticHost } from '../utils/diagnosticSurface.js';
 import { log } from '../utils/logger.js';
@@ -240,9 +240,13 @@ async function showConnectionInfo() {
     const version = window.APP_VERSION || '?';
     const build = window.APP_BUILD || '?';
 
+    // The toast below is markup (line breaks, buttons), so each value that
+    // goes into it is escaped where it is interpolated.
+    const esc = escapeToastText;
+
     // Start with basic info, update later if we find an update available
     const label = window.APP_DEPLOY_LABEL;
-    let versionLine = `Version: ${version} (Build ${build})${label ? ' [' + label + ']' : ''}`;
+    let versionLine = `Version: ${esc(version)} (Build ${esc(build)})${label ? ' [' + esc(label) + ']' : ''}`;
     let updateButton = '';
 
     // Check for updates if online (checkForAppUpdate is main.js-owned; stays
@@ -251,7 +255,7 @@ async function showConnectionInfo() {
         try {
             const updateInfo = await window.checkForAppUpdate();
             if (updateInfo.hasUpdate) {
-                versionLine = `Version: ${version} (Build ${build}) → <b>${updateInfo.latestBuild} available</b>`;
+                versionLine = `Version: ${esc(version)} (Build ${esc(build)}) → <b>${esc(updateInfo.latestBuild)} available</b>`;
                 updateButton = `<br><button onclick="confirmAppUpdate()" class="update-now-btn">Update Now</button>`;
             }
         } catch (e) {
@@ -299,12 +303,12 @@ async function showConnectionInfo() {
 
     // Info lines first, then the things you can press.
     const message = `${isOnline ? 'Online' : 'Offline'}<br>` +
-        `<span style="font-size:0.9em;">${versionLine}<br>User: ${userEmail}<br>Server: ${serverUrl}` +
+        `<span style="font-size:0.9em;">${versionLine}<br>User: ${esc(userEmail)}<br>Server: ${esc(serverUrl)}` +
         `${storageLine}${pendingLine}${powerLine}${updateButton}</span>`;
 
     if (typeof showControllerToast === 'function') {
         // Longer duration if update is available or pending items need action
-        showControllerToast(message, 'info', (updateButton || pendingLine) ? 8000 : 4000);
+        showControllerToast(message, 'info', (updateButton || pendingLine) ? 8000 : 4000, { html: true });
     }
 }
 
@@ -337,13 +341,13 @@ function showPowerReport() {
     const report = window.powerLog?.formatReport?.();
     if (!report) return;
 
-    const body = escapeHtml(report).replace(/\n/g, '<br>');
+    const body = escapeToastText(report).replace(/\n/g, '<br>');
     const message = `<b>Battery report</b><br>` +
         `<span style="font-size:0.85em;font-family:monospace;">${body}</span><br>` +
         `<button onclick="copyPowerReport()" class="update-now-btn">Copy</button>`;
 
     if (typeof showControllerToast === 'function') {
-        showControllerToast(message, 'info', 30000);
+        showControllerToast(message, 'info', 30000, { html: true });
     }
 }
 

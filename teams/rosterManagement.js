@@ -1320,7 +1320,7 @@ function stepEditPlayer(dir) {
         const saved = commitRosterPlayerEdit();
         if (!saved) return;
         showControllerToast(
-            `Saved ${escapeToastText(saved.name)}: ${changes.map(escapeToastText).join(', ')}`,
+            `Saved ${saved.name}: ${changes.join(', ')}`,
             'success', 3000
         );
         if (typeof editPlayerDialogContext.onChanged === 'function') {
@@ -1339,13 +1339,6 @@ function stepEditPlayer(dir) {
         void container.offsetWidth;  // restart the animation
         container.classList.add(dir > 0 ? 'edit-player-slide-next' : 'edit-player-slide-prev');
     }
-}
-
-// Toast text goes through innerHTML; player names are user input.
-function escapeToastText(text) {
-    return String(text).replace(/[&<>"']/g, c => (
-        { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
-    ));
 }
 
 // A horizontal swipe on the dialog steps players: left for next, right for

@@ -174,6 +174,7 @@ const standbyTimer = (function() {
             'info',
             0,   // persistent: we take it down ourselves
             {
+                html: true,   // idleToastMarkup: the bold number, the small hint line
                 onTap: () => cancelCountdown('toast-tap'),
                 onDismiss: () => { if (!dismissingSelf) cancelCountdown('toast-dismiss'); }
             }

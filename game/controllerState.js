@@ -366,7 +366,8 @@ function showDuplicateAccountToast() {
         + '<br>To assign play-by-play and line-calling roles, create a '
         + 'separate coach account at breakside.pro.',
         'warning',
-        10000
+        10000,
+        { html: true }   // the line break; nothing is interpolated
     );
 }
 
@@ -1197,23 +1198,35 @@ function getHandoffKey(handoff) {
     return `${handoff.requesterId}-${handoff.role}-${handoff.requestedAt}`;
 }
 
-/** Escape text destined for a toast's innerHTML (action labels). */
+/**
+ * Escape a value for a toast message that asked for markup (options.html on
+ * showControllerToast): whatever such a message interpolates that is not
+ * itself markup (a name, an address, a string from the server) goes through
+ * this at the point it is interpolated, so it shows as typed. Also used for
+ * the action labels below. A message without options.html needs none of
+ * this: it is shown as text.
+ */
 function escapeToastText(s) {
     return String(s == null ? '' : s)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 }
 
 /**
  * Show a toast notification for controller events
- * @param {string} message - Message to display
+ * @param {string} message - Message to display. Shown as text, exactly as
+ *   given, unless options.html is true: names and other free text can be
+ *   interpolated as they are.
  * @param {string} type - 'success', 'info', 'warning', 'error'
  * @param {number} duration - Duration in ms (default 4000)
- * @param {object} options - Optional: { onTap, onDismiss, actions }, where
- *   actions is [{label, onClick}] — pill buttons under the message; tapping
- *   one dismisses the toast and runs onClick.
+ * @param {object} options - Optional: { html, onTap, onDismiss, actions }.
+ *   html: true renders the message as markup (a line break, a bold counter,
+ *   a button); the caller then passes every value it interpolates through
+ *   escapeToastText. actions is [{label, onClick}] — pill buttons under the
+ *   message; tapping one dismisses the toast and runs onClick.
  */
 function showControllerToast(message, type = 'info', duration = 4000, options = {}) {
     const container = document.getElementById('toastContainer');
@@ -1248,11 +1261,20 @@ function showControllerToast(message, type = 'info', duration = 4000, options = 
 
     toast.innerHTML = `
         <i class="fas ${icons[type] || icons.info}"></i>
-        <span class="toast-message">${message}${actionsHtml}</span>
+        <span class="toast-message"></span>
         <button class="toast-close">
             <i class="fas fa-times"></i>
         </button>
     `;
+
+    // The message is text unless the caller asked for markup (options.html).
+    const messageEl = toast.querySelector('.toast-message');
+    if (options.html === true) {
+        messageEl.innerHTML = message;
+    } else {
+        messageEl.textContent = message;
+    }
+    if (actionsHtml) messageEl.insertAdjacentHTML('beforeend', actionsHtml);
 
     // Close button handler
     toast.querySelector('.toast-close').addEventListener('click', () => dismissToast(toast));
@@ -1584,8 +1606,11 @@ function showHandoffRequestUI(handoff) {
     const toast = document.createElement('div');
     toast.className = 'toast toast-handoff';
     toast.id = 'handoffToast'; // Add ID for easier debugging
+    // Built by hand rather than by showControllerToast (its own buttons and
+    // countdown), so the same rule is applied here: the requester's name is
+    // shown as typed.
     toast.innerHTML = `
-        <span class="toast-message"><strong>${requesterName}</strong> wants to take over <strong>${roleName}</strong></span>
+        <span class="toast-message"><strong>${escapeToastText(requesterName)}</strong> wants to take over <strong>${roleName}</strong></span>
         <div class="handoff-toast-buttons">
             <button class="handoff-circular-btn accept-btn" title="Accept">
                 <div class="countdown-overlay"></div>
@@ -1832,8 +1857,8 @@ export {
     // silently dead at C6a when this file became a module).
     handleActiveCoachClick, handleLineCoachClick,
     hasOtherCopyInGame,
-    // showControllerToast writes its message as HTML: a caller that puts
-    // free text in one (a name, anything typed or synced) escapes it first.
+    // showControllerToast shows its message as text. A caller that asks for
+    // markup (options.html) passes each value it interpolates through this.
     escapeToastText,
 };
 // window survivor: late-bound back-edge hook (called window-qualified by

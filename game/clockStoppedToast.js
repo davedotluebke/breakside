@@ -106,6 +106,7 @@ function buildToast(point) {
         `<span class="clock-stopped-for">${formatStopped(clockStoppedForMs(point))}</span>` +
         '<br><small class="toast-sub">Restarts on the next play you record</small>';
     const el = showControllerToast(message, 'warning', 0, {
+        html: true,   // the bold lead, the counter span, the small second line
         actions: [{ label: 'Restart clock', onClick: restartFromToast }],
         onDismiss: () => {
             if (removingOurselves) return;
