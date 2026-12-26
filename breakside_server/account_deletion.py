@@ -12,7 +12,7 @@ Three rules shape everything here:
    request. The router passes the id off the validated JWT and nothing else.
 
 2. **The Supabase auth identity dies first.** If the admin API call fails —
-   no ``SUPABASE_SERVICE_KEY``, network error, non-2xx — the whole operation
+   no admin key configured, network error, non-2xx — the whole operation
    fails and *nothing local is touched*. The alternative failure mode
    (local data gone, auth identity alive) leaves someone who can still sign
    in to an account whose server-side record has vanished; every subsequent
@@ -140,12 +140,27 @@ def _empty_counts() -> Dict[str, int]:
 # Supabase admin identity deletion
 # =============================================================================
 
+def _admin_headers(admin_key: str) -> Dict[str, str]:
+    """Request headers that carry a Supabase admin key.
+
+    The legacy ``service_role`` key is a JWT and goes on both headers, as it
+    always has. A secret API key (``sb_secret_...``) is not a JWT: Supabase
+    wants it on ``apikey`` alone and rejects it as a bearer token.
+    """
+    headers = {"apikey": admin_key}
+    if admin_key.startswith("eyJ") and admin_key.count(".") == 2:
+        headers["Authorization"] = f"Bearer {admin_key}"
+    return headers
+
+
 async def delete_supabase_auth_user(user_id: str) -> None:
     """Delete the Supabase ``auth.users`` row for ``user_id``.
 
-    Requires the service key, which is why this is the *first* destructive
-    step: a deployment without it must not be able to strip a user's data and
-    leave them able to sign back in.
+    Requires an admin key, which is why this is the *first* destructive
+    step: a deployment without one must not be able to strip a user's data and
+    leave them able to sign back in. ``SUPABASE_SECRET_KEY`` (a secret API
+    key, ``sb_secret_...``) is used when set, else ``SUPABASE_SERVICE_KEY``
+    (the legacy ``service_role`` JWT).
 
     A 404 counts as success — the identity is gone, which is all this step is
     asked to guarantee, and it makes a retry after a partial failure work.
@@ -156,22 +171,24 @@ async def delete_supabase_auth_user(user_id: str) -> None:
     """
     # Read through the module so a test (or a runtime env change) can patch it.
     base_url = (getattr(config, "SUPABASE_URL", "") or "").rstrip("/")
-    service_key = getattr(config, "SUPABASE_SERVICE_KEY", "") or ""
+    admin_key = (
+        getattr(config, "SUPABASE_SECRET_KEY", "")
+        or getattr(config, "SUPABASE_SERVICE_KEY", "")
+        or ""
+    ).strip()
 
-    if not base_url or not service_key:
+    if not base_url or not admin_key:
         raise AuthIdentityDeletionFailed(
             "This server is not configured to delete Supabase accounts "
-            "(SUPABASE_SERVICE_KEY is not set). Nothing was deleted.",
+            "(neither SUPABASE_SECRET_KEY nor SUPABASE_SERVICE_KEY is set). "
+            "Nothing was deleted.",
             configured=False,
         )
 
     import httpx
 
     url = f"{base_url}/auth/v1/admin/users/{user_id}"
-    headers = {
-        "apikey": service_key,
-        "Authorization": f"Bearer {service_key}",
-    }
+    headers = _admin_headers(admin_key)
 
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:

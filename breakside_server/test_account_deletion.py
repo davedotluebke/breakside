@@ -359,6 +359,7 @@ class TestAuthIdentityFailure:
         self, client, seeded, monkeypatch, no_supabase_calls
     ):
         import config
+        monkeypatch.setattr(config, "SUPABASE_SECRET_KEY", "")
         monkeypatch.setattr(config, "SUPABASE_SERVICE_KEY", "")
         monkeypatch.setattr(config, "SUPABASE_URL", "https://example.invalid")
 
@@ -400,10 +401,77 @@ class TestAuthIdentityFailure:
         import account_deletion
         import config
 
+        monkeypatch.setattr(config, "SUPABASE_SECRET_KEY", "")
         monkeypatch.setattr(config, "SUPABASE_SERVICE_KEY", "")
         with pytest.raises(account_deletion.AuthIdentityDeletionFailed) as exc:
             asyncio.run(account_deletion.delete_supabase_auth_user("whoever"))
         assert exc.value.configured is False
+
+
+# =============================================================================
+# Which admin key is sent, and on which headers
+# =============================================================================
+
+# Shaped like the two kinds of key, assembled so that neither is a literal a
+# secret scanner could mistake for a real one.
+SECRET_API_KEY = "sb_secret_" + "example-not-a-real-key"
+LEGACY_SERVICE_KEY = ".".join(
+    ["eyJhbGciOiJIUzI1NiJ9", "eyJyb2xlIjoic2VydmljZV9yb2xlIn0", "bm90LWEtcmVhbC1zaWduYXR1cmU"])
+
+
+class TestAdminKey:
+    def _delete(self, monkeypatch, *, secret_key, service_key, status=200):
+        """Run the Supabase call against a stubbed HTTP client; return what it sent."""
+        import asyncio
+
+        import httpx
+
+        import account_deletion
+        import config
+
+        sent = {}
+
+        async def _fake_delete(client, url, **kwargs):
+            sent["url"] = url
+            sent["headers"] = dict(kwargs.get("headers") or {})
+            return httpx.Response(status, json={})
+
+        monkeypatch.setattr(httpx.AsyncClient, "delete", _fake_delete)
+        monkeypatch.setattr(config, "SUPABASE_URL", "https://project.example.test/")
+        monkeypatch.setattr(config, "SUPABASE_SECRET_KEY", secret_key)
+        monkeypatch.setattr(config, "SUPABASE_SERVICE_KEY", service_key)
+        asyncio.run(account_deletion.delete_supabase_auth_user("user-123"))
+        return sent
+
+    def test_a_secret_api_key_goes_on_the_apikey_header_only(self, monkeypatch):
+        """It is not a JWT; Supabase rejects it as a bearer token."""
+        sent = self._delete(monkeypatch, secret_key=SECRET_API_KEY, service_key="")
+        assert sent["url"] == "https://project.example.test/auth/v1/admin/users/user-123"
+        assert sent["headers"] == {"apikey": SECRET_API_KEY}
+
+    def test_the_legacy_service_key_still_goes_on_both_headers(self, monkeypatch):
+        sent = self._delete(monkeypatch, secret_key="", service_key=LEGACY_SERVICE_KEY)
+        assert sent["headers"] == {
+            "apikey": LEGACY_SERVICE_KEY,
+            "Authorization": f"Bearer {LEGACY_SERVICE_KEY}",
+        }
+
+    def test_the_secret_api_key_wins_when_both_are_set(self, monkeypatch):
+        sent = self._delete(
+            monkeypatch, secret_key=SECRET_API_KEY, service_key=LEGACY_SERVICE_KEY)
+        assert sent["headers"] == {"apikey": SECRET_API_KEY}
+
+    def test_surrounding_whitespace_in_the_setting_is_not_sent(self, monkeypatch):
+        sent = self._delete(monkeypatch, secret_key=f"  {SECRET_API_KEY}\n", service_key="")
+        assert sent["headers"] == {"apikey": SECRET_API_KEY}
+
+    def test_a_refusal_is_still_a_failure_with_the_new_key(self, monkeypatch):
+        import account_deletion
+
+        with pytest.raises(account_deletion.AuthIdentityDeletionFailed) as exc:
+            self._delete(monkeypatch, secret_key=SECRET_API_KEY, service_key="", status=401)
+        assert exc.value.configured is True
+        assert SECRET_API_KEY not in str(exc.value)
 
 
 # =============================================================================

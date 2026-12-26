@@ -21,7 +21,8 @@ from fastapi.staticfiles import StaticFiles
 # routers/_shared.py.
 try:
     from config import HOST, PORT, DEBUG, ALLOWED_ORIGINS
-    from auth.jwt_validation import assert_auth_configured
+    from auth.jwt_validation import assert_auth_configured, start_loading_signing_keys
+    from auth import signing_keys
     from storage.file_utils import assert_data_dir_writable
     from narration import router as narration_router
     from narration_lineup import router as narration_lineup_router
@@ -32,7 +33,11 @@ try:
     import routers
 except ImportError:
     from breakside_server.config import HOST, PORT, DEBUG, ALLOWED_ORIGINS
-    from breakside_server.auth.jwt_validation import assert_auth_configured
+    from breakside_server.auth.jwt_validation import (
+        assert_auth_configured,
+        start_loading_signing_keys,
+    )
+    from breakside_server.auth import signing_keys
     from breakside_server.storage.file_utils import assert_data_dir_writable
     from breakside_server.narration import router as narration_router
     from breakside_server.narration_lineup import router as narration_lineup_router
@@ -59,9 +64,14 @@ RECEIVE_SHUTDOWN_SECONDS = 25
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Fail fast on a broken auth config (auth required, no JWT secret)
-    # instead of 500ing on every request after a seemingly clean boot.
+    # Fail fast on a broken auth config (auth required, nothing a token
+    # could be verified with) instead of rejecting every request after a
+    # seemingly clean boot.
     assert_auth_configured()
+    # Start loading the Supabase project's public signing keys. Not awaited
+    # and never fatal: an unreachable Supabase must not keep the API from
+    # starting, and the keys are fetched on demand anyway.
+    start_loading_signing_keys()
     # Fail fast if the data dir isn't writable (and log any unwritable
     # nested dirs) instead of 500ing on every later save. Root-owned dirs
     # from scripts run as root are the known way this breaks (2026-07-03).
@@ -82,6 +92,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        signing_keys.stop()
         if poller_task:
             stop_polling.set()
             try:

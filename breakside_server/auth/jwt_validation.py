@@ -8,15 +8,30 @@ Supabase issues JWTs that we validate server-side. The JWT contains:
 - aud: Audience (should be "authenticated")
 - role: Usually "authenticated" for logged-in users
 
-We verify the signature using Supabase's JWT secret.
+Two kinds of signature are accepted, each only when the server is configured
+for it (ARCHITECTURE.md § Token verification):
+
+- **Public key (ES256 or RS256)**, checked against the key set the project
+  publishes. Needs ``SUPABASE_URL``; see ``signing_keys.py``.
+- **Shared secret (HS256)**, the project's legacy JWT secret. Accepted only
+  while ``SUPABASE_JWT_SECRET`` is set. Once a project signs with a public key
+  and its last shared-secret token has expired, unset the variable and this
+  kind of token stops being accepted at all.
+
+A token's header selects which of the configured checks applies. It never gets
+to pick the key or the algorithm: a shared-secret token is only ever checked
+against the secret, a public-key token only against the published key it
+names and only with the one algorithm that key's type implies.
 """
 
 import jwt
 import logging
 from datetime import datetime, timezone
-from typing import Optional, Set, Tuple
+from typing import Any, Optional, Set, Tuple
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+
+from . import signing_keys
 
 logger = logging.getLogger(__name__)
 
@@ -39,95 +54,171 @@ def get_jwt_secret() -> str:
     return os.getenv("SUPABASE_JWT_SECRET", SUPABASE_JWT_SECRET)
 
 
-def assert_auth_configured() -> None:
-    """Fail fast at startup if auth is required but no JWT secret is set.
+# Signature algorithms of the tokens checked against the published key set.
+ASYMMETRIC_ALGORITHMS = ("ES256", "RS256")
 
-    Without this, a misconfigured server boots fine and then 500s on every
-    authenticated request (get_jwt_secret is read per-request). Called from
-    the app lifespan in main.py, so uvicorn refuses to start — and systemd
-    marks the unit failed — instead of serving a broken API.
+
+def assert_auth_configured() -> None:
+    """Fail fast at startup if auth is required but no token could ever verify.
+
+    The server needs at least one of ``SUPABASE_URL`` (public-key tokens,
+    checked against the project's published keys) and ``SUPABASE_JWT_SECRET``
+    (shared-secret tokens). Without this check a misconfigured server boots
+    fine and then rejects every authenticated request. Called from the app
+    lifespan in main.py, so uvicorn refuses to start, and systemd marks the
+    unit failed, instead of serving a broken API.
 
     Raises:
-        RuntimeError: If auth_required() and SUPABASE_JWT_SECRET is empty.
+        RuntimeError: If auth_required() and neither setting is usable.
     """
-    if auth_required() and not get_jwt_secret():
+    if not auth_required():
+        return
+    with_secret = bool(get_jwt_secret())
+    with_public_keys = signing_keys.configured()
+    if not (with_secret or with_public_keys):
         raise RuntimeError(
-            "SUPABASE_JWT_SECRET is not set but auth is required "
-            "(BREAKSIDE_AUTH_REQUIRED defaults to true) — no request could "
-            "ever authenticate. Set SUPABASE_JWT_SECRET, or explicitly set "
-            "BREAKSIDE_AUTH_REQUIRED=false for a local/dev server."
+            "Auth is required (BREAKSIDE_AUTH_REQUIRED defaults to true) but "
+            "no token could ever verify: set SUPABASE_URL to the project's "
+            "https:// address (tokens signed with its signing keys are checked "
+            "against the public keys it publishes), or SUPABASE_JWT_SECRET "
+            "(tokens signed with the legacy shared secret), or both. For a "
+            "local/dev server, explicitly set BREAKSIDE_AUTH_REQUIRED=false."
         )
+    logger.info(
+        "Token verification: public signing keys %s, shared secret (HS256) %s",
+        "on" if with_public_keys else "off (no usable SUPABASE_URL)",
+        "on" if with_secret else "off (SUPABASE_JWT_SECRET is not set)",
+    )
 
 
-def verify_supabase_token(token: str) -> dict:
+def start_loading_signing_keys() -> None:
+    """Begin fetching the project's public signing keys (app startup).
+
+    Not awaited and never fatal: an unreachable Supabase must not keep the
+    API from starting, and the keys are fetched on demand anyway. Nothing to
+    do for a server that runs without auth.
+    """
+    if auth_required():
+        signing_keys.refresh_in_background_if_stale()
+
+
+def _unauthorized(detail: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=detail,
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def _decode(token: str, key: Any, algorithm: str, *, require_exp: bool = False) -> dict:
+    """Verify signature, expiry and audience with exactly one algorithm."""
+    try:
+        return jwt.decode(
+            token,
+            key,
+            algorithms=[algorithm],
+            audience="authenticated",  # Supabase sets this for authenticated users
+            options={"require": ["exp"]} if require_exp else None,
+        )
+    except jwt.ExpiredSignatureError:
+        raise _unauthorized("Token has expired")
+    except jwt.InvalidAudienceError:
+        raise _unauthorized("Invalid token audience")
+    except jwt.InvalidTokenError as e:
+        raise _unauthorized(f"Invalid token: {str(e)}")
+    except Exception:
+        # Nothing a caller sends as a token may turn into a 500.
+        logger.warning("Unexpected error while verifying a token", exc_info=True)
+        raise _unauthorized("Invalid token")
+
+
+# Which kinds of token this process has accepted so far: one log line the
+# first time each is seen, so an operator switching signing keys can watch the
+# change arrive (and see the old kind stop after a restart).
+_accepted_kinds: Set[str] = set()
+
+
+def _note_accepted(kind: str) -> None:
+    if kind not in _accepted_kinds:
+        _accepted_kinds.add(kind)
+        logger.info("First token accepted since start that was signed with %s", kind)
+
+
+async def verify_supabase_token(token: str) -> dict:
     """
     Verify a Supabase JWT and return the decoded payload.
-    
+
     Args:
         token: The JWT string (without "Bearer " prefix)
-        
+
     Returns:
         Decoded JWT payload with user info
-        
+
     Raises:
-        HTTPException: If token is invalid, expired, or verification fails
+        HTTPException 401: the token is invalid, expired, or of a kind this
+            server is not configured to accept.
+        HTTPException 503: the token names a signing key this server has not
+            seen and the project's key set could not be fetched. The token may
+            be perfectly good, so the answer is "retry", not "sign in again".
     """
-    jwt_secret = get_jwt_secret()
-    if not jwt_secret:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Server authentication not configured (missing SUPABASE_JWT_SECRET)"
-        )
-    
     try:
-        # Decode and verify the JWT
-        # Supabase uses HS256 by default
-        payload = jwt.decode(
-            token,
-            jwt_secret,
-            algorithms=["HS256"],
-            audience="authenticated",  # Supabase sets this for authenticated users
-        )
-        
-        # Extract user info from the token
-        user_id = payload.get("sub")
-        email = payload.get("email")
-        
-        if not user_id:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid token: missing user ID"
-            )
-        
-        return {
-            "id": user_id,
-            "email": email,
-            "role": payload.get("role", "authenticated"),
-            "exp": payload.get("exp"),
-            "iat": payload.get("iat"),
-            # Include any app-specific metadata Supabase might include
-            "app_metadata": payload.get("app_metadata", {}),
-            "user_metadata": payload.get("user_metadata", {}),
-        }
-        
-    except jwt.ExpiredSignatureError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token has expired",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    except jwt.InvalidAudienceError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid token audience",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+        header = jwt.get_unverified_header(token)
     except jwt.InvalidTokenError as e:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Invalid token: {str(e)}",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+        raise _unauthorized(f"Invalid token: {str(e)}")
+    algorithm = header.get("alg")
+
+    if algorithm == "HS256":
+        jwt_secret = get_jwt_secret()
+        if not jwt_secret:
+            raise _unauthorized("Invalid token: unsupported signing algorithm")
+        payload = _decode(token, jwt_secret, "HS256")
+        kind = "the shared secret (HS256)"
+
+    elif algorithm in ASYMMETRIC_ALGORITHMS:
+        if not signing_keys.configured():
+            raise _unauthorized("Invalid token: unsupported signing algorithm")
+        kid = header.get("kid")
+        if not isinstance(kid, str) or not kid:
+            raise _unauthorized("Invalid token: no signing key id")
+        try:
+            signing_key = await signing_keys.find(kid)
+        except signing_keys.UnknownSigningKey:
+            raise _unauthorized("Invalid token: unknown signing key")
+        except signing_keys.KeySetUnavailable:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Sign-in keys are temporarily unavailable. Try again shortly.",
+                headers={"Retry-After": "5"},
+            )
+        if signing_key.algorithm != algorithm:
+            raise _unauthorized("Invalid token: algorithm does not match the signing key")
+        payload = _decode(token, signing_key.key, signing_key.algorithm, require_exp=True)
+        kind = f"public key {kid} ({signing_key.algorithm})"
+
+    else:
+        raise _unauthorized("Invalid token: unsupported signing algorithm")
+
+    # Extract user info from the token
+    user_id = payload.get("sub")
+    if not user_id:
+        raise _unauthorized("Invalid token: missing user ID")
+
+    _note_accepted(kind)
+    # Keep the published keys current. Done for both kinds of token, so a
+    # server whose sessions are all still on the shared secret already knows
+    # the public key the project will rotate to. Starts at most one fetch per
+    # refresh interval and never waits for it.
+    signing_keys.refresh_in_background_if_stale()
+    return {
+        "id": user_id,
+        "email": payload.get("email"),
+        "role": payload.get("role", "authenticated"),
+        "exp": payload.get("exp"),
+        "iat": payload.get("iat"),
+        # Include any app-specific metadata Supabase might include
+        "app_metadata": payload.get("app_metadata", {}),
+        "user_metadata": payload.get("user_metadata", {}),
+    }
 
 
 # (user_id, email) pairs already mirrored into local storage this process
@@ -218,7 +309,7 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    payload = verify_supabase_token(credentials.credentials)
+    payload = await verify_supabase_token(credentials.credentials)
     _mirror_user_record(payload)
     return payload
 
@@ -256,11 +347,14 @@ async def get_optional_user(
         return None
     
     try:
-        payload = verify_supabase_token(credentials.credentials)
-    except HTTPException:
+        payload = await verify_supabase_token(credentials.credentials)
+    except HTTPException as exc:
+        if exc.status_code >= 500:
+            # Not "this token is bad" but "it cannot be checked right now".
+            # Answering as if nobody were signed in would show a signed-in
+            # client an empty account; let it see the error and retry.
+            raise
         # Token was provided but invalid - for optional auth, treat as anonymous
-        # You could also choose to raise the exception here if you want to
-        # reject requests with invalid tokens
         return None
 
     _mirror_user_record(payload)

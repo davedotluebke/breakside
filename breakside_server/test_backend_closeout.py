@@ -6,7 +6,7 @@ Tests for the F1 backend-closeout fixes (June 2026 code review report § 7, arch
 - require_game_team_coach no longer reads the request body; sync uses
   require_game_sync_recorder with a shared parsed body + teamId consistency
 - restore_version is a faithful rollback (no pendingNextLine re-merge)
-- Fail-fast at startup when auth is required but SUPABASE_JWT_SECRET is unset
+- Fail-fast at startup when auth is required but no token could be verified
 
 Run: cd breakside_server && python -m pytest test_backend_closeout.py -v
 """
@@ -262,10 +262,18 @@ class TestFaithfulRestore:
 
 
 # =============================================================================
-# Startup fail-fast when auth is on but the JWT secret is missing
+# Startup fail-fast when auth is on but nothing could verify a token
+# (neither a shared secret nor a project URL to fetch public keys from; the
+# project-URL half is covered in test_signing_keys.py)
 # =============================================================================
 
 class TestAuthConfigFailFast:
+    @pytest.fixture(autouse=True)
+    def no_project_url(self, monkeypatch):
+        import config
+        monkeypatch.delenv("SUPABASE_URL", raising=False)
+        monkeypatch.setattr(config, "SUPABASE_URL", "")
+
     def test_assert_raises_without_secret(self, monkeypatch):
         from auth import jwt_validation
         monkeypatch.delenv("BREAKSIDE_AUTH_REQUIRED", raising=False)  # default: true

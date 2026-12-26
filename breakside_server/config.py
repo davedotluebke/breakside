@@ -44,11 +44,18 @@ DEBUG = os.getenv("BREAKSIDE_DEBUG", "False").lower() == "true"
 # =============================================================================
 # Supabase Authentication
 # =============================================================================
-# Get these from your Supabase project: Settings -> API
+# Get these from your Supabase project: Settings -> API Keys / JWT Keys.
+# Which ones a server needs is in ARCHITECTURE.md § Token verification.
 SUPABASE_URL = os.getenv("SUPABASE_URL", "")  # e.g., "https://abcdefgh.supabase.co"
 SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY", "")  # Public anon key (safe for client)
-SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "")  # Secret service key (server only)
-SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET", "")  # JWT secret for token verification
+# Admin key for deleting an auth user (account deletion). SUPABASE_SECRET_KEY
+# is a secret API key (sb_secret_...) and wins when both are set;
+# SUPABASE_SERVICE_KEY is the legacy service_role JWT.
+SUPABASE_SECRET_KEY = os.getenv("SUPABASE_SECRET_KEY", "")
+SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "")
+# Legacy shared secret for token verification. Leave unset on a project whose
+# tokens are signed with a public key: SUPABASE_URL is then all that is needed.
+SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET", "")
 
 # Legacy auth settings (kept for potential future use)
 SECRET_KEY = os.getenv("BREAKSIDE_SECRET_KEY", "change-me-in-production")
