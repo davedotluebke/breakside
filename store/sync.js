@@ -18,7 +18,7 @@ import { currentGame } from '../utils/helpers.js';
 // Import cycle with controllerState.js (it imports authFetch/API_BASE_URL from
 // here) — safe: both sides export hoisted function declarations used only at
 // call time, and neither top level calls into the other at eval time.
-import { showControllerToast } from '../game/controllerState.js';
+import { showControllerToast, escapeToastText } from '../game/controllerState.js';
 import { mergePendingNextLine } from './pendingLineLogic.js';
 import { newerSquadDefinition, applySquadDefinition, squadDefinition } from './scrimmage.js';
 import { makeAuthFetch } from './authFetchLogic.js';
@@ -776,7 +776,9 @@ async function afterGameSync(gameId, sent, result) {
             };
             recordSyncConflict(detail);
             log(`⚠️ Sync conflict on ${gameId}: kept the ${detail.kept === 'incoming' ? "device's" : "server's"} copy; backup ${detail.backup}`);
-            showControllerToast(conflictMessage(detail), 'warning', 12000);
+            // The toast helper writes its message as HTML, and this one
+            // names the team and the opponent, which are free text.
+            showControllerToast(escapeToastText(conflictMessage(detail)), 'warning', 12000);
             document.dispatchEvent(new CustomEvent('breakside:sync-conflict', { detail }));
         }
     } catch (error) {

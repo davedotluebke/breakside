@@ -1832,6 +1832,9 @@ export {
     // silently dead at C6a when this file became a module).
     handleActiveCoachClick, handleLineCoachClick,
     hasOtherCopyInGame,
+    // showControllerToast writes its message as HTML: a caller that puts
+    // free text in one (a name, anything typed or synced) escapes it first.
+    escapeToastText,
 };
 // window survivor: late-bound back-edge hook (called window-qualified by
 // ui/panelSystem.js, which evaluates before this file)

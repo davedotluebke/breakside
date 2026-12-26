@@ -38,6 +38,10 @@ export function recordSyncConflict(entry) {
 /**
  * What to tell the coach. `kept` is the server's word: 'incoming' means this
  * device's copy was kept.
+ *
+ * Plain text, and it carries the team and opponent names as typed: escape it
+ * before handing it to anything that writes HTML (the toast helper does).
+ * The same goes for the names kept by recordSyncConflict.
  * @param {{kept: string, team?: string, opponent?: string}} detail
  * @returns {string}
  */

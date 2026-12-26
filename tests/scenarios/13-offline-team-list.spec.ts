@@ -227,12 +227,12 @@ test.describe('offline team list', () => {
 test.describe('diverged copies of a game', () => {
   const DATA_DIR = path.resolve(__dirname, '..', 'test-data-dir');
 
-  async function startSyncedGame(page: Page, team: string) {
+  async function startSyncedGame(page: Page, team: string, opponent?: string) {
     await page.goto(`/?${TEST_PARAMS}&testUserId=${COACH}`);
     await expect(page.locator('#selectTeamScreen')).toBeVisible({ timeout: 10_000 });
     await expect(page.locator('#splashScreen')).toHaveCount(0, { timeout: 10_000 });
     await setupTeamWithPlayers(page, team);
-    await startGame(page, 'offense');
+    await startGame(page, 'offense', opponent);
     await selectAllPlayers(page);
     await startPoint(page);
     await weScoreSkip(page);
@@ -286,7 +286,10 @@ test.describe('diverged copies of a game', () => {
   test('the offline copy recorded last is kept; the other is backed up and reported', async ({
     page, context, request,
   }) => {
-    const gameId = await startSyncedGame(page, `${TEAM} Diverge Kept`);
+    // An opponent name is whatever a coach typed. The report names the game,
+    // and must show the name as typed, not read it as markup.
+    const opponent = 'Bad <b>Guys</b> & Co';
+    const gameId = await startSyncedGame(page, `${TEAM} Diverge Kept`, opponent);
 
     await context.setOffline(true);
     try {
@@ -303,7 +306,10 @@ test.describe('diverged copies of a game', () => {
     }
 
     await waitForEverythingSynced(page);
-    await expect(page.locator('#toastContainer')).toContainText('also recorded on another device', { timeout: 10_000 });
+    const report = page.locator('#toastContainer .toast', { hasText: 'also recorded on another device' });
+    await expect(report).toBeVisible({ timeout: 10_000 });
+    await expect(report).toContainText(`vs ${opponent} was also recorded`);
+    expect(await report.locator('.toast-message b').count(), 'a name is text, never an element').toBe(0);
     const record = await lastConflict(page);
     expect(record).toMatchObject({ gameId, kept: 'incoming' });
     expect(record.backup).toMatch(/-server\.json$/);
