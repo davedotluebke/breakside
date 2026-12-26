@@ -2226,7 +2226,44 @@ Breakside uses **Supabase Auth** for user authentication, providing email/passwo
 2. Signs in via Supabase Auth (email/password)
 3. Supabase returns JWT access token
 4. PWA includes `Authorization: Bearer {token}` on all API calls
-5. FastAPI validates JWT signature using Supabase JWT secret
+5. FastAPI verifies the token's signature itself (next section)
+
+### Token verification
+
+The server checks every access token itself and never asks Supabase about one. `breakside_server/auth/jwt_validation.py` accepts two kinds of signature, each only when the server is configured for it:
+
+| Token signed with | Header `alg` | Checked against | Setting |
+|---|---|---|---|
+| one of the project's signing keys (Supabase's current scheme) | `ES256`, or `RS256` if the project chose RSA | the public key the token names in `kid`, from the key set the project publishes | `SUPABASE_URL` |
+| the legacy JWT secret | `HS256` | the shared secret | `SUPABASE_JWT_SECRET` |
+
+At least one of the two settings must be present or the server refuses to start (`assert_auth_configured()`). With both set, both kinds are accepted, which is the state a project is in while it moves from the secret to a signing key.
+
+**A token cannot choose its check.** The header only selects which configured path applies. An `HS256` token is verified against the secret and nothing else, and is refused outright once the secret is unset. A public-key token is verified against the published key with its `kid`, using the single algorithm that key's type implies (a P-256 key verifies `ES256`, an RSA key `RS256`), and it must carry `exp`. Anything in the key set that is not a public ES256 or RS256 verification key is ignored. So the usual confusions fail by construction: a published public key used as an HMAC secret, an RSA-signed token that names the elliptic-curve key, `alg: none`. `test_signing_keys.py` holds a test for each.
+
+**The key set** (`auth/signing_keys.py`) comes from `<SUPABASE_URL>/auth/v1/.well-known/jwks.json` and lives in memory. The address must be `https://`; plain `http://` is accepted only for a Supabase stack on localhost. The set is:
+
+- loaded in the background at startup. Startup neither waits for it nor fails on it.
+- refreshed in the background once it is ten minutes old. Any accepted token of either kind triggers this, so a server whose sessions are all still on the shared secret already knows the key the project will rotate to.
+- fetched on the spot when a token names a key that is not in memory, at most once a minute, and every request waiting for that key shares the one fetch. Junk tokens cannot make the server hammer Supabase.
+- never discarded because a fetch failed. The last set that loaded stays in use until a newer one arrives, so an outage of that endpoint signs nobody out.
+
+Two consequences. A key revoked at Supabase is still trusted here until the next successful refresh: about ten minutes, plus the ten minutes Supabase's edge caches the document. Restarting the server drops every key at once. And a newly created key needs the same time to become known, which is why Supabase asks for about twenty minutes between creating a standby key and rotating to it.
+
+**What a client sees.** An invalid, expired or unsupported token is a `401`, as it always was (the app's `authFetch` refreshes the session and retries once). A token that names an unknown key *while the key set cannot be fetched* is a `503` with `Retry-After`: the server cannot tell a good token from a bad one, and the right reaction is to retry, not to sign in again. `get_optional_user` passes that `503` on instead of treating the caller as anonymous, because an anonymous answer (an empty team list) reads as "your account is empty" to a signed-in client.
+
+**Moving a project from the shared secret to signing keys** needs no code change and signs nobody out:
+
+1. Run with both `SUPABASE_URL` and `SUPABASE_JWT_SECRET` set, the usual state of an existing deployment.
+2. In the Supabase dashboard migrate the JWT secret to signing keys, wait twenty minutes, then rotate. New sessions and refreshed tokens are signed with the new key from then on, and the server logs `First token accepted since start that was signed with public key ...` once.
+3. When the access-token lifetime has passed (an hour by default; allow some margin), remove `SUPABASE_JWT_SECRET` from the server's environment and restart. Shared-secret tokens are refused from that moment, whatever state Supabase is in.
+4. Revoke the legacy secret at Supabase.
+
+At startup the server logs which of the two checks are on.
+
+**Admin key.** Account deletion is the one place the server calls Supabase with elevated rights (`account_deletion.delete_supabase_auth_user`). `SUPABASE_SECRET_KEY`, a secret API key (`sb_secret_...`), is used when set and goes on the `apikey` header only, since it is not a JWT and Supabase rejects it as a bearer token. Otherwise `SUPABASE_SERVICE_KEY`, the legacy `service_role` JWT, goes on both headers as before. The server makes no use of `SUPABASE_ANON_KEY`.
+
+The app's own key (`auth/config.js`, `landing/supabaseInit.js`) is the project's public one, either the legacy `anon` JWT or a publishable key (`sb_publishable_...`). The app only hands it to supabase-js and sends it as `apikey`.
 
 ### Password management
 

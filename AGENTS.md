@@ -156,7 +156,7 @@ Key patterns:
 - Role buttons are hidden when solo coaching; a latch shows them once multi-coach is detected (resets on game exit).
 - Production data lives at `/var/lib/breakside/data`; never write there as root.
 
-Environment variables: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_KEY`, `SUPABASE_JWT_SECRET`, `BREAKSIDE_DATA_DIR`, `BREAKSIDE_AUTH_REQUIRED`, and the rest in `breakside_server/config.py`. Running backend tests from a checkout older than July 2026 pollutes `data/`; the current suite is isolated.
+Environment variables: `SUPABASE_URL`, `SUPABASE_JWT_SECRET`, `SUPABASE_SECRET_KEY` (or the legacy `SUPABASE_SERVICE_KEY`), `BREAKSIDE_DATA_DIR`, `BREAKSIDE_AUTH_REQUIRED`, and the rest in `breakside_server/config.py`. Which of the Supabase ones a server needs: ARCHITECTURE.md § Token verification. Running backend tests from a checkout older than July 2026 pollutes `data/`; the current suite is isolated.
 
 ## CI/CD
 - **Production**: `.github/workflows/main.yml` deploys the frontend on push to `main`. It skips the deploy when a push touches only `breakside_server/`, `data/`, `scripts/`, `**.py`, `**.md`, `.claude/`, or `.gitignore`. The double star matters: GitHub path filters do not let `*` match `/`. `.github/` is deliberately not on the list (a workflow edit still runs); `docs/**` is deliberately absent because `docs/clips/` is deployed.
