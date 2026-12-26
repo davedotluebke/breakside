@@ -3235,6 +3235,32 @@ Four things about it are load-bearing:
   sends only the flag, the client warns once per game on screen. What the two
   copies do about each other's play is § Diverged game copies (Following the
   other copy).
+- **Two copies of one account share its roles.** Roles are keyed by user id
+  too, so what one copy claims or releases, both do, and a role cannot be
+  given to one device and not the other. Three places act on that
+  (`hasOtherCopyInGame`, `game/controllerState.js`, true while the last ping
+  reported another live copy):
+  - *Leave Game* releases the leaver's roles, and the server then holds off
+    auto-assigning to that user for `RELEASE_COOLDOWN_SECONDS` (60). From one
+    of two copies that took the roles from the copy still in the game for a
+    minute, so a copy that is not alone leaves without releasing. (Two
+    copies that leave together both skip it; the roles then lapse at the
+    stale timeout, as they do when a tab is simply closed.)
+  - A *role button* tapped from one of two copies shows the open-twice toast
+    again, whose last line says how two devices do get their own roles (a
+    separate coach account). A release is carried out only when another
+    coach is connected to take the role; with nobody else in the game it
+    would only strip it from both copies. Claims go through, so a vacant
+    role can always be taken back.
+  - The *"No coach has claimed a role"* warning is raised only while roles
+    are in play: the role-button latch is set (`isMultiCoachDetected`, a
+    second coach seen or the buttons turned on from the menu), which is also
+    what the edit checks enforce roles by. With one account in the game, on
+    one device or several, unclaimed roles block nothing and there is no
+    button to tap; they are unclaimed there for up to a minute after any
+    release, including a coach alone leaving a game and coming straight back.
+  Tests: `tests/scenarios/03-multi-coach-roles.spec.ts` (§ one account on two
+  devices).
 
 Two things about the instance header that look like problems and aren't. It
 doesn't add a CORS round trip — the ping already carries `Authorization` and a

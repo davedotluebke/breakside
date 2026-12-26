@@ -23,7 +23,7 @@ import {
 import {
     isGameScreenVisible, showGameScreen, hideGameScreen, resetAllPanelStates,
     getPanelState, setPanelState, MIN_PANEL_HEIGHT, FOLLOW_MIN_HEIGHT, updatePanelsForRole,
-    resetMultiCoachDetected,
+    resetMultiCoachDetected, isMultiCoachDetected,
 } from '../ui/panelSystem.js';
 import { startActiveGamePolling, stopActiveGamePolling } from '../teams/activeGamePolling.js';
 import { powerManager } from '../utils/powerManager.js';
@@ -458,15 +458,26 @@ function updateGameScreenRoleButtons(state) {
     
     // Show warning toast when both roles become unclaimed (once per transition)
     // Delay showing the warning to allow auto-assign to happen on first join
+    //
+    // Only while roles are in play: a second coach has been seen this game,
+    // or the role buttons were turned on from the menu (the panelSystem
+    // latch, which is also what shows the buttons and what the edit checks
+    // enforce roles by). With one account in the game, on one device or
+    // several, unclaimed roles block nothing and there is no button to tap.
+    // They are unclaimed there for up to a minute whenever a role was
+    // released: leaving a game and coming back, or another copy of the
+    // account leaving (the server holds off re-assigning after a release).
     const bothUnclaimed = !state.activeCoach && !state.lineCoach;
+    const rolesInPlay = isMultiCoachDetected() || (state.connectedCoaches?.length || 0) > 1;
+    const unclaimedMatters = bothUnclaimed && rolesInPlay;
     const timeSinceEntry = gameScreenEnteredAt ? (Date.now() - gameScreenEnteredAt) : 0;
     const delayElapsed = timeSinceEntry >= NO_ROLES_WARNING_DELAY_MS;
     
-    if (bothUnclaimed && !noRolesWarningToast && delayElapsed) {
+    if (unclaimedMatters && !noRolesWarningToast && delayElapsed) {
         if (typeof showControllerToast === 'function') {
             noRolesWarningToast = showControllerToast('No coach has claimed a role. Tap a role to claim it.', 'warning', 0);
         }
-    } else if (!bothUnclaimed && noRolesWarningToast) {
+    } else if (!unclaimedMatters && noRolesWarningToast) {
         // Dismiss the warning toast when someone claims a role
         if (typeof dismissToast === 'function') {
             dismissToast(noRolesWarningToast);

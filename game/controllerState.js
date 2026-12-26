@@ -76,6 +76,12 @@ let multiCoachSeen = false;
 // copies gets once per copy instead (utils/otherCopies.js). Reset by
 // stopControllerPolling().
 let duplicateInstanceWarned = false;
+// Whether the last ping saw another live copy of this account in this game.
+// Roles are held by the account, so the copies share them: see
+// hasOtherCopyInGame(). Reset by stopControllerPolling().
+let otherCopyLive = false;
+// The "open twice" toast now showing, so a second one replaces it.
+let duplicateAccountToast = null;
 // Only used when sessionStorage is unavailable; see getInstanceId().
 let instanceIdFallback = null;
 
@@ -338,15 +344,44 @@ function warnOnDuplicateInstance(isDuplicate, otherInstances) {
     }
     if (!warn) return;
 
-    showControllerToast(
+    showDuplicateAccountToast();
+    log('🎮 Another copy of this account is in this game');
+}
+
+/**
+ * The "this account is open twice" toast. Shown when another copy is first
+ * seen (warnOnDuplicateInstance) and whenever a role button is tapped while
+ * one is in the game (handleRoleClick): roles are held by the account, so two
+ * copies of it cannot hold different ones, and the last line says what does
+ * give two devices their own roles.
+ */
+function showDuplicateAccountToast() {
+    if (duplicateAccountToast && duplicateAccountToast.parentElement) {
+        dismissToast(duplicateAccountToast);
+    }
+    duplicateAccountToast = showControllerToast(
         'This account also has this game open on another device or tab. '
         + 'Record on one at a time: each shows what the other records, but if '
         + 'both record at once only the most recent play is kept (the other '
-        + 'is saved as a backup).',
+        + 'is saved as a backup).'
+        + '<br>To assign play-by-play and line-calling roles, create a '
+        + 'separate coach account at breakside.pro.',
         'warning',
-        8000
+        10000
     );
-    log('🎮 Another copy of this account is in this game');
+}
+
+/**
+ * Whether another copy of this account was in this game at the last ping.
+ *
+ * The copies are one coach to the server: roles are keyed by user, so what
+ * one copy claims or releases, both do. Callers use this to keep one copy
+ * from giving up roles the other is still using (leaving the game), and to
+ * explain a role tap that cannot do what it looks like it does.
+ * @returns {boolean}
+ */
+function hasOtherCopyInGame() {
+    return otherCopyLive;
 }
 
 /**
@@ -419,7 +454,8 @@ async function pingController(gameId) {
             // No-ops unless the effective cadence actually moved.
             if (controllerPollIntervalId) installPingInterval();
 
-            warnOnDuplicateInstance(data.duplicateInstance === true, data.otherInstances);
+            otherCopyLive = data.duplicateInstance === true;
+            warnOnDuplicateInstance(otherCopyLive, data.otherInstances);
 
             // Stash the game change stamp for the in-game refresh loop. An
             // absent field (old server) stores null, which reads as "no
@@ -768,6 +804,7 @@ function stopControllerPolling() {
     currentPingIntervalMs = null;
     multiCoachSeen = false;
     duplicateInstanceWarned = false;
+    otherCopyLive = false;
     log('🎮 Controller polling stopped');
 }
 
@@ -1679,47 +1716,55 @@ function hideHandoffRequestUI() {
 }
 
 /**
- * Handle click on Active Coach button
+ * A tap on a role button: release the role if this account holds it, claim
+ * it (or ask its holder for it) if not.
+ *
+ * With another copy of this account in the game, the tap also explains
+ * itself: the role belongs to the account, so it cannot be given to this
+ * device and not that one. And a release is then only carried out when there
+ * is another coach to pass the role to. With nobody else in the game it would
+ * take the role from both copies and hand it to no one.
+ *
+ * @param {'activeCoach'|'lineCoach'} role
  */
-async function handleActiveCoachClick() {
+async function handleRoleClick(role) {
     const gameId = currentGameIdForPolling;
     if (!gameId) {
         showControllerToast('No active game', 'warning');
         return;
     }
-    
+
     const myUserId = getCurrentUserId();
-    const iHaveRole = controllerState.activeCoach?.userId === myUserId;
-    
+    const iHaveRole = controllerState[role]?.userId === myUserId;
+
+    if (otherCopyLive) {
+        showDuplicateAccountToast();
+        const anotherCoach = (controllerState.connectedCoaches?.length || 0) > 1;
+        if (iHaveRole && !anotherCoach) return;
+    }
+
     if (iHaveRole) {
         // Already have role - release it (no confirmation needed)
-        await releaseControllerRole(gameId, 'activeCoach');
-    } else {
-        // Request the role
+        await releaseControllerRole(gameId, role);
+    } else if (role === 'activeCoach') {
         await claimActiveCoach(gameId);
+    } else {
+        await claimLineCoach(gameId);
     }
+}
+
+/**
+ * Handle click on Active Coach button
+ */
+async function handleActiveCoachClick() {
+    await handleRoleClick('activeCoach');
 }
 
 /**
  * Handle click on Line Coach button
  */
 async function handleLineCoachClick() {
-    const gameId = currentGameIdForPolling;
-    if (!gameId) {
-        showControllerToast('No active game', 'warning');
-        return;
-    }
-    
-    const myUserId = getCurrentUserId();
-    const iHaveRole = controllerState.lineCoach?.userId === myUserId;
-    
-    if (iHaveRole) {
-        // Already have role - release it (no confirmation needed)
-        await releaseControllerRole(gameId, 'lineCoach');
-    } else {
-        // Request the role
-        await claimLineCoach(gameId);
-    }
+    await handleRoleClick('lineCoach');
 }
 
 /**
@@ -1787,6 +1832,7 @@ export {
     // game-screen role buttons (its old typeof-guarded bare references went
     // silently dead at C6a when this file became a module).
     handleActiveCoachClick, handleLineCoachClick,
+    hasOtherCopyInGame,
 };
 // window survivor: late-bound back-edge hook (called window-qualified by
 // ui/panelSystem.js, which evaluates before this file)

@@ -820,7 +820,26 @@ mostly earns that; the app *shell* does not. Four problems, roughly by severity:
   Following the other copy, Wake, The queue keeps the newest snapshot).
   Tests: e2e spec 13 (five more) and spec 11 (warn once),
   `tests/unit/playMark.test.mjs`, `tests/unit/otherCopies.test.mjs`,
-  `breakside_server/test_controller.py`. Not yet seen on a phone.
+  `breakside_server/test_controller.py`. Seen working on two phones
+  2026-12-26.
+
+  **1k — two copies of one account and the roles (done 2026-12-26, same
+  branch; client only).** Phone-test feedback on 1j: with one account in a
+  game on two phones, both showed "No coach has claimed a role. Tap a role
+  to claim it." Cause: Leave Game on either phone released the account's
+  roles, which are shared by both copies, and the server holds off
+  re-assigning after a release for a minute. Nothing was blocked, and with
+  one account the role buttons are not even on screen. Now: a copy that is
+  not alone leaves without releasing; the warning is only raised while
+  roles are in play (a second coach seen, or the buttons turned on from the
+  menu), which also stops it for a coach alone who leaves a game and comes
+  straight back; and the open-twice toast gained the line "To assign
+  play-by-play and line-calling roles, create a separate coach account at
+  breakside.pro." and is shown again when a role button is tapped from one
+  of two copies (a tap that would only release the role for both is not
+  carried out). Design: ARCHITECTURE.md § The solo-coach ping backoff, "Two
+  copies of one account share its roles". Tests: e2e spec 03 (six, § one account on two
+  devices), spec 11. Not yet seen on a phone.
 
   **Team card order (done 2026-12-22, same branch).** Phone-test feedback: the
   Scrimmages group now leads each team card, and events and loose games

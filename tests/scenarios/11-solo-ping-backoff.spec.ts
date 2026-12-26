@@ -275,10 +275,14 @@ test.describe('solo ping backoff', () => {
         { timeout: PING_INTERVAL_SOLO_MS * 6 },
       );
 
-    // The other copy arrives: warned, once.
+    // The other copy arrives: warned, once, and told how two devices can
+    // hold different roles (two copies of one account cannot).
     let stop = runCopy('the-phone');
     try {
       await expect(warning).toBeVisible({ timeout: PING_INTERVAL_SOLO_MS * 2 });
+      await expect(warning).toContainText(
+        'To assign play-by-play and line-calling roles, create a separate coach account at breakside.pro.',
+      );
     } finally {
       await stop();
     }

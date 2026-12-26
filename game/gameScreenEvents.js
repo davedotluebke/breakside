@@ -40,6 +40,7 @@ import {
     getControllerState, isActiveCoach, isLineCoach, releaseControllerRole,
     stopControllerPolling, getPollingGameId, showControllerToast,
     handleActiveCoachClick, handleLineCoachClick, canEditPlayByPlay,
+    hasOtherCopyInGame,
 } from './controllerState.js';
 import { WHOLESALE_ICON_SVG, AUTO_ICON_SVG } from './gameScreenPanels.js';
 import {
@@ -552,9 +553,14 @@ function handleLeaveGame() {
         // role ('activeCoach'/'lineCoach') — calling it with none sends
         // {role: undefined} and releases nothing, leaving a stale holder until
         // ping-timeout. Release each role this user actually holds.
+        //
+        // Unless this account has another copy still in the game: the roles
+        // are the account's, so releasing them here would take them from
+        // that copy too, and the server then holds off giving them back for
+        // a minute. The copy that stays keeps them.
         if (typeof releaseControllerRole === 'function') {
             const gameId = typeof getPollingGameId === 'function' ? getPollingGameId() : null;
-            if (gameId) {
+            if (gameId && !hasOtherCopyInGame()) {
                 const heldRoles = [];
                 if (typeof isActiveCoach === 'function' && isActiveCoach()) heldRoles.push('activeCoach');
                 if (typeof isLineCoach === 'function' && isLineCoach()) heldRoles.push('lineCoach');
