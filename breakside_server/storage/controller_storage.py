@@ -10,6 +10,7 @@ This is by design—ensures stale claims don't persist.
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Literal, TypedDict
 import hashlib
+import re
 import threading
 import os
 
@@ -102,6 +103,27 @@ INSTANCE_LIVENESS_FACTOR = 2.5
 # whatever a client put in a header, and a hash is a fixed size in a fixed
 # alphabet. Capped, for the same reason.
 MAX_REPORTED_INSTANCES = 8
+
+# An instance id arrives in a request header, so its form is checked before it
+# is kept: short, and from the alphabet the app generates its ids in (see
+# getInstanceId in game/controllerState.js). Anything else is treated as no id
+# at all, which already means "can't tell". The number kept per account and
+# game is bounded too; past it, the copy seen least recently is dropped. Real
+# use is two or three: a phone, a tablet, a stray tab.
+MAX_INSTANCE_ID_LENGTH = 64
+MAX_TRACKED_INSTANCES = 16
+_INSTANCE_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _usable_instance_id(instance_id: Optional[str]) -> Optional[str]:
+    """The id as sent, or None when it is not of the form this server keeps."""
+    if (
+        isinstance(instance_id, str)
+        and 0 < len(instance_id) <= MAX_INSTANCE_ID_LENGTH
+        and _INSTANCE_ID_RE.fullmatch(instance_id)
+    ):
+        return instance_id
+    return None
 
 
 def _instance_token(instance_id: str) -> str:
@@ -643,8 +665,10 @@ def record_coach_ping(
 
         ``otherInstances`` names this user's other live copies in this game
         (see _instance_token), sorted; empty when the caller sent no instance
-        id, which means "can't tell" here as everywhere else.
+        id, which means "can't tell" here as everywhere else. An id that is
+        not of the expected form counts as none (see _usable_instance_id).
     """
+    instance_id = _usable_instance_id(instance_id)
     with _lock:
         now = datetime.now()
         if game_id not in _connected_coaches:
@@ -666,6 +690,11 @@ def record_coach_ping(
         }
         if instance_id:
             instances[instance_id] = now
+            while len(instances) > MAX_TRACKED_INSTANCES:
+                del instances[min(
+                    (iid for iid in instances if iid != instance_id),
+                    key=instances.get,
+                )]
         duplicate = len(instances) > 1
         others: List[str] = sorted(
             _instance_token(iid) for iid in instances if iid != instance_id
