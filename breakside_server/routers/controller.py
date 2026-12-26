@@ -327,6 +327,9 @@ async def ping_controller(
         "connectedCoaches": get_connected_coaches(game_id),
         "pingInterval": ping["pingIntervalMs"],
         "duplicateInstance": ping["duplicateInstance"],
+        # This account's other live copies in this game, by opaque token, so
+        # the client warns once per copy (controller_storage._instance_token).
+        "otherInstances": ping["otherInstances"],
         "gameStamp": str(stamp) if stamp is not None else None,
         "eventStamp": str(event_stamp) if event_stamp is not None else None,
         "serverTime": datetime.now().isoformat()

@@ -513,6 +513,61 @@ def test_repeat_pings_from_one_instance_are_not_duplicates():
     assert again["pingIntervalMs"] == PING_INTERVAL_SOLO_MS
 
 
+def test_other_copies_are_named_by_a_stable_opaque_token():
+    """The client warns once per copy, so a copy has to keep one name across
+    pings, and across dropping off and coming back."""
+    record_coach_ping("game-1", "user-alice", "Alice", "inst-phone")
+    first = record_coach_ping("game-1", "user-alice", "Alice", "inst-tablet")
+
+    assert len(first["otherInstances"]) == 1
+    token = first["otherInstances"][0]
+    assert token != "inst-phone" and "inst-phone" not in token
+    assert len(token) == 12 and all(c in "0123456789abcdef" for c in token)
+
+    # Each copy is told about the other, never about itself.
+    phone = record_coach_ping("game-1", "user-alice", "Alice", "inst-phone")
+    assert len(phone["otherInstances"]) == 1
+    assert phone["otherInstances"] != first["otherInstances"]
+
+    # The phone drops off long enough to age out, then returns: same token.
+    stale_by = (PING_INTERVAL_MULTI_MS / 1000) * INSTANCE_LIVENESS_FACTOR + 1
+    with _lock:
+        instances = _connected_coaches["game-1"]["user-alice"]["instances"]
+        instances["inst-phone"] = datetime.now() - timedelta(seconds=stale_by)
+    alone = record_coach_ping("game-1", "user-alice", "Alice", "inst-tablet")
+    assert alone["otherInstances"] == []
+    record_coach_ping("game-1", "user-alice", "Alice", "inst-phone")
+    back = record_coach_ping("game-1", "user-alice", "Alice", "inst-tablet")
+    assert back["otherInstances"] == [token]
+
+
+def test_a_solo_copy_and_an_idless_client_are_told_of_no_other_copies():
+    solo = record_coach_ping("game-1", "user-alice", "Alice", "inst-phone")
+    assert solo["otherInstances"] == []
+
+    # No id means "can't tell": an old client is never handed a list to warn on.
+    record_coach_ping("game-1", "user-alice", "Alice", "inst-tablet")
+    idless = record_coach_ping("game-1", "user-alice", "Alice", None)
+    assert idless["otherInstances"] == []
+
+
+def test_another_coach_is_never_an_other_copy():
+    """Tokens are this account's copies only; a second coach is a coach."""
+    record_coach_ping("game-1", "user-alice", "Alice", "inst-a")
+    bob = record_coach_ping("game-1", "user-bob", "Bob", "inst-b")
+    assert bob["otherInstances"] == []
+
+
+def test_the_reported_copies_are_capped_and_fixed_size():
+    """An instance id is whatever a client put in a header."""
+    from storage.controller_storage import MAX_REPORTED_INSTANCES
+    for i in range(MAX_REPORTED_INSTANCES + 5):
+        record_coach_ping("game-1", "user-alice", "Alice", f"inst-{i}-" + "x" * 500)
+    result = record_coach_ping("game-1", "user-alice", "Alice", "inst-me")
+    assert len(result["otherInstances"]) == MAX_REPORTED_INSTANCES
+    assert all(len(t) == 12 for t in result["otherInstances"])
+
+
 def test_absent_instance_id_never_reports_a_duplicate():
     """No id means "can't tell" — an old client must not trip the warning."""
     record_coach_ping("game-1", "user-alice", "Alice", None)

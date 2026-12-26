@@ -8,7 +8,8 @@ If the server restarts, coaches must reclaim their roles.
 This is by design—ensures stale claims don't persist.
 """
 from datetime import datetime, timedelta
-from typing import Dict, Optional, Literal, TypedDict
+from typing import Dict, List, Optional, Literal, TypedDict
+import hashlib
 import threading
 import os
 
@@ -92,6 +93,20 @@ PING_INTERVAL_SOLO_MS = int(os.getenv("BREAKSIDE_PING_INTERVAL_SOLO", "10000"))
 # window, so detection stays proportional at either rate. 2.5x tolerates one
 # dropped ping without letting an instance that has genuinely gone away linger.
 INSTANCE_LIVENESS_FACTOR = 2.5
+
+# The ping also names the *other* live copies (`otherInstances`), so a client
+# can warn once per copy instead of once per transition into the duplicate
+# state: a copy that drops off for a few seconds (a tab in the background, a
+# phone in a dead zone) and returns is the same copy, and re-warning for it
+# nagged. Named by a short hash, never the id itself: an instance id is
+# whatever a client put in a header, and a hash is a fixed size in a fixed
+# alphabet. Capped, for the same reason.
+MAX_REPORTED_INSTANCES = 8
+
+
+def _instance_token(instance_id: str) -> str:
+    """A fixed-size stand-in for an instance id, safe to hand to another copy."""
+    return hashlib.sha256(instance_id.encode("utf-8", "replace")).hexdigest()[:12]
 
 # Window for reporting a coach as "active" on game lists (see
 # get_recent_activity). Distinct from STALE_TIMEOUT_SECONDS, which governs
@@ -623,7 +638,12 @@ def record_coach_ping(
     (see _handoff_expiry_for_holder).
 
     Returns:
-        {"pingIntervalMs": int, "duplicateInstance": bool}
+        {"pingIntervalMs": int, "duplicateInstance": bool,
+         "otherInstances": [token, ...]}
+
+        ``otherInstances`` names this user's other live copies in this game
+        (see _instance_token), sorted; empty when the caller sent no instance
+        id, which means "can't tell" here as everywhere else.
     """
     with _lock:
         now = datetime.now()
@@ -647,6 +667,9 @@ def record_coach_ping(
         if instance_id:
             instances[instance_id] = now
         duplicate = len(instances) > 1
+        others: List[str] = sorted(
+            _instance_token(iid) for iid in instances if iid != instance_id
+        )[:MAX_REPORTED_INSTANCES] if instance_id else []
 
         coaches[user_id] = {
             "displayName": display_name,
@@ -665,7 +688,11 @@ def record_coach_ping(
         interval = PING_INTERVAL_SOLO_MS if solo else PING_INTERVAL_MULTI_MS
         coaches[user_id]["pingIntervalMs"] = interval
 
-        return {"pingIntervalMs": interval, "duplicateInstance": duplicate}
+        return {
+            "pingIntervalMs": interval,
+            "duplicateInstance": duplicate,
+            "otherInstances": others,
+        }
 
 
 def _coach_ping_interval_locked(game_id: str, user_id: str) -> int:
