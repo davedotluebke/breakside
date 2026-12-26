@@ -361,9 +361,8 @@ function showDuplicateAccountToast() {
     }
     duplicateAccountToast = showControllerToast(
         'This account also has this game open on another device or tab. '
-        + 'Record on one at a time: each shows what the other records, but if '
-        + 'both record at once only the most recent play is kept (the other '
-        + 'is saved as a backup).'
+        + 'Record on one at a time: if both record at once, only the most '
+        + 'recent play is kept.'
         + '<br>To assign play-by-play and line-calling roles, create a '
         + 'separate coach account at breakside.pro.',
         'warning',
