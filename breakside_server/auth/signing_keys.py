@@ -15,6 +15,8 @@ What it guarantees (ARCHITECTURE.md § Token verification has the reasoning):
 - **Fetching is rate limited.** A token naming a key that is not in memory
   causes at most one fetch per ``MIN_SECONDS_BETWEEN_FETCHES``, shared by every
   request waiting on it, so junk tokens cannot make the server hammer Supabase.
+  A fetch that failed is retried sooner (``FIRST_RETRY_SECONDS``, doubling up
+  to the same limit), so one network blip does not cost a minute of sign-ins.
 - **A failed fetch never discards keys.** The last set fetched successfully
   stays in use until a newer one arrives, so an outage of the discovery
   endpoint signs nobody out. The price: a revoked key stays trusted until the
@@ -48,10 +50,13 @@ JWKS_PATH = "/auth/v1/.well-known/jwks.json"
 # Supabase's edge caches the document for ten minutes, so asking more often
 # than that returns the same answer.
 REFRESH_AFTER_SECONDS = 600
-MIN_SECONDS_BETWEEN_FETCHES = 60
-FETCH_TIMEOUT_SECONDS = 5.0
+MIN_SECONDS_BETWEEN_FETCHES = 60     # after a fetch that worked
+FIRST_RETRY_SECONDS = 5              # after one that failed; doubles per failure, up to the line above
+FETCH_TIMEOUT_SECONDS = 5.0          # each network operation
+FETCH_DEADLINE_SECONDS = 10.0        # the fetch as a whole
 MAX_DOCUMENT_BYTES = 64 * 1024
 MAX_KEYS = 16
+MIN_RSA_KEY_BITS = 2048
 
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
@@ -70,9 +75,9 @@ class KeySetUnavailable(Exception):
 
 
 _keys: Dict[str, SigningKey] = {}
-_loaded_at: Optional[float] = None          # monotonic clock, last successful fetch
-_last_attempt_at: Optional[float] = None    # monotonic clock, last fetch started
-_last_attempt_ok = False
+_loaded_at: Optional[float] = None        # monotonic clock, last successful fetch
+_next_fetch_at: Optional[float] = None    # monotonic clock; no fetch starts before this
+_failures_in_a_row = 0                    # fetches that failed since the last one that worked
 _lock: Optional[asyncio.Lock] = None
 _lock_loop: Optional[asyncio.AbstractEventLoop] = None
 _background: Optional["asyncio.Task[bool]"] = None
@@ -105,10 +110,13 @@ def jwks_url() -> Optional[str]:
     base = supabase_url()
     if not base:
         return None
-    parts = urlsplit(base)
-    host = (parts.hostname or "").lower()
-    secure = parts.scheme == "https" and bool(host)
-    local = parts.scheme == "http" and host in _LOOPBACK_HOSTS
+    try:
+        parts = urlsplit(base)
+        scheme, host = parts.scheme, (parts.hostname or "").lower()
+    except ValueError:  # e.g. an unclosed "[" in the host
+        scheme, host = "", ""
+    secure = scheme == "https" and bool(host)
+    local = scheme == "http" and host in _LOOPBACK_HOSTS
     if not (secure or local):
         if _rejected_url != base:
             _rejected_url = base
@@ -149,8 +157,9 @@ def _algorithm_for(jwk: Dict[str, Any]) -> Optional[str]:
 def parse_key_set(document: Any) -> Dict[str, SigningKey]:
     """Turn a JWKS document into ``{kid: SigningKey}``.
 
-    Anything that is not a public ES256 or RS256 verification key is skipped
-    with a log line, so one odd entry cannot take the good keys down with it.
+    Anything that is not a public ES256 or RS256 verification key (or is an
+    RSA key under ``MIN_RSA_KEY_BITS``) is skipped with a log line, so one odd
+    entry cannot take the good keys down with it.
 
     Raises:
         ValueError: if the document is not a key set at all.
@@ -175,6 +184,11 @@ def parse_key_set(document: Any) -> Dict[str, SigningKey]:
             public_key = jwt.PyJWK(jwk, algorithm=algorithm).key
         except Exception:
             logger.warning("Ignoring published key %.64r: it could not be loaded", kid, exc_info=True)
+            continue
+        if algorithm == "RS256" and getattr(public_key, "key_size", 0) < MIN_RSA_KEY_BITS:
+            logger.warning(
+                "Ignoring published key %.64r: an RSA key under %d bits", kid, MIN_RSA_KEY_BITS
+            )
             continue
         keys[kid] = SigningKey(public_key, algorithm)
     return keys
@@ -210,44 +224,56 @@ def _refresh_lock() -> asyncio.Lock:
     return _lock
 
 
+def _retry_delay() -> float:
+    """How long to leave the endpoint alone after the fetches that just failed."""
+    doublings = min(max(_failures_in_a_row - 1, 0), 8)
+    return min(MIN_SECONDS_BETWEEN_FETCHES, FIRST_RETRY_SECONDS * 2 ** doublings)
+
+
 async def refresh() -> bool:
-    """Fetch the key set, unless a fetch started less than
-    ``MIN_SECONDS_BETWEEN_FETCHES`` ago.
+    """Fetch the key set, unless it is too soon after the last fetch:
+    ``MIN_SECONDS_BETWEEN_FETCHES`` after one that worked, less after one that
+    failed (``_retry_delay``).
 
     Returns True when this call fetched a set. A caller that wants a
     particular key looks in memory afterwards either way: another request may
     have fetched while this one waited for the lock.
     """
-    global _keys, _loaded_at, _last_attempt_at, _last_attempt_ok
+    global _keys, _loaded_at, _next_fetch_at, _failures_in_a_row
     if not configured():
         return False
 
     async with _refresh_lock():
         now = _now()
-        if _last_attempt_at is not None and now - _last_attempt_at < MIN_SECONDS_BETWEEN_FETCHES:
+        if _next_fetch_at is not None and now < _next_fetch_at:
             return False
 
-        previous = (_last_attempt_at, _last_attempt_ok)
-        _last_attempt_at = now
+        previous = _next_fetch_at
+        _next_fetch_at = now + MIN_SECONDS_BETWEEN_FETCHES
         try:
-            keys = await _fetch()
+            keys = await asyncio.wait_for(_fetch(), FETCH_DEADLINE_SECONDS)
         except asyncio.CancelledError:
             # The request that was fetching went away. For the rate limit this
             # attempt did not happen, so the next one waiting may fetch.
-            _last_attempt_at, _last_attempt_ok = previous
+            _next_fetch_at = previous
             raise
         except Exception as exc:
-            _last_attempt_ok = False
-            age = "never loaded" if _loaded_at is None else f"loaded {int(now - _loaded_at)}s ago"
+            _failures_in_a_row += 1
+            delay = _retry_delay()
+            finished = _now()
+            _next_fetch_at = finished + delay
+            age = "never loaded" if _loaded_at is None else f"loaded {int(finished - _loaded_at)}s ago"
             logger.warning(
-                "Could not fetch the Supabase signing keys (%s: %s). Keys in memory: %d (%s).",
-                type(exc).__name__, exc, len(_keys), age,
+                "Could not fetch the Supabase signing keys (%s: %s). Keys in memory: %d (%s). "
+                "Next attempt in %ds at the earliest.",
+                type(exc).__name__, exc, len(_keys), age, delay,
             )
             return False
 
-        _last_attempt_ok = True
+        _failures_in_a_row = 0
         changed = _loaded_at is None or set(keys) != set(_keys)
         _keys, _loaded_at = keys, _now()
+        _next_fetch_at = _loaded_at + MIN_SECONDS_BETWEEN_FETCHES
         if changed:
             logger.info("Supabase signing keys loaded: %s", describe())
         return True
@@ -271,7 +297,9 @@ async def find(kid: str) -> SigningKey:
     key = _keys.get(kid)
     if key is not None:
         return key
-    if _loaded_at is not None and _last_attempt_ok:
+    if _loaded_at is not None and _failures_in_a_row == 0:
+        # The set in memory is the answer of the latest fetch, and that fetch
+        # is at most MIN_SECONDS_BETWEEN_FETCHES old or was just made.
         raise UnknownSigningKey(kid)
     raise KeySetUnavailable(kid)
 
@@ -289,7 +317,7 @@ def refresh_in_background_if_stale() -> None:
     now = _now()
     if _loaded_at is not None and now - _loaded_at < REFRESH_AFTER_SECONDS:
         return
-    if _last_attempt_at is not None and now - _last_attempt_at < MIN_SECONDS_BETWEEN_FETCHES:
+    if _next_fetch_at is not None and now < _next_fetch_at:
         return
     if not configured():
         return
@@ -320,11 +348,11 @@ def describe() -> str:
 
 def reset() -> None:
     """Forget everything. For tests; nothing in the server calls it."""
-    global _keys, _loaded_at, _last_attempt_at, _last_attempt_ok
+    global _keys, _loaded_at, _next_fetch_at, _failures_in_a_row
     global _lock, _lock_loop, _rejected_url
     stop()
     _keys = {}
-    _loaded_at = _last_attempt_at = None
-    _last_attempt_ok = False
+    _loaded_at = _next_fetch_at = None
+    _failures_in_a_row = 0
     _lock = _lock_loop = None
     _rejected_url = None

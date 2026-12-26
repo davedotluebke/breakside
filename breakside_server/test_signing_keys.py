@@ -36,6 +36,7 @@ EC_KEY = ec.generate_private_key(ec.SECP256R1())
 OTHER_EC_KEY = ec.generate_private_key(ec.SECP256R1())
 P384_KEY = ec.generate_private_key(ec.SECP384R1())
 RSA_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+WEAK_RSA_KEY = rsa.generate_private_key(public_exponent=65537, key_size=1024)
 
 
 # =============================================================================
@@ -250,6 +251,7 @@ class TestKeySetParsing:
         public_jwk(EC_KEY, "ec-labelled-rsa", alg="RS256"),
         public_jwk(RSA_KEY, "rsa-labelled-ec", alg="ES256"),
         public_jwk(P384_KEY, "other-curve", alg=None),
+        public_jwk(WEAK_RSA_KEY, "short-rsa"),
         public_jwk(EC_KEY, "", alg="ES256"),
         public_jwk(EC_KEY, None),
         {"kty": "OKP", "crv": "Ed25519", "kid": "edwards", "x": "AAAA"},
@@ -293,6 +295,8 @@ class TestKeySetAddress:
         "ftp://project.example.test",
         "project.example.test",
         "https://",
+        "https://[::1",
+        "https:///auth",
     ])
     def test_anything_else_is_refused(self, monkeypatch, url):
         monkeypatch.setenv("SUPABASE_URL", url)
@@ -371,6 +375,13 @@ class TestPublicKeyTokens:
         for junk in ("", "abc", "a.b.c", "....", "eyJhbGciOiJFUzI1NiJ9"):
             assert rejected(junk).status_code == 401
         assert published.fetches == 0
+
+    def test_an_unexpected_error_while_reading_the_header_is_a_401(self, monkeypatch):
+        def explode(token):
+            raise RuntimeError("not something PyJWT is known to raise")
+
+        monkeypatch.setattr(jwt_validation.jwt, "get_unverified_header", explode)
+        assert rejected(signed(EC_KEY, "ec-1")).status_code == 401
 
     def test_public_key_tokens_are_refused_when_no_project_url_is_set(self, monkeypatch, published):
         import config
@@ -464,6 +475,45 @@ class TestKeySetLifecycle:
         published.error = None
         clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
         assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
+
+    def test_a_failed_fetch_is_retried_sooner_and_then_backs_off(self, published, clock):
+        """5, 10, 20, 40 seconds, then the usual minute."""
+        published.error = OSError("network is unreachable")
+        token = signed(EC_KEY, "ec-1")
+        assert rejected(token).status_code == 503
+        assert published.fetches == 1
+
+        for delay in (5, 10, 20, 40, 60, 60):
+            clock.advance(delay - 1)
+            assert rejected(token).status_code == 503
+            assert published.fetches == 1, f"fetched before {delay}s had passed"
+            clock.advance(1)
+            assert rejected(token).status_code == 503
+            assert published.fetches == 2, f"did not fetch once {delay}s had passed"
+            published.fetches = 1
+
+        # One good fetch puts the limit back to a minute.
+        published.error = None
+        clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES)
+        assert verify(token)["id"] == "keys-user-1"
+        fetches = published.fetches
+        clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES - 1)
+        assert rejected(signed(OTHER_EC_KEY, "made-up")).status_code == 401
+        assert published.fetches == fetches
+
+    def test_a_fetch_that_hangs_is_given_up_on(self, monkeypatch, published):
+        monkeypatch.setattr(signing_keys, "FETCH_DEADLINE_SECONDS", 0.05)
+
+        async def scenario():
+            published.gate = asyncio.Event()  # never set: the endpoint never answers
+            started = time.monotonic()
+            with pytest.raises(HTTPException) as caught:
+                await jwt_validation.verify_supabase_token(signed(EC_KEY, "ec-1"))
+            return caught.value, time.monotonic() - started
+
+        error, took = asyncio.run(scenario())
+        assert error.status_code == 503
+        assert took < 2.0
 
     def test_an_outage_does_not_discard_the_keys_in_memory(self, published, clock):
         verify(signed(EC_KEY, "ec-1"))

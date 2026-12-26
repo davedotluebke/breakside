@@ -165,6 +165,10 @@ async def verify_supabase_token(token: str) -> dict:
         header = jwt.get_unverified_header(token)
     except jwt.InvalidTokenError as e:
         raise _unauthorized(f"Invalid token: {str(e)}")
+    except Exception:
+        # Nothing a caller sends as a token may turn into a 500.
+        logger.warning("Unexpected error while reading a token header", exc_info=True)
+        raise _unauthorized("Invalid token")
     algorithm = header.get("alg")
 
     if algorithm == "HS256":

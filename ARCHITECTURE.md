@@ -2245,7 +2245,7 @@ At least one of the two settings must be present or the server refuses to start 
 
 - loaded in the background at startup. Startup neither waits for it nor fails on it.
 - refreshed in the background once it is ten minutes old. Any accepted token of either kind triggers this, so a server whose sessions are all still on the shared secret already knows the key the project will rotate to.
-- fetched on the spot when a token names a key that is not in memory, at most once a minute, and every request waiting for that key shares the one fetch. Junk tokens cannot make the server hammer Supabase.
+- fetched on the spot when a token names a key that is not in memory, at most once a minute, and every request waiting for that key shares the one fetch. Junk tokens cannot make the server hammer Supabase. A fetch that failed is retried sooner: after 5 seconds, then 10, 20, 40, and from there once a minute.
 - never discarded because a fetch failed. The last set that loaded stays in use until a newer one arrives, so an outage of that endpoint signs nobody out.
 
 Two consequences. A key revoked at Supabase is still trusted here until the next successful refresh: about ten minutes, plus the ten minutes Supabase's edge caches the document. Restarting the server drops every key at once. And a newly created key needs the same time to become known, which is why Supabase asks for about twenty minutes between creating a standby key and rotating to it.
