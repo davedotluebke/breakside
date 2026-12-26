@@ -745,6 +745,10 @@ mostly earns that; the app *shell* does not. Four problems, roughly by severity:
   `tests/scenarios/13-offline-team-list.spec.ts`, which goes genuinely offline
   and also checks the fallback doesn't latch once the server answers again.
 
+  **1g to 1k and the team card order below were merged and shipped in 2.33.0
+  on 2026-12-26** (frontend live; the backend deploy for the last backend
+  commit of the merge is the maintainer's to run).
+
   **1g — fonts and icons vendored (done 2026-12-03, branch
   `claude/affectionate-mccarthy-f2ysxs`).** 1b's lesson, applied to the rest of
   the shell: Font Awesome still came from cdnjs and Poppins / JetBrains Mono
