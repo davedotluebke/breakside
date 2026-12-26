@@ -17,7 +17,7 @@ globalThis.localStorage = {
     removeItem: k => { store.delete(k); },
 };
 
-const { conflictMessage, recordSyncConflict, listSyncConflicts, SYNC_CONFLICTS_KEY } =
+const { conflictMessage, otherDeviceMessage, recordSyncConflict, listSyncConflicts, SYNC_CONFLICTS_KEY } =
     await import('../../store/syncConflicts.js');
 
 beforeEach(() => store.clear());
@@ -70,4 +70,26 @@ test('record: a storage that throws never throws to the caller', () => {
         globalThis.localStorage.setItem = real;
         console.warn = warn;
     }
+});
+
+test('other-device message: says where the play came from and that it is shown', () => {
+    const text = otherDeviceMessage({});
+    assert.match(text, /^This game was updated on another device\./);
+    assert.match(text, /now shows the latest play/);
+    // Nothing was set aside, so it must not read like the conflict toast.
+    assert.doesNotMatch(text, /backup|kept/);
+});
+
+test('other-device message: names the score when it changed', () => {
+    assert.equal(
+        otherDeviceMessage({ scoreChanged: true, us: 7, them: 5 }),
+        'This game was updated on another device. The score is now 7\u20135.',
+    );
+    assert.match(otherDeviceMessage({ scoreChanged: true, us: 0, them: 1 }), /The score is now 0\u20131\./);
+});
+
+test('other-device message: no score without a change or without both numbers', () => {
+    assert.doesNotMatch(otherDeviceMessage({ scoreChanged: false, us: 7, them: 5 }), /score/);
+    assert.doesNotMatch(otherDeviceMessage({ scoreChanged: true, us: 7 }), /score/);
+    assert.doesNotMatch(otherDeviceMessage(), /score/);
 });

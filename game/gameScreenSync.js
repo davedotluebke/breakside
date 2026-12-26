@@ -12,6 +12,7 @@ import {
     saveAllTeamsData,
 } from '../store/storage.js';
 import { isScrimmageGame, describeSquadChange, pruneLinesToSquad } from '../store/scrimmage.js';
+import { otherDeviceMessage } from '../store/syncConflicts.js';
 import { currentGame, isPointInProgress } from '../utils/helpers.js';
 import { normalizeStamp, stampSaysChanged } from '../utils/changeStamp.js';
 import { eventRosterDiffers, describeEventRosterChange } from '../utils/gameRoster.js';
@@ -1187,9 +1188,18 @@ document.addEventListener('breakside:squad-changed', (e) => {
     }
 });
 
-// The server kept another device's copy of the game on screen over this
-// device's (it recorded more recently; store/sync.js adoptServerCopyOfGame
-// has already put it in place and the toast says so). Redraw from it.
+// The play of the game on screen was replaced with the server's, outside the
+// Line Coach / viewer refresh above (store/sync.js has already put it in
+// place). Redraw from it, and say so when it is news:
+//
+//   'other-device'  play recorded on another device was taken with nothing
+//                   of this device's set aside: the recorder's pull found it
+//                   (takeOtherDevicePlay), a sync from a stale copy was told
+//                   of it, or it arrived while this device was asleep.
+//                   Announced here, whatever tab is open.
+//   'conflict'      the server kept its copy over play this device sent; the
+//                   conflict toast (store/sync.js afterGameSync) says so.
+//   'wake'          a Line Coach or viewer woke to newer play: just redraw.
 document.addEventListener('breakside:game-replaced', (e) => {
     const game = currentGameFn();
     if (!game || !e.detail || game.id !== e.detail.gameId) return;
@@ -1197,7 +1207,36 @@ document.addEventListener('breakside:game-replaced', (e) => {
         updateGameScreenAfterRefresh();
         updatePlayByPlayPanelState();
     }
+    announceOtherDevicePlay(game, e.detail);
 });
+
+// The toast for play taken from another device, kept so a newer one replaces
+// it rather than stacking under it.
+let otherDeviceToast = null;
+
+/**
+ * Tell the coach that another device recorded into the game on screen. Two
+ * copies of one account both record as the Active Coach, so neither is the
+ * other's viewer: without this the play just changes under the coach.
+ *
+ * Not for every event the other device records: when its first play arrives
+ * since this device last recorded (`first`), and whenever the score or the
+ * number of points changes. In between, the log simply follows along, as it
+ * does for a Line Coach.
+ * @param {object} game - the Game on screen
+ * @param {{source: string, first: boolean, scoreChanged: boolean,
+ *     pointCountChanged: boolean}} detail
+ */
+function announceOtherDevicePlay(game, detail) {
+    if (detail.source !== 'other-device') return;
+    if (!detail.first && !detail.scoreChanged && !detail.pointCountChanged) return;
+    if (otherDeviceToast && otherDeviceToast.parentElement) dismissToast(otherDeviceToast);
+    otherDeviceToast = showControllerToast(otherDeviceMessage({
+        scoreChanged: detail.scoreChanged,
+        us: game.scores ? game.scores[Role.TEAM] : undefined,
+        them: game.scores ? game.scores[Role.OPPONENT] : undefined,
+    }), 'info', 6000);
+}
 
 // --- ES-module exports ---
 export {

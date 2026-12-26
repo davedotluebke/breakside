@@ -42,6 +42,8 @@ export function recordSyncConflict(entry) {
  * @returns {string}
  */
 export function conflictMessage({ kept, team, opponent } = {}) {
+    // Not otherDeviceMessage below: that one is for play taken with nothing
+    // set aside; this one is for a copy that lost and was backed up.
     const which = team && opponent ? `${team} vs ${opponent}` : 'This game';
     if (kept === 'incoming') {
         return `${which} was also recorded on another device. This device's version has the `
@@ -49,4 +51,20 @@ export function conflictMessage({ kept, team, opponent } = {}) {
     }
     return `${which} was recorded more recently on another device, so that version was kept `
         + "and is shown here now. This device's version was saved as a backup.";
+}
+
+/**
+ * What to tell a coach whose screen just took play recorded on another
+ * device, with nothing of this device's set aside (no conflict): the game
+ * moved under them, and this is why. Shown whatever tab is open.
+ * @param {{scoreChanged?: boolean, us?: number, them?: number}} detail - the
+ *     score is named only when it changed and both sides are numbers
+ * @returns {string}
+ */
+export function otherDeviceMessage({ scoreChanged, us, them } = {}) {
+    const lead = 'This game was updated on another device.';
+    if (scoreChanged && Number.isFinite(us) && Number.isFinite(them)) {
+        return `${lead} The score is now ${us}\u2013${them}.`;
+    }
+    return `${lead} This screen now shows the latest play.`;
 }

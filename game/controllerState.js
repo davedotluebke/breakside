@@ -15,6 +15,7 @@ import { authFetch, API_BASE_URL, refreshGameStateFromCloud } from '../store/syn
 import { isTestGame } from '../store/models.js';
 import { currentGame } from '../utils/helpers.js';
 import { normalizeStamp, stampSaysChanged } from '../utils/changeStamp.js';
+import { announceNewCopies } from '../utils/otherCopies.js';
 import { logEvent } from '../ui/eventLogDisplay.js';
 import { showSelectTeamScreen } from '../teams/teamList.js';
 import { log } from '../utils/logger.js';
@@ -70,8 +71,10 @@ let currentPingIntervalMs = null;
 // the buttons anyway. This one is evidence-only — a manual button reveal is no
 // reason to triple our request rate.
 let multiCoachSeen = false;
-// Edge-trigger for the "you're open twice" warning, so it fires on the
-// transition rather than on every ping. Reset by stopControllerPolling().
+// Latch for the "you're open twice" warning against a server that only sends
+// the duplicate flag: once per game on screen. A server that names the other
+// copies gets once per copy instead (utils/otherCopies.js). Reset by
+// stopControllerPolling().
 let duplicateInstanceWarned = false;
 // Only used when sessionStorage is unavailable; see getInstanceId().
 let instanceIdFallback = null;
@@ -313,25 +316,37 @@ function getPingGameStamp(gameId) {
 }
 
 /**
- * Tell the coach once when the server sees this account pinging the same game
- * from two places. Edge-triggered: warn on the transition into the duplicate
- * state, and re-arm when it clears, so closing the second copy and reopening it
- * later warns again but a sustained duplicate doesn't nag every ping.
- * @param {boolean} isDuplicate
+ * Tell the coach when the server sees this account in the same game from
+ * another copy of the app. Once per other copy, not once per transition into
+ * the duplicate state: the server ages a copy out after a few missed pings
+ * (a tab in the background, a phone in a dead zone or in airplane mode), so
+ * the state flaps whenever either device is put down, and a warning re-armed
+ * by each clear came back every time the other copy did.
+ *
+ * @param {boolean} isDuplicate - the ping's `duplicateInstance`
+ * @param {string[]|undefined} otherInstances - the ping's `otherInstances`:
+ *     opaque tokens for this account's other live copies. Absent on a server
+ *     that predates it, which gets one warning per game on screen instead.
  */
-function warnOnDuplicateInstance(isDuplicate) {
-    if (isDuplicate === duplicateInstanceWarned) return;
-    duplicateInstanceWarned = isDuplicate;
-    if (!isDuplicate) return;
+function warnOnDuplicateInstance(isDuplicate, otherInstances) {
+    let warn;
+    if (Array.isArray(otherInstances)) {
+        warn = announceNewCopies(otherInstances);
+    } else {
+        warn = isDuplicate && !duplicateInstanceWarned;
+        if (isDuplicate) duplicateInstanceWarned = true;
+    }
+    if (!warn) return;
 
     showControllerToast(
-        'This account is open on another device or tab. '
-        + 'Breakside tracks one coach per account, so the two copies can '
-        + 'overwrite each other — record from one of them.',
+        'This account also has this game open on another device or tab. '
+        + 'Record on one at a time: each shows what the other records, but if '
+        + 'both record at once only the most recent play is kept (the other '
+        + 'is saved as a backup).',
         'warning',
         8000
     );
-    log('🎮 Duplicate instance detected for this account');
+    log('🎮 Another copy of this account is in this game');
 }
 
 /**
@@ -404,7 +419,7 @@ async function pingController(gameId) {
             // No-ops unless the effective cadence actually moved.
             if (controllerPollIntervalId) installPingInterval();
 
-            warnOnDuplicateInstance(data.duplicateInstance === true);
+            warnOnDuplicateInstance(data.duplicateInstance === true, data.otherInstances);
 
             // Stash the game change stamp for the in-game refresh loop. An
             // absent field (old server) stores null, which reads as "no
@@ -854,8 +869,28 @@ document.addEventListener('visibilitychange', async () => {
         // Refresh game data from cloud to detect if another coach ended the game
         if (typeof refreshGameStateFromCloud === 'function') {
             try {
-                const result = await refreshGameStateFromCloud(gameId);
+                // A device that was recording keeps any play the server has
+                // not stored yet (offline play still in the queue): the pull
+                // must not replace it with the server's older copy. See
+                // store/sync.js refreshGameStateFromCloud.
+                const wasRecorder = controllerState.isActiveCoach;
+                const result = await refreshGameStateFromCloud(gameId, { keepUnsyncedPlay: wasRecorder });
                 if (result?.refreshed) recoveredStamp = result.stamp ?? null;
+                // Play arrived while this device was away: redraw from it,
+                // and, for a recorder, say that another device recorded it
+                // (game/gameScreenSync.js). The refresh loop will not: it is
+                // handed this pull's stamp below and skips its first tick.
+                if (result?.playChanged) {
+                    document.dispatchEvent(new CustomEvent('breakside:game-replaced', {
+                        detail: {
+                            gameId,
+                            source: wasRecorder ? 'other-device' : 'wake',
+                            scoreChanged: !!result.scoreChanged,
+                            pointCountChanged: !!result.pointCountChanged,
+                            first: !!result.first,
+                        },
+                    }));
+                }
             } catch (e) {
                 console.warn('🎮 Failed to refresh game state on wake:', e);
             }

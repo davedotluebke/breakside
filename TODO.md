@@ -795,7 +795,32 @@ mostly earns that; the app *shell* does not. Four problems, roughly by severity:
   Restoring from `conflicts/` is by hand for now; the device keeps the
   reports in `breakside_sync_conflicts` but there is no screen for them yet.
   Tests: `breakside_server/test_game_conflict.py` (27), e2e spec 13 (both
-  ways round). Not yet seen on a phone.
+  ways round). Seen working on a phone and a laptop 2026-12-26.
+
+  **1j — two copies of one account follow each other (done 2026-12-26, same
+  branch; small backend change for the warning, the rest is the client).**
+  Phone-test feedback on 1i. (a) The "open on another device" warning came
+  back over and over: it re-armed each time the other copy dropped off for a
+  few seconds (airplane mode, a tab in the background) and fired again when
+  it returned. It is now once per other copy: the ping names the account's
+  other live copies by opaque token (`otherInstances`) and the client
+  remembers which it has announced (`utils/otherCopies.js`). (b) A copy
+  learned of the other's play only when it next recorded something itself,
+  by which time the two had diverged and one side's play went to a backup.
+  Two copies of one account both hold the Active Coach role, and the Active
+  Coach never pulled play. Now a copy that holds nothing unsynced takes the
+  other's play as it lands and says "This game was updated on another
+  device", on any tab; what it records next builds on it, so two copies
+  that are both online no longer conflict at all. A copy that does hold
+  unsynced play keeps it and the 1i rule decides. Two older faults turned
+  up on the way and are fixed with it: waking a phone could pull the
+  server's older copy over play still on its way up, and a save made while
+  an earlier sync of the same game was in flight was dropped from the queue
+  unsent. Design: ARCHITECTURE.md § Diverged game copies (Play mark,
+  Following the other copy, Wake, The queue keeps the newest snapshot).
+  Tests: e2e spec 13 (five more) and spec 11 (warn once),
+  `tests/unit/playMark.test.mjs`, `tests/unit/otherCopies.test.mjs`,
+  `breakside_server/test_controller.py`. Not yet seen on a phone.
 
   **Team card order (done 2026-12-22, same branch).** Phone-test feedback: the
   Scrimmages group now leads each team card, and events and loose games
@@ -1357,9 +1382,14 @@ Remaining work:
   copies satisfy the same holder check.
   **Currently guarded, not supported:** the ping carries a per-tab
   `X-Breakside-Instance` id, and the server holds both copies on the fast cadence
-  and returns `duplicateInstance: true`, which the client turns into a one-shot
-  warning toast. That id is deliberately *not* an identity — sessionStorage only,
+  and returns `duplicateInstance: true` plus the other copies' opaque tokens
+  (`otherInstances`), which the client turns into a warning toast, once per
+  other copy. That id is deliberately *not* an identity — sessionStorage only,
   never persisted, never keys connected coaches.
+  **Since 2026-12-26 the two copies also follow each other's play** (entry 1j
+  above; ARCHITECTURE.md § Diverged game copies): each takes what the other
+  records as it lands, so recording from either, one at a time, works. Both
+  recording at the same moment is still a conflict the newest-play rule settles.
   To actually support it, connected coaches would need to key on (user, device),
   role holding would need to name a device, and the "which of my devices is
   authoritative" question would need an answer. Not obviously worth it: the

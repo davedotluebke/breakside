@@ -176,6 +176,10 @@ function Game(teamName, opponentName, startOn, teamId = null) {
     // copy in teamsData but never part of the synced game document. Null:
     // unknown (last write wins).
     this.basePlay = null;
+    // This device's own mark of the play it held when basePlay was set
+    // (store/playMark.js): play that no longer matches it has not been
+    // synced. Saved with basePlay; never synced. Null: unknown.
+    this.baseMark = null;
 
     // Game info (store/gameInfo.js): optional facts a coach may fill in on
     // the Game Settings screen. All null until then; a blank one is shown
