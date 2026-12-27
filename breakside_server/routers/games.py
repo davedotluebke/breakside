@@ -19,6 +19,7 @@ from ._shared import (
     delete_game,
     end_game,
     event_exists,
+    get_event,
     game_exists,
     get_controller_state,
     get_game_current,
@@ -98,11 +99,19 @@ async def sync_game(
         guard_team_id = get_game_current(game_id).get("teamId")
     scrub_erased_from_game(game_data, guard_team_id)
 
-    # If game has an eventId, add game to event's gameIds (idempotent)
+    # If game has an eventId, add game to event's gameIds (idempotent). Only
+    # an event of the game's own team: an event's list is what its share link
+    # shows, and what the team's event screens add up.
     event_id = game_data.get('eventId')
-    if event_id and event_exists(event_id):
+    if isinstance(event_id, str) and event_id and event_exists(event_id):
         try:
-            add_game_to_event(event_id, game_id)
+            if get_event(event_id).get("teamId") == guard_team_id:
+                add_game_to_event(event_id, game_id)
+            else:
+                logger.warning(
+                    "Game %s names event %s, which is another team's; "
+                    "it was not added to that event", game_id, event_id,
+                )
         except Exception:
             # Non-fatal: log but don't fail the sync
             logger.warning(

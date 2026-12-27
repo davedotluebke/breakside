@@ -5,6 +5,7 @@ Each event is stored as a separate JSON file: data/events/{event_id}.json
 CRUD mechanics live in the shared JsonEntityStore; this module binds it to
 EVENTS_DIR and keeps the long-standing public function API.
 """
+import logging
 from typing import List, Optional
 
 from ._config import config
@@ -13,6 +14,14 @@ from .file_utils import entity_lock
 from .id_utils import generate_entity_id
 
 EVENTS_DIR = config.EVENTS_DIR
+
+logger = logging.getLogger(__name__)
+
+# The most games one event holds. A share link to an event shows every game
+# on its list to anyone who has the link, and the server walks that list for
+# each of them, so the list has to have an end. A tournament is a dozen games
+# and a season of scrimmages some dozens; this is far above both.
+MAX_EVENT_GAMES = 200
 
 
 def _event_defaults(event_data: dict) -> None:
@@ -101,16 +110,33 @@ def list_team_events(team_id: str) -> List[dict]:
     return [e for e in all_events if e.get('teamId') == team_id]
 
 
-def add_game_to_event(event_id: str, game_id: str) -> None:
-    """Add a game ID to an event's gameIds list (idempotent)."""
+def add_game_to_event(event_id: str, game_id: str) -> bool:
+    """Add a game ID to an event's gameIds list (idempotent).
+
+    An event that already holds ``MAX_EVENT_GAMES`` games takes no more.
+    Whether the game belongs in the event at all (same team) is the caller's
+    question: see ``routers/games.py``.
+
+    Returns:
+        True if the event lists the game afterwards.
+    """
     # Serialize so two games syncing into the same event concurrently can't
     # each read the old gameIds and drop one another's addition. Uses the same
     # lock key as update_event (via the store's "event:{id}" convention).
     with entity_lock(f"event:{event_id}"):
         event = get_event(event_id)
-        if game_id not in event.get('gameIds', []):
-            event.setdefault('gameIds', []).append(game_id)
-            save_event(event, event_id)
+        game_ids = event.get('gameIds') or []
+        if game_id in game_ids:
+            return True
+        if len(game_ids) >= MAX_EVENT_GAMES:
+            logger.warning(
+                "Event %s already holds %d games; game %s was not added",
+                event_id, len(game_ids), game_id,
+            )
+            return False
+        event['gameIds'] = list(game_ids) + [game_id]
+        save_event(event, event_id)
+        return True
 
 
 def remove_game_from_event(event_id: str, game_id: str) -> bool:

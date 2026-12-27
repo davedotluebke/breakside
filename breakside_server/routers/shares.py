@@ -14,11 +14,14 @@ GET /api/share/{hash}/games/{game_id}, which serves the same public
 projection a game share does.
 """
 import hashlib
+from collections import OrderedDict
 from datetime import datetime, timezone
+from typing import List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ._shared import (
+    MAX_EVENT_GAMES,
     auth_required,
     create_event_share_link,
     create_share_link,
@@ -417,50 +420,128 @@ def _public_tournament_view(event: dict) -> dict:
     return view
 
 
-def _event_game_cards(event: dict) -> list:
-    """One public card per game the event lists, chronological.
+# Which games an event share shows: the ones on the event's list that are
+# stored and that belong to the event's team. The list is kept by the server
+# (sync adds a game of that team, delete removes it), and the team is checked
+# again here on every read, so that a game which got onto a list some other
+# way, or changed teams after it did, is not published by a link its own team
+# never made.
+
+def _listed_game_ids(event: dict) -> List[str]:
+    """The game IDs on an event's list, at most ``MAX_EVENT_GAMES`` of them."""
+    listed = event.get("gameIds")
+    if not isinstance(listed, list):
+        return []
+    return [g for g in listed[:MAX_EVENT_GAMES] if isinstance(g, str) and g]
+
+
+def _game_stamp(game_id: str) -> Optional[int]:
+    """A stored game's change stamp, or None when there is no such game."""
+    try:
+        return get_game_current_mtime_ns(game_id)
+    except (OSError, ValueError):
+        return None
+
+
+def _event_game_stamps(event: dict) -> List[Tuple[str, int]]:
+    """``(game id, change stamp)`` for each game on the event's list that is
+    stored, in list order. One ``stat`` per game and no game is opened: this
+    is all the poll does, and a guest's page polls every few seconds."""
+    stamps = []
+    for game_id in _listed_game_ids(event):
+        stamp = _game_stamp(game_id)
+        if stamp is not None:
+            stamps.append((game_id, stamp))
+    return stamps
+
+
+# A game's card, remembered with the stamp of the game it was built from and
+# the team that game belongs to. A card changes only when its game does, so
+# the full view opens a game again only after a sync moved its stamp; without
+# this every guest's refresh parsed every game of the event. Bounded, oldest
+# out first; lost on restart, when the first view of each event rebuilds it.
+_CARD_CACHE_MAX = 2048
+_card_cache: "OrderedDict[str, Tuple[int, Optional[str], dict]]" = OrderedDict()
+
+
+def _game_card(game_id: str, stamp: int) -> Optional[Tuple[Optional[str], dict]]:
+    """``(team id, public card)`` of a stored game, or None when it is gone."""
+    cached = _card_cache.get(game_id)
+    if cached is not None and cached[0] == stamp:
+        _card_cache.move_to_end(game_id)
+        return cached[1], cached[2]
+
+    try:
+        game = get_game_current(game_id)
+    except (OSError, ValueError):
+        _card_cache.pop(game_id, None)
+        return None
+    if not isinstance(game, dict):
+        return None
+
+    scores = game.get("scores") or {}
+    card = {
+        "id": game_id,
+        "phase": game.get("phase"),
+        "team": game.get("team", "Unknown"),
+        "opponent": game.get("opponent", "Unknown"),
+        "scores": {
+            "team": scores.get("team", 0),
+            "opponent": scores.get("opponent", 0),
+        },
+        "gameStartTimestamp": game.get("gameStartTimestamp"),
+        "gameEndTimestamp": game.get("gameEndTimestamp"),
+        # Per-game change stamp (= that game's poll version), so a guest
+        # refetches only the games that moved when the event stamp does.
+        "version": str(stamp),
+        "updatedAt": datetime.fromtimestamp(
+            stamp / 1e9, tz=timezone.utc
+        ).isoformat().replace("+00:00", "Z"),
+    }
+    team_id = game.get("teamId")
+    team_id = team_id if isinstance(team_id, str) and team_id else None
+
+    _card_cache[game_id] = (stamp, team_id, card)
+    _card_cache.move_to_end(game_id)
+    while len(_card_cache) > _CARD_CACHE_MAX:
+        _card_cache.popitem(last=False)
+    return team_id, card
+
+
+def _is_events_team(team_id: Optional[str], event: dict) -> bool:
+    """Whether a game of ``team_id`` belongs to ``event``. A game or an event
+    that names no team belongs to nothing."""
+    event_team = event.get("teamId")
+    return isinstance(event_team, str) and bool(event_team) and team_id == event_team
+
+
+def _event_game_cards(event: dict, stamps: List[Tuple[str, int]]) -> list:
+    """One public card per game of the event, chronological.
 
     A game that no longer exists is skipped rather than failing the whole
     payload: the event's gameIds are kept by the server on game delete, but
-    a half-finished delete or a restore can leave a dangling id.
+    a half-finished delete or a restore can leave a dangling id. So is a
+    game that is not the event's team's.
     """
     cards = []
-    for game_id in event.get("gameIds") or []:
-        stamp = get_game_current_mtime_ns(game_id)
-        if stamp is None:
+    for game_id, stamp in stamps:
+        known = _game_card(game_id, stamp)
+        if known is None or not _is_events_team(known[0], event):
             continue
-        try:
-            game = get_game_current(game_id)
-        except (FileNotFoundError, ValueError):
-            continue
-        scores = game.get("scores") or {}
-        cards.append({
-            "id": game_id,
-            "phase": game.get("phase"),
-            "team": game.get("team", "Unknown"),
-            "opponent": game.get("opponent", "Unknown"),
-            "scores": {
-                "team": scores.get("team", 0),
-                "opponent": scores.get("opponent", 0),
-            },
-            "gameStartTimestamp": game.get("gameStartTimestamp"),
-            "gameEndTimestamp": game.get("gameEndTimestamp"),
-            # Per-game change stamp (= that game's poll version), so a guest
-            # refetches only the games that moved when the event stamp does.
-            "version": str(stamp),
-            "updatedAt": datetime.fromtimestamp(
-                stamp / 1e9, tz=timezone.utc
-            ).isoformat().replace("+00:00", "Z"),
-        })
+        cards.append(dict(known[1], scores=dict(known[1]["scores"])))
     cards.sort(key=lambda c: (c["gameStartTimestamp"] is None, c["gameStartTimestamp"] or "", c["id"]))
     return cards
 
 
-def _event_version(event_id: str, cards: list) -> str:
+def _event_version(event_id: str, stamps: List[Tuple[str, int]]) -> str:
     """Change stamp for a shared event: moves when the event document or any
-    listed game changes, or a game joins or leaves the event."""
+    listed game changes, or a game joins or leaves the event.
+
+    Built from the stamps alone, so the poll computes it without opening a
+    game and the full view arrives at the same value.
+    """
     parts = [str(get_event_mtime_ns(event_id))]
-    parts.extend(f"{c['id']}:{c['version']}" for c in cards)
+    parts.extend(f"{game_id}:{stamp}" for game_id, stamp in stamps)
     return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
@@ -472,16 +553,42 @@ def _shared_event_or_raise(share: dict) -> dict:
     return get_event(event_id)
 
 
-def _shared_event_game_or_raise(share: dict, game_id: str) -> dict:
-    """A game reachable through an event share: it must be one the event
-    lists *now* (so a game removed from the event drops off the link) and
-    still exist. 404 either way — a guest cannot tell the two apart, and
-    should not be able to probe which game ids exist."""
+def _event_listing_game_or_raise(share: dict, game_id: str) -> dict:
+    """The event behind an event share, provided it lists ``game_id`` *now*
+    (so a game removed from the event drops off the link)."""
     validate_id(game_id, "game_id")
     event = _shared_event_or_raise(share)
-    if game_id not in (event.get("gameIds") or []) or not game_exists(game_id):
+    if game_id not in _listed_game_ids(event):
         raise HTTPException(status_code=404, detail="Game not found")
-    return get_game_current(game_id)
+    return event
+
+
+# A game is reachable through an event share when the event lists it, it is
+# still stored, and it belongs to the event's team. Every other case is the
+# same 404: a guest cannot tell them apart, and so cannot use a link to learn
+# which game ids exist.
+
+def _shared_event_game_or_raise(share: dict, game_id: str) -> dict:
+    """A game reachable through an event share, as stored."""
+    event = _event_listing_game_or_raise(share, game_id)
+    try:
+        game = get_game_current(game_id)
+    except (OSError, ValueError):
+        game = None
+    if not isinstance(game, dict) or not _is_events_team(game.get("teamId"), event):
+        raise HTTPException(status_code=404, detail="Game not found")
+    return game
+
+
+def _shared_event_game_stamp_or_raise(share: dict, game_id: str) -> int:
+    """The change stamp of a game reachable through an event share. For the
+    per-game poll: the game is opened only when it changed since last seen."""
+    event = _event_listing_game_or_raise(share, game_id)
+    stamp = _game_stamp(game_id)
+    known = _game_card(game_id, stamp) if stamp is not None else None
+    if known is None or not _is_events_team(known[0], event):
+        raise HTTPException(status_code=404, detail="Game not found")
+    return stamp
 
 
 def _share_info(share: dict) -> dict:
@@ -513,11 +620,11 @@ async def get_game_by_share(hash: str):
 
     if share_kind(share) == "event":
         event = _shared_event_or_raise(share)
-        cards = _event_game_cards(event)
+        stamps = _event_game_stamps(event)
         return {
             "event": _public_tournament_view(event),
-            "games": cards,
-            "version": _event_version(share["eventId"], cards),
+            "games": _event_game_cards(event, stamps),
+            "version": _event_version(share["eventId"], stamps),
             "viewerStatsLevel": _viewer_stats_level(event.get("teamId")),
             "shareInfo": _share_info(share),
         }
@@ -543,7 +650,7 @@ async def poll_game_by_share(hash: str):
 
     if share_kind(share) == "event":
         event = _shared_event_or_raise(share)
-        return {"version": _event_version(share["eventId"], _event_game_cards(event))}
+        return {"version": _event_version(share["eventId"], _event_game_stamps(event))}
 
     stamp = get_game_current_mtime_ns(share["gameId"])
     if stamp is None:
@@ -572,10 +679,7 @@ async def poll_event_share_game(hash: str, game_id: str):
     share = _get_valid_share_or_raise(hash)
     if share_kind(share) != "event":
         raise HTTPException(status_code=404, detail="Game not found")
-    _shared_event_game_or_raise(share, game_id)
-    stamp = get_game_current_mtime_ns(game_id)
-    if stamp is None:
-        raise HTTPException(status_code=404, detail="Game not found")
+    stamp = _shared_event_game_stamp_or_raise(share, game_id)
     return {"version": str(stamp)}
 
 

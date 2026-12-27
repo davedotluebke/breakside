@@ -33,12 +33,17 @@ async def create_event(
     event_data: Dict[str, Any] = Depends(get_json_body),
     user: dict = Depends(require_body_team_coach)
 ):
-    """Create a new event. Requires coach access to the event's team."""
+    """Create a new event. Requires coach access to the event's team.
+
+    The event starts with no games, whatever the body lists: games join an
+    event through sync and leave it through delete, as for an update (below).
+    """
     # require_body_team_coach already enforced this when auth is on; repeat
     # for auth-disabled dev servers so events never land without a team.
     if not event_data.get('teamId'):
         raise HTTPException(status_code=400, detail="teamId is required")
 
+    event_data['gameIds'] = []
     event_id = save_event(event_data)
     return {"status": "created", "event_id": event_id, "event": get_event(event_id)}
 
