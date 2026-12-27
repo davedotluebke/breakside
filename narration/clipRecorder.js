@@ -32,6 +32,7 @@ import { getActiveRoster } from '../store/storage.js';
 import { currentGame } from '../utils/helpers.js';
 import { showControllerToast } from '../game/controllerState.js';
 import { log } from '../utils/logger.js';
+import { escapeHtml } from '../utils/escapeHtml.js';
 import * as clipStore from './clipStore.js';
 import {
     pcmDurationMs, zipStore, buildClipBundle, clipBundleStem,
@@ -382,11 +383,6 @@ const narrationClipRecorder = (function() {
     // -----------------------------------------------------------------
     // Manage-clips modal
     // -----------------------------------------------------------------
-
-    function escapeHtml(s) {
-        return String(s == null ? '' : s)
-            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-    }
 
     function kindLabel(kind) {
         return kind === 'lineup' ? 'Lineup' : kind === 'events' ? 'Play-by-play' : kind === 'squads' ? 'Squads' : 'Narration';

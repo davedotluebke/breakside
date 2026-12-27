@@ -19,6 +19,7 @@ import { announceNewCopies } from '../utils/otherCopies.js';
 import { logEvent } from '../ui/eventLogDisplay.js';
 import { showSelectTeamScreen } from '../teams/teamList.js';
 import { log } from '../utils/logger.js';
+import { escapeHtml } from '../utils/escapeHtml.js';
 
 // =============================================================================
 // State
@@ -1204,16 +1205,10 @@ function getHandoffKey(handoff) {
  * itself markup (a name, an address, a string from the server) goes through
  * this at the point it is interpolated, so it shows as typed. Also used for
  * the action labels below. A message without options.html needs none of
- * this: it is shown as text.
+ * this: it is shown as text. It is the app's one escaper
+ * (utils/escapeHtml.js) under the name toast callers know.
  */
-function escapeToastText(s) {
-    return String(s == null ? '' : s)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
+const escapeToastText = escapeHtml;
 
 /**
  * Show a toast notification for controller events

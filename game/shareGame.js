@@ -19,6 +19,7 @@ import { encodeQr, qrSvg } from '../utils/qrCode.js';
 import { currentTeam } from '../store/storage.js';
 import { teamViewerStatsLevel } from '../utils/statsAudience.js';
 import { StatsLevel } from '../utils/statsLevel.js';
+import { escapeHtml as esc } from '../utils/escapeHtml.js';
 
 /*
  * Public listing switch. false since 2026-09-07: letting any coach of any
@@ -79,12 +80,6 @@ function eventShareConfig(event) {
         defaultDays: DEFAULT_EVENT_EXPIRY_DAYS,
         listedControl: false,
     };
-}
-
-function esc(s) {
-    const div = document.createElement('div');
-    div.textContent = s == null ? '' : String(s);
-    return div.innerHTML;
 }
 
 async function copyText(text) {

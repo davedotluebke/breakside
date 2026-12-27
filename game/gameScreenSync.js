@@ -40,7 +40,8 @@ import { mountReplayView } from '../playByPlay/replayView.js';
 import { wireLongPress } from '../ui/longPress.js';
 import { advancedSettings } from '../settings/advancedSettings.js';
 import { currentGame as currentGameFn, getPlayerFromName } from '../utils/helpers.js';
-import { renderGameLogEntriesHTML, escapeHtml } from '../utils/gameLogRenderer.js';
+import { renderGameLogEntriesHTML } from '../utils/gameLogRenderer.js';
+import { escapeHtml } from '../utils/escapeHtml.js';
 import {
     initGameScreen, gameScreenInitialized, updateHeaderTeamIdentities,
 } from './gameScreenPanels.js';

@@ -39,7 +39,7 @@ import {
 } from '../store/storage.js';
 import { stripPlayerFromTeamRecord } from '../store/erasureCleanup.js';
 import { isPointInProgress } from '../utils/helpers.js';
-import { escapeHtml } from '../utils/gameLogRenderer.js';
+import { escapeHtml } from '../utils/escapeHtml.js';
 import { log } from '../utils/logger.js';
 
 // The word the coach types. Deliberately not "DELETE" — the account dialog

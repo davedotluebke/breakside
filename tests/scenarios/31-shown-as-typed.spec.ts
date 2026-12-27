@@ -1,0 +1,355 @@
+/**
+ * Shown as typed
+ *
+ * A team, opponent, squad or player name, a jersey number, a team symbol, a
+ * score, an id: each is a value, and whatever characters it holds, the screen
+ * that shows it shows it as text. Screens that build their markup as a string
+ * pass every such value through the one escaper (utils/escapeHtml.js), which
+ * is safe both as element text and inside a quoted attribute; the game header
+ * builds its nodes directly. See ARCHITECTURE.md § Markup and text.
+ *
+ * Each test puts a value with every character that means something to markup
+ * (& < > " ') where a name or a number belongs and checks three things: the
+ * text on screen is the value as typed, no element was made out of it, and
+ * an attribute that carries it reads back as exactly that value.
+ *
+ * Toasts are pinned in 30-toast-text.
+ */
+import { test, expect, Page } from '@playwright/test';
+import {
+  goToApp, createTeam, openEditRoster, addPlayer, backToStartGame,
+  startGame, selectAllPlayers, startPoint, DEFAULT_PLAYERS,
+} from '../helpers/app';
+
+// Building a team and a roster before the first assertion runs long on a
+// loaded machine.
+test.describe.configure({ timeout: 60_000 });
+
+const ODD_NAME = `Sam "Sky" <b>O'Neil</b> & Co`;
+const ODD_NUMBER = '7<i>';
+// Short enough (six characters) for the header's large slot.
+const ODD_SHORT = `<u>R"'`;
+
+const FIELD = '#panel-playByPlayField-content';
+
+/** The attribute names an element carries, sorted. */
+const attributeNames = (el: Element) => el.getAttributeNames().sort();
+
+/** A one-pixel picture in the inline form team icons are stored in. */
+const INLINE_ICON =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+
+async function tapField(page: Page, lengthFrac: number, widthFrac: number) {
+  const box = await page.locator(`${FIELD} #fpField`).boundingBox();
+  if (!box) throw new Error('#fpField not visible');
+  const landscape = box.width >= box.height;
+  const fx = landscape ? lengthFrac : widthFrac;
+  const fy = landscape ? widthFrac : lengthFrac;
+  await page.mouse.click(box.x + box.width * fx, box.y + box.height * fy);
+}
+
+test.describe('shown as typed', () => {
+  test('the Field tab: a player chip, its number, and the status line', async ({ page }) => {
+    await goToApp(page);
+    await createTeam(page, 'Test Team');
+    await openEditRoster(page);
+    for (const p of DEFAULT_PLAYERS.slice(0, 6)) {
+      await addPlayer(page, p.name, p.number, p.gender);
+    }
+    await addPlayer(page, ODD_NAME, '9', 'FMP');
+    await backToStartGame(page);
+    await startGame(page, 'offense');
+    await selectAllPlayers(page);
+    await startPoint(page);
+
+    // Let the post-start cloud-sync echo land before the first gesture (as
+    // in 06-field-throw-classification).
+    await page.waitForTimeout(4_500);
+
+    // The roster form only takes digits for a number; a synced roster holds
+    // whatever the document says.
+    await page.evaluate(async ({ name, number }) => {
+      const { currentTeam } = await import('/store/storage.js');
+      currentTeam.teamRoster.find((p: any) => p.name === name).number = number;
+    }, { name: ODD_NAME, number: ODD_NUMBER });
+
+    await page.click('button[data-tab="field"]');
+    await expect(page.locator(`${FIELD} #fpField`)).toBeVisible({ timeout: 5_000 });
+
+    const chip = page.locator(`${FIELD} .fp-chip`).filter({ hasText: 'Sam' });
+    await expect(chip).toHaveCount(1);
+    await expect(chip.locator('.fp-nm')).toHaveText(ODD_NAME);
+    await expect(chip.locator('.fp-num')).toHaveText(ODD_NUMBER);
+    await expect(chip.locator('.fp-nm *, .fp-num *'), 'a name or a number has no elements in it').toHaveCount(0);
+    expect(await chip.evaluate(el => (el as HTMLElement).dataset.pname)).toBe(ODD_NAME);
+    expect((await chip.evaluate(attributeNames)).filter(n => n !== 'style')).toEqual(['class', 'data-pname']);
+    // Every chip is still one of the seven players, nothing more.
+    await expect(page.locator(`${FIELD} .fp-chip:not(.unknown)`)).toHaveCount(7);
+
+    // Tap the chip, then the field: the pickup is recorded for that player
+    // (the name read back from the chip is the name looked up), and the
+    // status line names them.
+    await chip.click();
+    await tapField(page, 0.30, 0.40);
+    const status = page.locator(`${FIELD} .fp-statusbar`);
+    await expect(status).toContainText(`${ODD_NAME} has the disc`, { timeout: 5_000 });
+    await expect(status.locator('b')).toHaveCount(1);
+    await expect(status.locator('b')).toHaveText(ODD_NAME);
+    await expect(status.locator('i, u')).toHaveCount(0);
+  });
+
+  test('the replay field: a player icon is drawn from a name and a number', async ({ page }) => {
+    await goToApp(page);
+    const result = await page.evaluate(async ({ name, number }) => {
+      const R = await import('/playByPlay/fieldRender.js');
+      R.refreshGeometry(20);
+      const layer = document.createElement('div');
+      document.body.appendChild(layer);
+      const view = { o: 'landscape', flipAD: false, flipHA: false };
+      const draw = (pos: { x: number, y: number }) => R.applyActorPositions(layer, view, { [name]: pos }, {
+        players: (n: string) => ({ name: n, number }),
+        holder: name,
+      });
+      draw({ x: 0.5, y: 0.5 });
+      // A second pass finds the same icon by its name and moves it.
+      draw({ x: 0.25, y: 0.5 });
+      const actors = Array.from(layer.querySelectorAll('.fp-actor')) as HTMLElement[];
+      const out = {
+        children: layer.children.length,
+        actors: actors.length,
+        pname: actors[0]?.dataset.pname,
+        attributes: actors[0]?.getAttributeNames().sort(),
+        name: actors[0]?.querySelector('.fp-nm')?.textContent,
+        number: actors[0]?.querySelector('.fp-num')?.textContent,
+        nested: layer.querySelectorAll('.fp-nm *, .fp-num *').length,
+        holder: actors[0]?.classList.contains('holder'),
+      };
+      layer.remove();
+      return out;
+    }, { name: ODD_NAME, number: ODD_NUMBER });
+
+    expect(result).toEqual({
+      children: 1,
+      actors: 1,
+      pname: ODD_NAME,
+      attributes: ['class', 'data-pname', 'style'],
+      name: ODD_NAME,
+      number: ODD_NUMBER,
+      nested: 0,
+      holder: true,
+    });
+  });
+
+  test('the game header: team symbol, opponent, squad names and the team icon', async ({ page }) => {
+    await goToApp(page);
+    await createTeam(page, 'Test Team');
+    await openEditRoster(page);
+    for (const p of DEFAULT_PLAYERS) await addPlayer(page, p.name, p.number, p.gender);
+    await backToStartGame(page);
+    await startGame(page, 'offense', ODD_SHORT);
+
+    // The opponent, typed on the start screen.
+    const them = page.locator('#headerTeamThem');
+    await expect(them).toHaveText(ODD_SHORT);
+    await expect(them.locator('*')).toHaveCount(1);
+    await expect(them.locator('span.team-identity-symbol-large')).toHaveText(ODD_SHORT);
+
+    /**
+     * Draw the header with these fields on the team (and the game), describe
+     * what was drawn, and put everything back: all in one step, so nothing
+     * else in the app ever sees the borrowed values.
+     */
+    const drawHeader = (team: Record<string, unknown>, game: Record<string, unknown> = {}) =>
+      page.evaluate(async ({ team, game }) => {
+        const { currentTeam } = await import('/store/storage.js');
+        const currentGame = (window as any).currentGame();
+        const redraw = (window as any).updateHeaderTeamIdentities;
+        const keep = (obj: any, fields: object) => Object.fromEntries(Object.keys(fields).map(k => [k, obj[k]]));
+        const savedTeam = keep(currentTeam, team);
+        const savedGame = keep(currentGame, game);
+        const describe = (id: string) => {
+          const box = document.getElementById(id)!;
+          const first = box.firstElementChild as HTMLElement | null;
+          return {
+            text: box.textContent,
+            elements: box.querySelectorAll('*').length,
+            tag: first ? first.tagName : null,
+            className: first ? first.className : null,
+            attributes: first ? first.getAttributeNames().sort() : null,
+            title: first ? first.title : null,
+            alt: first ? first.getAttribute('alt') : null,
+            src: first ? first.getAttribute('src') : null,
+          };
+        };
+        Object.assign(currentTeam, team);
+        Object.assign(currentGame, game);
+        try {
+          redraw();
+          return { us: describe('headerTeamUs'), them: describe('headerTeamThem') };
+        } finally {
+          Object.assign(currentTeam, savedTeam);
+          Object.assign(currentGame, savedGame);
+          redraw();
+        }
+      }, { team, game });
+
+    const requests: string[] = [];
+    page.on('request', r => { if (r.url().includes('icons.example')) requests.push(r.url()); });
+
+    // A team symbol.
+    let drawn = await drawHeader({ teamSymbol: ODD_SHORT, iconUrl: null });
+    expect(drawn.us).toMatchObject({
+      text: ODD_SHORT, elements: 1, tag: 'SPAN', className: 'team-identity-symbol-large', attributes: ['class'],
+    });
+
+    // A value that is not text (a synced document can hold anything) is not
+    // a symbol or a name: the header falls back to "Us" and "Them".
+    drawn = await drawHeader({ teamSymbol: [ODD_SHORT], name: [ODD_SHORT], iconUrl: null }, { opponent: [ODD_SHORT] });
+    expect(drawn.us).toMatchObject({ text: 'Us', elements: 1, tag: 'SPAN' });
+    expect(drawn.them).toMatchObject({ text: 'Them', elements: 1, tag: 'SPAN' });
+
+    // An icon is drawn from the inline form it is stored in and from nothing
+    // else: an address elsewhere is not fetched, and the symbol shows.
+    drawn = await drawHeader({ teamSymbol: 'RV', iconUrl: 'https://icons.example/logo.png' });
+    expect(drawn.us).toMatchObject({ text: 'RV', elements: 1, tag: 'SPAN' });
+    drawn = await drawHeader({ teamSymbol: 'RV', iconUrl: `x" title="y` });
+    expect(drawn.us).toMatchObject({ text: 'RV', elements: 1, tag: 'SPAN' });
+
+    drawn = await drawHeader({ teamSymbol: null, iconUrl: INLINE_ICON, name: ODD_NAME });
+    expect(drawn.us).toMatchObject({
+      elements: 1, tag: 'IMG', className: 'team-identity-icon-large',
+      attributes: ['alt', 'class', 'src'], alt: ODD_NAME, src: INLINE_ICON,
+    });
+
+    // Squad names take both header slots in a scrimmage; a long one is
+    // clipped by CSS and carried whole in its title.
+    drawn = await drawHeader({}, { scrimmageId: 'scrim-test', team: ODD_NAME, opponent: ODD_SHORT });
+    expect(drawn.us).toMatchObject({
+      text: ODD_NAME, elements: 1, tag: 'SPAN', title: ODD_NAME, attributes: ['class', 'title'],
+    });
+    expect(drawn.us.className).toContain('team-identity-squad');
+    expect(drawn.them).toMatchObject({
+      text: ODD_SHORT, elements: 1, tag: 'SPAN', className: 'team-identity-symbol-large', attributes: ['class'],
+    });
+
+    expect(requests, 'no icon address outside the page was fetched').toEqual([]);
+    // Everything borrowed was put back.
+    await expect(them).toHaveText(ODD_SHORT);
+  });
+
+  test('the event share screen: scores are numbers, ids and phase names are values', async ({ page }) => {
+    await goToApp(page);
+    const cardId = `game "one" <b>`;
+    const phase = `Pool "A" <i>`;
+    await page.evaluate(async ({ cardId, phase, opponent }) => {
+      const { renderShareEvent } = await import('/teams/shareEventScreen.js');
+      (window as any).__openedGame = null;
+      renderShareEvent({
+        event: { name: 'Autumn Cup', phases: [phase] },
+        cards: [
+          { id: cardId, team: 'Team A', opponent, phase, scores: { team: '<b>9</b>', opponent: 3 } },
+          { id: 'game-two', team: 'Team A', opponent: 'Team C', phase, scores: { team: 7, opponent: { toString: () => '<i>4</i>' } } },
+        ],
+        games: {},
+      }, { onOpenGame: (id: string) => { (window as any).__openedGame = id; } });
+    }, { cardId, phase, opponent: ODD_NAME });
+
+    const rows = page.locator('#shareEventGames .share-event-game');
+    await expect(rows).toHaveCount(2);
+    // A score that is not a number is written as 0; a number as itself.
+    await expect(rows.nth(0).locator('.share-event-game-score')).toHaveText('0–3');
+    await expect(rows.nth(1).locator('.share-event-game-score')).toHaveText('7–0');
+    await expect(page.locator('#shareEventGames .share-event-game-score *')).toHaveCount(0);
+    await expect(rows.nth(0).locator('.share-event-game-who')).toHaveText(`vs ${ODD_NAME}`);
+    // The only elements a row holds are its own: no element came from a value.
+    await expect(page.locator('#shareEventGames b, #shareEventGames i:not(.share-event-game-chevron)')).toHaveCount(0);
+    expect(await rows.nth(0).evaluate(attributeNames)).toEqual(['class', 'data-game-id', 'title', 'type']);
+    expect(await rows.nth(0).evaluate(el => (el as HTMLElement).dataset.gameId)).toBe(cardId);
+    await expect(page.locator('#shareEventGames .event-phase-header')).toHaveText(phase);
+
+    // Opening the row hands over the id as it was given.
+    await rows.nth(0).evaluate(el => (el as HTMLElement).click());
+    expect(await page.evaluate(() => (window as any).__openedGame)).toBe(cardId);
+
+    // The "Show:" menu: each option's value is the phase or the game id.
+    const values = await page.locator('#shareEventScope option').evaluateAll(
+      opts => opts.map(o => (o as HTMLOptionElement).value));
+    expect(values).toEqual(['', `phase:${phase}`, `game:${cardId}`, 'game:game-two']);
+    const optionAttributes = await page.locator('#shareEventScope option').evaluateAll(
+      opts => opts.map(o => o.getAttributeNames().sort().join(',')));
+    expect(optionAttributes).toEqual(['value', 'value', 'value', 'value']);
+    await expect(page.locator('#shareEventScope optgroup').nth(0).locator('option')).toHaveText(phase);
+  });
+
+  test('the pending-sync dialog: a queued change is listed as text', async ({ page }) => {
+    // A queue entry the test backend never accepts, in place before the app
+    // loads (store/sync.js reads the queue once, at module init).
+    await page.addInitScript((entry) => {
+      try { localStorage.setItem('breakside_sync_queue', JSON.stringify([entry])); } catch { /* about:blank */ }
+    }, {
+      type: 'game', action: 'update <i>', id: 'g1',
+      data: { team: ODD_NAME, opponent: ODD_SHORT },
+      timestamp: 1, retryCount: '<b>2</b>', lastError: `could not reach <b>"the server"</b>`,
+    });
+    await goToApp(page);
+    // Offline, so the entry stays as seeded instead of being retried.
+    await page.context().setOffline(true);
+    await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+
+    const badge = page.locator('#syncStatusContainer .pending-badge');
+    await expect(badge).toHaveText('1 pending');
+    await badge.click();
+
+    const dialog = page.locator('#pendingSyncDialog');
+    await expect(dialog).toBeVisible();
+    const item = dialog.locator('#pendingSyncList .pending-sync-item');
+    await expect(item).toHaveCount(1);
+    await expect(item).toContainText(`game: ${ODD_NAME} vs ${ODD_SHORT}`);
+    await expect(item.locator('.pending-sync-action')).toHaveText('update <i>');
+    await expect(item.locator('.pending-sync-error')).toHaveText(`last error: could not reach <b>"the server"</b>`);
+    // A retry count that is not a number is not written at all.
+    await expect(item.locator('.pending-sync-retry')).toHaveCount(0);
+    await expect(dialog.locator('#pendingSyncList b, #pendingSyncList i, #pendingSyncList u')).toHaveCount(0);
+
+    await page.context().setOffline(false);
+  });
+
+  test('the connections matrix: a cell names its pair in its title', async ({ page }) => {
+    await goToApp(page);
+    const out = await page.evaluate(async ({ name }) => {
+      const { mountConnections } = await import('/ui/gameFlowChart.js');
+      const { setCurrentTeam } = await import('/store/storage.js');
+      setCurrentTeam(null);   // review the game as a guest does: no team of the device's own
+      const roster = [{ id: 'Sam-7f3a', name }, { id: 'Bob-1b2c', name: 'Bob' }];
+      const game = {
+        team: 'Team A', opponent: 'Team B',
+        rosterSnapshot: { players: roster },
+        points: [{
+          winner: 'team', startingPosition: 'offense', players: [],
+          possessions: [{ offensive: true, events: [
+            { type: 'Throw', thrower: roster[0], receiver: roster[1] },
+          ] }],
+        }],
+      };
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      mountConnections(host, game, { view: 'matrix' });
+      const cell = host.querySelector('td.gf-cell[title]') as HTMLElement | null;
+      const result = {
+        title: cell?.title,
+        attributes: cell?.getAttributeNames().sort(),
+        rowHeader: host.querySelector('th.gf-row')?.textContent,
+        nested: host.querySelectorAll('th b, td b').length,
+      };
+      host.remove();
+      return result;
+    }, { name: ODD_NAME });
+
+    expect(out).toEqual({
+      title: `${ODD_NAME} → Bob: 1 of 1 completed`,
+      attributes: ['class', 'title'],
+      rowHeader: ODD_NAME,
+      nested: 0,
+    });
+  });
+});

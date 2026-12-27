@@ -4,7 +4,8 @@
  *
  * Pure: no DOM, unit-tested directly (tests/unit/mailSearch.test.mjs). The
  * screen (teamMail.js) feeds each row's searchable strings through
- * `matches()` and renders the visible ones through `highlight()`.
+ * `matches()` and renders the visible ones through `highlight()`. Its one
+ * import is the shared escaper, itself a leaf.
  *
  * Why this exists: a person's second address, a guardian found only by the
  * player they are linked to, a note — all render on a row that is named for
@@ -14,6 +15,8 @@
  * guardian Gran linked to Dana), case-insensitively, anywhere in the
  * string (so "eve" finds steve.r@example.org).
  */
+
+import { escapeHtml } from '../utils/escapeHtml.js';
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
@@ -51,12 +54,6 @@ export function contactFields(contact, roster = [], kindLabel = '') {
 export function playerFields(player, contact, guardianNames = []) {
     const emails = contact ? (Array.isArray(contact.emails) && contact.emails.length ? contact.emails : [contact.email]) : [];
     return [player.name, player.alias, player.address, contact?.alias, ...emails, ...guardianNames].filter(Boolean);
-}
-
-function escapeHtml(value) {
-    return String(value ?? '')
-        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 /**

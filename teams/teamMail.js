@@ -16,6 +16,9 @@ import { showTeamSettingsScreen, getTeamSettingsReturnScreen } from './teamSetti
 import { parseEmailList } from './mailAddressInput.js';
 import { matches, contactFields, playerFields, highlight, looksLikeAddress, joinLabels, tokens } from './mailSearch.js';
 import { deliverySummary, recipientStatus, recipientWho } from './mailDelivery.js';
+// One escaper for text and for attribute values (utils/escapeHtml.js); the
+// two names say which position a value is going into.
+import { escapeHtml as esc, escapeAttr as escAttr } from '../utils/escapeHtml.js';
 
 const KIND_LABELS = {
     coach: 'Coach', guardian: 'Parent / guardian', player: 'Player', manager: 'Team manager', other: 'Other',
@@ -1535,17 +1538,6 @@ function setStatus(id, text, cls) {
 // =============================================================================
 // Utilities
 // =============================================================================
-
-function esc(value) {
-    if (value === null || value === undefined) return '';
-    const div = document.createElement('div');
-    div.textContent = String(value);
-    return div.innerHTML;
-}
-
-function escAttr(value) {
-    return esc(value).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-}
 
 function slugify(name) {
     return String(name).normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase()

@@ -17,7 +17,7 @@
  */
 import { buildGameFlow, describeGameFlow, formatDuration } from '../utils/gameFlow.js';
 import { buildConnections, buildConnectionMatrix } from '../utils/connections.js';
-import { escapeHtml } from '../utils/gameLogRenderer.js';
+import { escapeHtml, escapeAttr } from '../utils/escapeHtml.js';
 
 const KIND_CLASS = { break: 'break', cleanHold: 'hold', hold: 'hold', broken: 'broken', opponentHold: 'opphold', noScore: 'noscore' };
 const KIND_LABEL = { break: 'Break', cleanHold: 'Clean hold', hold: 'Hold', broken: 'Broken', opponentHold: 'Their hold', noScore: 'No score' };
@@ -350,7 +350,7 @@ function renderMatrix(body, conn) {
             if (!pair) { html += '<td class="gf-cell"></td>'; return; }
             const cls = pair.completions ? heatClass(pair.completions, m.max) : 'gf-miss';
             const goals = pair.goals ? `<span class="gf-cell-goals"> ${'★'.repeat(Math.min(pair.goals, 3))}</span>` : '';
-            html += `<td class="gf-cell ${cls}" title="${escapeHtml(pairTitle(pair))}">${pair.completions}${goals}</td>`;
+            html += `<td class="gf-cell ${cls}" title="${escapeAttr(pairTitle(pair))}">${pair.completions}${goals}</td>`;
         });
         html += `<td class="gf-total">${t.thrown}</td></tr>`;
     });

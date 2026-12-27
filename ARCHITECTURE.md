@@ -182,13 +182,12 @@ ships to S3 as-is and runs directly in the browser.
   e2e test seams (`window.currentGame`, `window.pingController` — the Playwright
   suite reads/replaces these, and controller polling deliberately calls
   `window.pingController(...)` so the test override takes effect;
-  `window.startControllerPolling`/`stopControllerPolling`), generated-HTML
-  onclick handlers (`openJoinTeamModal`, `showConnectionInfo`, `handleSignOut`, …
-  in `teams/teamList.js`/`teams/syncStatusUI.js` templates), `main.js` bootstrap
+  `window.startControllerPolling`/`stopControllerPolling`), `main.js` bootstrap
   globals (`APP_VERSION`/`APP_BUILD`/`swRegistration`/… — nothing may import
   from the entry module), the `window.breakside.auth`/`.loginScreen` auth
   namespace, late-bound back-edge hooks (above), and a few documented debug
-  seams.
+  seams. Handlers for controls in generated markup are not among them: those
+  are registered by name (§ Markup and text).
 - `landing/` pages are separate HTML entry points with their own self-contained
   classic scripts (they share no files with the app) and are exempt from all of
   this. `service-worker.js` is a worker script — also classic, also exempt; it
@@ -399,11 +398,27 @@ A handful of non-obvious cascade and box-model details have bitten layout work i
 
 When CLAUDE finds a *new* gotcha worth remembering across sessions, add it here rather than to CLAUDE.md.
 
+### Markup and text
+
+Much of the UI is built as HTML strings (a template literal assigned to `innerHTML`). The rule for that code: **every value in the string that is not itself markup goes through `escapeHtml()` from [utils/escapeHtml.js](utils/escapeHtml.js) at the point it is interpolated.** A value is anything that is not a constant in the source: a team, opponent, squad or player name, a jersey number, a symbol, a score, an id, a URL, an error string, anything read from a synced document or a server reply. It then shows as typed, whatever characters it holds.
+
+- **One escaper.** `escapeHtml` escapes `& < > " '`, so the same call is right for element content and for a quoted attribute value; `escapeAttr` is the same function under the name that reads well inside an attribute. Attribute values in templates are always quoted. No module defines an escaper of its own (`tests/unit/escapeHtml.test.mjs` fails if one appears). The two exceptions are the QR encoder (`utils/qrCode.js`, a self-contained leaf with no imports) and `landing/publicGames.js` (a classic script, which cannot import).
+- **Numbers are written as numbers.** A count or a score that comes from a document goes through `safeNumber()`: a string where a number belongs becomes 0 rather than text in the page.
+- **Team icons** are drawn only from the inline `data:image/…;base64,` form the server's image proxy returns (`safeIconUrl()`). Any other address is not fetched, and the team's symbol or name shows instead.
+- **Links** whose address comes from outside the app (the Google Sheets link after an export) are drawn only for an `https:` address (`safeHttpsUrl()`).
+- **Nodes where that is no harder.** The game header's team identities (`game/gameScreenPanels.js`) are built with `createElement` and `textContent` and take only strings, so nothing there can be read as markup.
+- **No handlers in markup.** Inline `onclick="…"` attributes are not used anywhere, in the pages or in generated markup: a content security policy that does not allow inline script does not run them. A control inside generated markup is marked `data-app-action="<name>"`, and the module that owns the behaviour registers the function once, `registerAction('show-connection-info', () => showConnectionInfo())` ([utils/actions.js](utils/actions.js)). One click listener on `document` does the dispatch, so it keeps working however often the markup is rebuilt, and inside toasts. A screen that delegates clicks within its own container (the mail tab, Advanced Settings) keeps its own `data-action` attribute; the two never see each other's controls. Code that builds elements one by one calls `addEventListener` as usual.
+- **Tables keyed by an id from a document** (the per-player stats map in `utils/statAccumulator.js`, the connections matrix, the name resolver in `utils/helpers.js`) are objects without a prototype, so an id is only ever a key, however it is spelled.
+
+Toasts have their own rule (next section): text by default, markup on request.
+
+Tests: `tests/unit/escapeHtml.test.mjs`, `tests/unit/actions.test.mjs`, `tests/unit/idKeyedTables.test.mjs`, `tests/unit/fieldRender.test.mjs` (chips and replay icons), and `tests/scenarios/31-shown-as-typed.spec.ts` (Field tab, replay field, game header, event share screen, pending-sync dialog, connections matrix).
+
 ### Toasts (`showControllerToast`)
 
 Every toast goes through `showControllerToast(message, type, duration, options)` in [game/controllerState.js](game/controllerState.js); the narration layers, `ui/hints.js` and `playByPlay/replayEdit.js` wrap it. **A toast shows its message as text unless markup is requested.** A caller interpolates names and other free text (a team, opponent, player or coach name, an error string from the server) as they are, and they appear as typed.
 
-A toast that needs markup (a line break, a bold counter, a button) passes `{ html: true }` in `options`, and passes each value it interpolates through `escapeToastText` (exported beside the helper) at the point it is interpolated. Five do: the "open twice" toast (`showDuplicateAccountToast`), the stopped clock (`game/clockStoppedToast.js`), the standby countdown (`ui/standbyTimer.js`, markup from `idleToastMarkup`), and the connection-info and battery-report toasts in `teams/syncStatusUI.js`. Action buttons (`options.actions`) need no opt-in, and their labels are text. The handoff prompt (`showHandoffRequestUI`) is built by hand, for its countdown buttons, and follows the same rule. Code that later rewrites a toast's `.toast-message` itself (the standby countdown does, once a second) is writing markup and escapes the same way.
+A toast that needs markup (a line break, a bold counter, a button) passes `{ html: true }` in `options`, and passes each value it interpolates through `escapeToastText` (exported beside the helper; it is the app's one escaper, § Markup and text, under the name toast callers know) at the point it is interpolated. Five do: the "open twice" toast (`showDuplicateAccountToast`), the stopped clock (`game/clockStoppedToast.js`), the standby countdown (`ui/standbyTimer.js`, markup from `idleToastMarkup`), and the connection-info and battery-report toasts in `teams/syncStatusUI.js`. Action buttons (`options.actions`) need no opt-in, and their labels are text. The handoff prompt (`showHandoffRequestUI`) is built by hand, for its countdown buttons, and follows the same rule. Code that later rewrites a toast's `.toast-message` itself (the standby countdown does, once a second) is writing markup and escapes the same way.
 
 Tests: `tests/scenarios/30-toast-text.spec.ts` (the helper both ways; a coach name in the handoff prompt and the take-over toast; a value inside the connection toast) and `13-offline-team-list.spec.ts` (team and opponent names in the sync-conflict toast). The markup toasts are pinned in `17-standby-timer` and `23-clock-stoppage`.
 

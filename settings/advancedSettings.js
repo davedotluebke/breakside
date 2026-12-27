@@ -18,6 +18,8 @@
  *   2. the stored localStorage value;
  *   3. the built-in default.
  */
+import { escapeHtml } from '../utils/escapeHtml.js';
+
 const advancedSettings = (function() {
     const STORAGE_KEY = 'breakside_advanced_settings';
 
@@ -552,14 +554,6 @@ const advancedSettings = (function() {
             ]
         }
     ];
-
-    function escapeHtml(s) {
-        return String(s == null ? '' : s)
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;');
-    }
 
     function renderField(field) {
         const current = get(field.key);

@@ -5,14 +5,15 @@
  * renderGameSummaryEventLog).
  *
  * Run: node --test tests/unit/*.test.mjs
- * (no deps — plain node:test against the ES modules; the renderer is a pure
- * leaf module with no DOM, so no shimming is needed)
+ * (no deps — plain node:test against the ES modules; the renderer has no
+ * DOM, so no shimming is needed. Its escaping is the shared escaper's,
+ * pinned in escapeHtml.test.mjs.)
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-    buildGameLogText, classifyGameLogLine, renderGameLogHTML, escapeHtml,
+    buildGameLogText, classifyGameLogLine, renderGameLogHTML,
 } from '../../utils/gameLogRenderer.js';
 import { Throw, Turnover, Other, Pull } from '../../store/models.js';
 
@@ -325,13 +326,6 @@ test('renderGameLogHTML wraps non-blank lines in classed divs and escapes HTML',
     assert.equal(html,
         '<div class="game-log-line game-log-header">Game Summary: Us vs. Them.</div>'
         + '<div class="game-log-line">A &lt;b&gt;bold&lt;/b&gt; &amp; risky play</div>');
-});
-
-test('escapeHtml escapes &, <, > (ampersand first) and maps null/undefined to empty', () => {
-    assert.equal(escapeHtml('a & b < c > d'), 'a &amp; b &lt; c &gt; d');
-    assert.equal(escapeHtml('&lt;'), '&amp;lt;');
-    assert.equal(escapeHtml(null), '');
-    assert.equal(escapeHtml(undefined), '');
 });
 
 // ── golden integration test: real model events, real scenario ───────────

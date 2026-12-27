@@ -24,7 +24,8 @@
  * the pending-sync dialog in teams/syncStatusUI.js.
  */
 import { authFetch, API_BASE_URL } from '../store/sync.js';
-import { escapeHtml } from '../utils/gameLogRenderer.js';
+import { escapeHtml, safeNumber } from '../utils/escapeHtml.js';
+import { registerAction } from '../utils/actions.js';
 import { log } from '../utils/logger.js';
 import { buildAccountPasswordHTML } from './accountPassword.js';
 
@@ -37,7 +38,8 @@ let deleteInFlight = false;
  * Markup for the account section at the bottom of the Teams screen.
  * Rendered by teams/teamList.js so the whole screen is built in one place.
  * The password row comes from teams/accountPassword.js, the other
- * account-scoped action that lives down here.
+ * account-scoped action that lives down here. The button is wired by name
+ * (data-app-action, utils/actions.js; registered at the end of this file).
  */
 function buildAccountSectionHTML() {
     const email = window.breakside?.auth?.getCurrentUser?.()?.email || '';
@@ -47,7 +49,7 @@ function buildAccountSectionHTML() {
             ${email ? `<div class="account-section-email">${escapeHtml(email)}</div>` : ''}
             <div class="account-section-actions">
                 ${buildAccountPasswordHTML()}
-                <button class="delete-account-link" onclick="showDeleteAccountDialog()">
+                <button class="delete-account-link" data-app-action="delete-account">
                     Delete account…
                 </button>
             </div>
@@ -151,11 +153,13 @@ function renderPreview(preview) {
         return;
     }
 
+    // The counts come from the server; only a number is written as one.
     const counts = preview.willErase || {};
     const lines = COUNT_LABELS
-        .filter(([key]) => (counts[key] || 0) > 0)
-        .map(([key, one, many]) =>
-            `<li><strong>${counts[key]}</strong> ${counts[key] === 1 ? one : many}</li>`);
+        .map(([key, one, many]) => [safeNumber(counts[key]), one, many])
+        .filter(([count]) => count > 0)
+        .map(([count, one, many]) =>
+            `<li><strong>${count}</strong> ${count === 1 ? one : many}</li>`);
 
     parts.push('<p class="delete-account-section-title">This will delete:</p>');
     parts.push('<ul class="delete-account-summary">');
@@ -165,7 +169,10 @@ function renderPreview(preview) {
 
     if ((preview.teamsToErase || []).length) {
         const names = preview.teamsToErase
-            .map(t => `<li>${escapeHtml(t.name)} <span class="delete-account-team-games">(${t.games} game${t.games === 1 ? '' : 's'})</span></li>`)
+            .map(t => {
+                const games = safeNumber(t.games);
+                return `<li>${escapeHtml(t.name)} <span class="delete-account-team-games">(${games} game${games === 1 ? '' : 's'})</span></li>`;
+            })
             .join('');
         parts.push(
             '<p class="delete-account-section-title">These teams are yours alone ' +
@@ -310,5 +317,6 @@ window.addEventListener('click', (event) => {
 
 // --- ES-module exports ---
 export { buildAccountSectionHTML, showDeleteAccountDialog };
-// window survivor: referenced by generated-HTML onclick (Teams screen account row)
-window.showDeleteAccountDialog = showDeleteAccountDialog;
+
+// The "Delete account…" button of the Teams screen's account row (data-app-action).
+registerAction('delete-account', () => showDeleteAccountDialog());

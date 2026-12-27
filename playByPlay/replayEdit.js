@@ -33,7 +33,7 @@
  * editing the opponent's plays.
  */
 import { UNKNOWN_PLAYER, Gender } from '../store/models.js';
-import { escapeHtml } from '../utils/gameLogRenderer.js';
+import { escapeHtml } from '../utils/escapeHtml.js';
 import * as fieldRender from './fieldRender.js';
 import { modifiersFor, receiverChainConflict, throwerChainConflict, nextInPossession, holderSourceOf, nameOf } from './eventAmend.js';
 

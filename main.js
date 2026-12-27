@@ -88,6 +88,11 @@ import './store/teamListPrefs.js';
 import './store/syncConflicts.js';
 import './store/playMark.js';
 import './store/roles.js';
+// Two leaves for every module that builds markup: the one escaper, and the
+// click registry for controls in generated markup (ARCHITECTURE.md § Markup
+// and text).
+import './utils/escapeHtml.js';
+import './utils/actions.js';
 import './utils/helpers.js';
 import './utils/changeStamp.js';
 import './utils/otherCopies.js';

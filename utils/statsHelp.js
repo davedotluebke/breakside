@@ -3,7 +3,7 @@
  * tables to surface a short explanation of the metric. Mouse-and-touch
  * friendly (works on desktop press-and-hold and phone long-press).
  */
-import { escapeHtml } from './gameLogRenderer.js';
+import { escapeHtml } from './escapeHtml.js';
 
 const STATS_COLUMN_HELP = {
     'Name':     { name: 'Player Name',

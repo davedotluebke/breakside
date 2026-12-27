@@ -35,6 +35,7 @@ import {
     getAccessToken, createGoogleSheet,
 } from '../utils/sheetsExport.js';
 import { formatPlayerName } from '../utils/helpers.js';
+import { escapeHtml as esc, safeHttpsUrl } from '../utils/escapeHtml.js';
 
 const FORMAT_KEY = 'exportFormat';
 const BREAKDOWN_KEY = 'exportBreakdown';
@@ -45,12 +46,6 @@ const FORMATS = [
     { value: 'json', label: 'Game JSON', icon: 'fa-file-code', hint: 'The complete game record, for backup or re-import', singleGame: true },
     { value: 'text', label: 'Game log', icon: 'fa-clipboard', hint: 'Copy the play-by-play log as plain text', singleGame: true },
 ];
-
-function esc(s) {
-    const div = document.createElement('div');
-    div.textContent = s == null ? '' : String(s);
-    return div.innerHTML;
-}
 
 function readPref(key, fallback) {
     try { return localStorage.getItem(key) ?? fallback; } catch (e) { return fallback; }
@@ -343,8 +338,13 @@ function openExportDialog(opts) {
                 setStatus(`Downloaded <strong>${esc(workbook.stem)}.xlsx</strong>`, 'ok');
             } else {
                 setStatus('Creating the Google Sheet…');
-                const url = await createGoogleSheet(workbook, token, workbook.stem.replace(/-/g, ' '));
-                setStatus(`Sheet created in your Google Drive. <a href="${esc(url)}" target="_blank" rel="noopener">Open in Google Sheets <i class="fas fa-external-link-alt" aria-hidden="true"></i></a>`, 'ok');
+                // The address is whatever Google's reply said; it becomes a
+                // link only if it is an https: one.
+                const url = safeHttpsUrl(await createGoogleSheet(workbook, token, workbook.stem.replace(/-/g, ' ')));
+                const link = url
+                    ? ` <a href="${esc(url)}" target="_blank" rel="noopener">Open in Google Sheets <i class="fas fa-external-link-alt" aria-hidden="true"></i></a>`
+                    : '';
+                setStatus(`Sheet created in your Google Drive.${link}`, 'ok');
             }
         } catch (e) {
             console.error('Export failed:', e);

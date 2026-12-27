@@ -203,8 +203,10 @@ function getActivePossession(activePoint) {
  *   also exposes resolve.nameOf(id) → display name when one is known
  */
 function buildPlayerNameResolver(game, { quiet = false } = {}) {
-    const byName = {};
-    const nameById = {};
+    // Both are keyed by names and ids from the game document, so neither
+    // has a prototype: a name or an id is only ever a key in them.
+    const byName = Object.create(null);
+    const nameById = Object.create(null);
     function add(name, id) {
         if (!name || !id) return;
         if (!nameById[id]) nameById[id] = name;
