@@ -35,7 +35,7 @@ from auth import jwt_validation, signing_keys
 PROJECT_URL = "https://project.example.test"
 KEYS_ADDRESS = PROJECT_URL + "/auth/v1/.well-known/jwks.json"
 REAL_FETCH = signing_keys._fetch  # the ``published`` fixture puts a fake in its place
-REAL_SAVED_FILE = getattr(signing_keys, "_saved_file", None)  # conftest puts "no copy" in its place
+REAL_SAVED_FILE = signing_keys._saved_file  # conftest puts "no copy" in its place
 SHARED_SECRET = "shared-secret-for-tests-" + "0123456789abcdef"  # 40 bytes, not a real one
 
 EC_KEY = ec.generate_private_key(ec.SECP256R1())

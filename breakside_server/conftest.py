@@ -39,7 +39,7 @@ def no_supabase_network(monkeypatch):
     monkeypatch.setattr(signing_keys, "_transport", NoNetwork())
     # The key set is also kept as a file in the data directory. No test
     # writes or reads one unless it names a place for it itself.
-    monkeypatch.setattr(signing_keys, "_saved_file", lambda: None, raising=False)
+    monkeypatch.setattr(signing_keys, "_saved_file", lambda: None)
     signing_keys.reset()
     yield
     signing_keys.reset()

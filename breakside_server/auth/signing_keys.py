@@ -773,8 +773,9 @@ async def shutdown() -> None:
     stop()
     if mine:
         await asyncio.gather(*mine, return_exceptions=True)
-    if _closing:
-        await asyncio.gather(*list(_closing), return_exceptions=True)
+    closing = [task for task in _closing if task.get_loop() is loop]
+    if closing:
+        await asyncio.gather(*closing, return_exceptions=True)
     client, client_loop = _client, _client_loop
     _client = _client_loop = _client_transport = None
     if client is not None and client_loop is loop:
