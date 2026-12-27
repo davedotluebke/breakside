@@ -6,9 +6,11 @@ from datetime import datetime
 from typing import Any, Dict
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
 
 from ._shared import (
     create_or_update_user,
+    forget_signed_in_user,
     get_current_user,
     get_player,
     get_team,
@@ -100,8 +102,10 @@ async def preview_account_deletion(user: dict = Depends(get_current_user)):
     last coach of that other people still belong to — deletion refuses until
     those are handed over) and ``teamsToErase`` (teams this account is the
     only member of, which the cascade destroys once confirmed).
+
+    Off the event loop: working this out reads every stored game once.
     """
-    return account_deletion.plan_account_deletion(user["id"])
+    return await run_in_threadpool(account_deletion.plan_account_deletion, user["id"])
 
 
 @router.delete("/api/auth/me")
@@ -123,6 +127,9 @@ async def delete_current_user(
     first and any failure there aborts before a single local file is touched,
     so a user can never end up with their data gone and a login that still
     works.
+
+    From the moment this answers 200 the token that made the request is
+    refused, like any other token of the account (``storage/deleted_accounts``).
     """
     try:
         result = await account_deletion.execute_account_deletion(
@@ -160,6 +167,7 @@ async def delete_current_user(
             },
         )
 
+    forget_signed_in_user(user["id"])
     return {"status": "deleted", **result}
 
 

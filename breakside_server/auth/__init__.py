@@ -19,6 +19,7 @@ Usage:
 """
 
 from .jwt_validation import (
+    forget_signed_in_user,
     get_current_user,
     get_optional_user,
     verification_problem,
@@ -54,6 +55,7 @@ from .dependencies import (
 )
 
 __all__ = [
+    "forget_signed_in_user",
     "get_current_user",
     "get_optional_user",
     "verification_problem",

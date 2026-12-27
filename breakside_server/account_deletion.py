@@ -21,6 +21,15 @@ Three rules shape everything here:
    operator and unreachable by any user, so that is the direction we fail in.
 
 3. **A team is not one person's to destroy.** See ``plan_account_deletion``.
+   A team that was this account's alone goes with it, the way an erased team
+   goes (``storage/erasure.py``). A team that carries on is changed in one
+   way only: the account's ID is taken out of its records. Its games, its
+   roster and its email lists are not this account's to rewrite.
+
+What the server does after the identity is gone is ``delete_local_data``. If
+it fails part-way the person may not be able to sign in again to retry, so
+the failure is logged for an operator under ``INCOMPLETE_MARKER``, and the
+function can be run again on its own to finish.
 """
 
 import json
@@ -28,12 +37,16 @@ import logging
 import secrets
 from typing import Any, Dict, List, Optional
 
+from starlette.concurrency import run_in_threadpool
+
 try:  # Both import modes — see routers/_shared.py.
     import config
-    from storage import invite_storage, player_storage, share_storage
+    from storage import (
+        deleted_accounts, erasure, invite_storage, mail_storage,
+        player_storage, share_storage, tombstones,
+    )
     from storage.file_utils import atomic_write_json
-    from storage.event_storage import delete_event, list_team_events
-    from storage.game_storage import delete_game, list_all_games, list_game_versions
+    from storage.game_storage import list_all_games
     from storage.index_storage import get_team_games, rebuild_index
     from storage.invite_storage import delete_invite, list_team_invites
     from storage.membership_storage import (
@@ -41,19 +54,17 @@ try:  # Both import modes — see routers/_shared.py.
         get_team_memberships,
         get_user_memberships,
     )
-    from storage.share_storage import delete_share, list_event_shares, list_game_shares
-    from storage.team_storage import delete_team, get_team, list_teams, team_exists
+    from storage.share_storage import list_game_shares
+    from storage.team_storage import get_team, list_teams, team_exists
     from storage.user_storage import delete_user, get_user
 except ImportError:  # pragma: no cover - exercised by the package import mode
     from breakside_server import config
-    from breakside_server.storage import invite_storage, player_storage, share_storage
-    from breakside_server.storage.file_utils import atomic_write_json
-    from breakside_server.storage.event_storage import delete_event, list_team_events
-    from breakside_server.storage.game_storage import (
-        delete_game,
-        list_all_games,
-        list_game_versions,
+    from breakside_server.storage import (
+        deleted_accounts, erasure, invite_storage, mail_storage,
+        player_storage, share_storage, tombstones,
     )
+    from breakside_server.storage.file_utils import atomic_write_json
+    from breakside_server.storage.game_storage import list_all_games
     from breakside_server.storage.index_storage import get_team_games, rebuild_index
     from breakside_server.storage.invite_storage import delete_invite, list_team_invites
     from breakside_server.storage.membership_storage import (
@@ -61,29 +72,25 @@ except ImportError:  # pragma: no cover - exercised by the package import mode
         get_team_memberships,
         get_user_memberships,
     )
-    from breakside_server.storage.share_storage import (
-        delete_share,
-        list_event_shares,
-        list_game_shares,
-    )
-    from breakside_server.storage.team_storage import (
-        delete_team,
-        get_team,
-        list_teams,
-        team_exists,
-    )
+    from breakside_server.storage.share_storage import list_game_shares
+    from breakside_server.storage.team_storage import get_team, list_teams, team_exists
     from breakside_server.storage.user_storage import delete_user, get_user
 
 logger = logging.getLogger(__name__)
 
 
 # The counter keys of the shared preview shape (erasure spec § "Endpoint
-# contract"). Player erasure (§ A) fills in "players"; account deletion never
-# does — see the orphaned-players warning in _plan_team_cascade().
+# contract"). "players" counts the player records that go with the account:
+# those left on no team by the teams it takes with it, and those it created
+# that are on no team at all.
 COUNT_KEYS = (
     "players", "teams", "games", "versions",
     "events", "memberships", "shares", "invites",
 )
+
+# What the log says when the sign-in identity is gone and the rest could not
+# be finished. Whoever runs the server looks for this.
+INCOMPLETE_MARKER = "ACCOUNT DELETION INCOMPLETE"
 
 
 class AccountDeletionError(Exception):
@@ -203,7 +210,7 @@ async def delete_supabase_auth_user(user_id: str) -> None:
         ) from exc
 
     if response.status_code == 404:
-        logger.info("Supabase auth user %s was already gone", user_id)
+        logger.info("The sign-in identity of an account being deleted was already gone")
         return
     if response.status_code >= 400:
         raise AuthIdentityDeletionFailed(
@@ -213,38 +220,46 @@ async def delete_supabase_auth_user(user_id: str) -> None:
 
 
 # =============================================================================
-# Team cascade — SEAM for erasure spec § B
+# The teams that go with the account
 # =============================================================================
 #
-# The real team cascade (spec § B: rewrite/erase every game, version backup,
-# share, invite and index entry) is being built alongside this module. Account
-# deletion only ever cascades a team whose *only* member is the departing user,
-# so the fallback below is deliberately narrow: it reuses the existing
-# delete_game()/delete_team() primitives, which already rmtree a game
-# directory including its versions/.
+# A team whose only member is the departing account is erased exactly as a
+# coach erases a team from its settings (storage/erasure.py), with the option
+# to erase the players it leaves on no team switched on: its games and their
+# backups, share links, invites, tournament events and email lists go, the ID
+# is retired so that a device still holding the team cannot send it back, and
+# the players who were on no other team are erased too. Nobody would be left
+# who could open, edit or erase those players' records afterwards.
 #
-# When § B lands, that module should call ``set_team_eraser(erase_team)`` once
-# at import time (or this module's fallback can be deleted outright and the
-# import wired directly). The contract is:
-#
-#     erase_team(team_id: str, *, dry_run: bool) -> Dict[str, int]
-#
-# returning the COUNT_KEYS shape for what it did (or would do). Anything it
-# also handles that the fallback does not — orphaned-player erasure, tombstone
-# rewrites — is strictly additive from account deletion's point of view.
+# One thing is narrower than when a coach does it by hand. There, a player on
+# no other roster who is still in the games of another team the coach also
+# coaches is erased from those games as well. Here such a player is kept:
+# that other team carries on, and its history is not rewritten because one of
+# its coaches closed their account.
 
-_team_eraser = None
+def _erase_team_for_account(team_id: str, going: List[str], gone: List[str], *,
+                            dry_run: bool):
+    """Erase one team that was this account's alone, or with ``dry_run`` say
+    what that would erase: ``(counts, players_kept)``.
 
-
-def set_team_eraser(fn) -> None:
-    """Register the § B team-erasure cascade. See the seam note above."""
-    global _team_eraser
-    _team_eraser = fn
-
-
-def get_team_eraser():
-    """The cascade in force — the § B implementation if registered."""
-    return _team_eraser or _fallback_erase_team
+    ``going`` are all the teams that go with the account and ``gone`` the
+    ones already dealt with. ``players_kept`` are the players this leaves on
+    no roster and does not erase, because a team that carries on still has
+    them in a game, an event or an email list.
+    """
+    result = erasure.erase_team(
+        team_id,
+        dry_run=dry_run,
+        erase_orphaned_players=True,
+        allowed_teams=going,
+        # Not recorded: the account asking is the one being deleted.
+        requested_by=None,
+        already_gone=gone,
+    )
+    counts = {key: int(result["counts"].get(key) or 0) for key in COUNT_KEYS}
+    left = len(result["orphanedPlayerIds"])
+    kept = left - counts["players"] if dry_run else left
+    return counts, max(kept, 0)
 
 
 def _games_by_team() -> Dict[str, List[str]]:
@@ -275,46 +290,34 @@ def _team_game_ids(team_id: str, grouped: Optional[Dict[str, List[str]]] = None)
     return sorted(ids)
 
 
-def _fallback_erase_team(team_id: str, *, dry_run: bool = False) -> Dict[str, int]:
-    """Minimal team cascade used until spec § B lands. See the seam note."""
-    counts = _empty_counts()
+def _has_content_left(team_id: str) -> bool:
+    """Whether an ID with no team record still has a team's content stored
+    under it: games, tournament events, share links or email lists."""
+    left = erasure.team_dependants(team_id)
+    return any(left[kind] for kind in ("games", "events", "shares", "mail"))
 
-    game_ids = _team_game_ids(team_id)
-    for game_id in game_ids:
-        counts["versions"] += len(list_game_versions(game_id))
-        for share in list_game_shares(game_id):
-            counts["shares"] += 1
-            if not dry_run:
-                delete_share(share["id"])
-        counts["games"] += 1
-        if not dry_run:
-            delete_game(game_id)
 
-    for event in list_team_events(team_id):
-        for share in list_event_shares(event["id"]):
-            counts["shares"] += 1
-            if not dry_run:
-                delete_share(share["id"])
-        counts["events"] += 1
-        if not dry_run:
-            delete_event(event["id"])
+# =============================================================================
+# Player records only this account could reach
+# =============================================================================
+#
+# A player record on no team's roster can be opened by whoever created it and
+# by nobody else. When that account goes, so does the last way in. Such a
+# record is erased with the account unless a team still has the player in a
+# game, an event or an email list; then it is kept, because that team's
+# history is still using it.
 
-    for invite in list_team_invites(team_id):
-        counts["invites"] += 1
-        if not dry_run:
-            delete_invite(invite["id"])
-
-    for membership in get_team_memberships(team_id):
-        counts["memberships"] += 1
-        if not dry_run:
-            delete_membership(membership["id"])
-
-    if team_exists(team_id):
-        counts["teams"] += 1
-        if not dry_run:
-            delete_team(team_id)
-
-    return counts
+def _loose_player_ids(user_id: str) -> List[str]:
+    """The player records this account created that are on no roster."""
+    rostered = set()
+    for team in list_teams():
+        rostered.update(p for p in team.get("playerIds") or [] if isinstance(p, str))
+    return sorted(
+        player["id"] for player in player_storage.list_players()
+        if player.get("createdBy") == user_id
+        and isinstance(player.get("id"), str)
+        and player["id"] not in rostered
+    )
 
 
 # =============================================================================
@@ -340,13 +343,14 @@ def _fallback_erase_team(team_id: str, *, dry_run: bool = False) -> Dict[str, in
 # process, so there is nothing to scrub there.
 
 def _mint_user_tombstone() -> str:
-    """Per-erasure opaque stand-in, e.g. ``deleted-user-9f2c``.
+    """Per-erasure opaque stand-in, e.g. ``deleted-user-9f2c41d7``.
 
     Per-erasure rather than one global sentinel for the same reason § A mints
     one per player: two different deleted accounts must not collapse into a
-    single apparent actor in an audit trail.
+    single apparent actor in an audit trail. Eight hex digits, as for a
+    player, so that two of them do not come out the same by chance.
     """
-    return f"deleted-user-{secrets.token_hex(2)}"
+    return f"deleted-user-{secrets.token_hex(4)}"
 
 
 def _scrub_json_file(path, user_id: str, tombstone: str, dry_run: bool) -> int:
@@ -445,21 +449,38 @@ def _team_name(team_id: str) -> str:
         return team_id
 
 
-def _orphaned_player_count(team_ids: List[str]) -> int:
-    """How many players would be left on no team by erasing ``team_ids``.
+def _plural(count: int, one: str, many: Optional[str] = None) -> str:
+    return f"{count} {one if count == 1 else (many or one + 's')}"
 
-    Reported, never acted on: erasing a *person's* record is spec § A, has its
-    own authorization, and is not something one departing coach gets to do to
-    their teammates by ticking a box on their own account page.
+
+def _email_list_traces(user_id: str, going: List[str]) -> Dict[str, int]:
+    """Where this account's address stays in the email lists of teams that
+    carry on: ``{"lists": teams whose lists it is on, "log": teams whose
+    email log has mail from it}``.
+
+    An address on a list was put there by that team's coach (a parent, a
+    manager), and the log is the team's record of what was sent to it. Both
+    belong to the team, so they are reported and left.
     """
-    if not team_ids:
-        return 0
-    doomed = set(team_ids)
-    on_doomed, on_surviving = set(), set()
-    for team in list_teams():
-        bucket = on_doomed if team.get("id") in doomed else on_surviving
-        bucket.update(team.get("playerIds") or [])
-    return len(on_doomed - on_surviving)
+    email = ((get_user(user_id) or {}).get("email") or "").strip().lower()
+    traces = {"lists": 0, "log": 0}
+    if not email:
+        return traces
+    doomed = set(going)
+    for directory in mail_storage.list_mail_directories():
+        team_id = directory.get("teamId")
+        if not team_id or team_id in doomed:
+            continue
+        contacts = list(directory.get("contacts") or [])
+        for event in directory.get("events") or []:
+            contacts.extend(event.get("contacts") or [])
+        if any(email in [str(a).lower() for a in contact.get("emails") or []]
+               for contact in contacts):
+            traces["lists"] += 1
+        if any(str(entry.get("from") or "").lower() == email
+               for entry in mail_storage.read_mail_log(team_id, limit=1_000_000)):
+            traces["log"] += 1
+    return traces
 
 
 def plan_account_deletion(user_id: str) -> Dict[str, Any]:
@@ -489,6 +510,8 @@ def plan_account_deletion(user_id: str) -> Dict[str, Any]:
 
     Returns a superset of the spec's preview shape: ``willErase`` + ``warnings``
     plus the structured fields the confirm dialog needs.
+
+    Reads every game's current file, so call it off the event loop.
     """
     memberships = get_user_memberships(user_id)
 
@@ -513,24 +536,37 @@ def plan_account_deletion(user_id: str) -> Dict[str, Any]:
                 "name": _team_name(team_id),
                 "otherMemberCount": len(others),
             })
-        elif team_exists(team_id):
+        elif team_id in cascade_team_ids:
+            continue
+        elif team_exists(team_id) or _has_content_left(team_id):
+            # The second case is a team whose record was deleted while its
+            # games or lists stayed behind. This account is the only one that
+            # can still reach them, so they go with it like a team would.
             cascade_team_ids.append(team_id)
-        # A membership pointing at a team file that no longer exists is stale:
-        # it is deleted with the rest in step 4, and cascading it would be a
-        # no-op anyway.
+        # Otherwise the membership points at nothing: it is deleted with the
+        # rest, and there is no team to erase.
 
     counts = _empty_counts()
     teams_to_erase: List[Dict[str, Any]] = []
-    eraser = get_team_eraser()
-    for team_id in cascade_team_ids:
-        team_counts = eraser(team_id, dry_run=True)
+    players_kept = 0
+    for position, team_id in enumerate(cascade_team_ids):
+        team_counts, kept = _erase_team_for_account(
+            team_id, cascade_team_ids, cascade_team_ids[:position], dry_run=True)
         for key, value in team_counts.items():
-            counts[key] = counts.get(key, 0) + value
+            counts[key] += value
+        players_kept += kept
         teams_to_erase.append({
             "teamId": team_id,
             "name": _team_name(team_id),
-            "games": team_counts.get("games", 0),
+            "games": team_counts["games"],
         })
+
+    # Records this account created that are on no roster. The quick form of
+    # the question here; the delete asks again, the slow way, per record.
+    loose = _loose_player_ids(user_id)
+    loose_free = erasure.players_no_team_holds(loose, ignoring_teams=cascade_team_ids)
+    counts["players"] += len(loose_free)
+    players_kept += len(loose) - len(loose_free)
 
     # Memberships on surviving teams, plus the invites this user minted there.
     # The cascade already counted the memberships and invites of the teams it
@@ -543,11 +579,39 @@ def plan_account_deletion(user_id: str) -> Dict[str, Any]:
     counts["invites"] += len(_surviving_invites(user_id, surviving_team_ids))
 
     warnings: List[str] = []
-    orphaned = _orphaned_player_count(cascade_team_ids)
-    if orphaned:
+    if counts["players"]:
         warnings.append(
-            f"{orphaned} player record{'s' if orphaned != 1 else ''} will be "
-            "left on no team. Player records are erased separately."
+            f"{_plural(counts['players'], 'player')} on no other team will be "
+            "permanently erased."
+        )
+    if players_kept:
+        warnings.append(
+            f"{_plural(players_kept, 'player record')} will be kept, because "
+            "another team's games, events or email lists still include "
+            f"{'that player' if players_kept == 1 else 'those players'}. To "
+            "erase one of them as well, erase that player before deleting "
+            "your account."
+        )
+    lists_going = sum(1 for team_id in cascade_team_ids
+                      if mail_storage.team_has_mail(team_id))
+    if lists_going:
+        warnings.append(
+            f"The email lists of {_plural(lists_going, 'team')} will be deleted "
+            "with " + ("it" if lists_going == 1 else "them") + ", and their "
+            "addresses stop working."
+        )
+    traces = _email_list_traces(user_id, cascade_team_ids)
+    if traces["lists"]:
+        warnings.append(
+            f"Your email address is on the email lists of "
+            f"{_plural(traces['lists'], 'team')} that will continue. Deleting "
+            "your account does not take it off; ask a coach of that team."
+        )
+    if traces["log"]:
+        warnings.append(
+            f"The email log of {_plural(traces['log'], 'team')} that will "
+            "continue keeps the messages you sent to its lists, with your "
+            "address."
         )
     surviving_shares = _surviving_share_count(surviving_team_ids, user_id)
     if surviving_shares:
@@ -652,24 +716,59 @@ async def execute_account_deletion(
         AuthIdentityDeletionFailed: the Supabase identity survived, so nothing
             local was touched.
     """
-    plan = plan_account_deletion(user_id)
+    # Everything but the one network call runs in a worker thread. It reads
+    # every game at least once, and the event loop is the only one there is.
+    plan = await run_in_threadpool(plan_account_deletion, user_id)
+    _refuse_unless_ready(plan, confirm_erase_teams)
 
+    # Step 1 — the auth identity. Anything raised here leaves disk untouched.
+    await delete_supabase_auth_user(user_id)
+
+    try:
+        return await run_in_threadpool(_delete_local_data, user_id, plan)
+    except Exception as exc:
+        # From here on the person may be unable to sign in and try again, so
+        # somebody else has to hear about it. The account ID is in this line
+        # on purpose: it is what an operator needs to finish the job.
+        logger.error(
+            "%s for account %s: the sign-in identity is deleted and the data "
+            "on this server is not all gone (%s: %s). Finish it with "
+            "account_deletion.delete_local_data.",
+            INCOMPLETE_MARKER, user_id, type(exc).__name__, exc,
+        )
+        raise
+
+
+def _refuse_unless_ready(plan: Dict[str, Any], confirm_erase_teams: bool) -> None:
     if plan["blockingTeams"]:
         raise TeamHandoverRequired(plan["blockingTeams"])
     if plan["teamsToErase"] and not confirm_erase_teams:
         raise TeamCascadeNotConfirmed(plan["teamsToErase"])
 
-    # Step 1 — the auth identity. Anything raised here leaves disk untouched.
-    await delete_supabase_auth_user(user_id)
 
+def delete_local_data(user_id: str, confirm_erase_teams: bool = False) -> Dict[str, Any]:
+    """Everything an account deletion does on this server, and nothing at the
+    sign-in service. Blocking; safe to run again.
+
+    For finishing a deletion that stopped part-way (see ``INCOMPLETE_MARKER``):
+    the identity is already gone then, and what is left is whatever the first
+    run did not reach. Refuses exactly as a deletion does.
+    """
+    plan = plan_account_deletion(user_id)
+    _refuse_unless_ready(plan, confirm_erase_teams)
+    return _delete_local_data(user_id, plan)
+
+
+def _delete_local_data(user_id: str, plan: Dict[str, Any]) -> Dict[str, Any]:
     erased = _empty_counts()
-    eraser = get_team_eraser()
 
     # Step 2 — teams whose only member was this account.
     cascaded_team_ids = [t["teamId"] for t in plan["teamsToErase"]]
-    for team_id in cascaded_team_ids:
-        for key, value in eraser(team_id, dry_run=False).items():
-            erased[key] = erased.get(key, 0) + value
+    for position, team_id in enumerate(cascaded_team_ids):
+        team_counts, _ = _erase_team_for_account(
+            team_id, cascaded_team_ids, cascaded_team_ids[:position], dry_run=False)
+        for key, value in team_counts.items():
+            erased[key] += value
 
     # Step 3 — invites minted by this user on teams that survive.
     surviving_team_ids = [
@@ -685,13 +784,23 @@ async def execute_account_deletion(
         if delete_membership(membership["id"]):
             erased["memberships"] += 1
 
-    # Step 5 — redact the user id from records that legitimately survive.
+    # Step 5 — player records only this account could reach. Each is erased
+    # only if no team at all holds the player; the erasure itself checks, and
+    # leaves the ones it finds in a team's documents.
+    loose_erased, _ = erasure.erase_players(
+        _loose_player_ids(user_id), allowed_teams=cascaded_team_ids, requested_by=None)
+    erased["players"] += len(loose_erased)
+
+    # Step 6 — redact the user id from records that legitimately survive.
     # After the deletions above, so nothing is rewritten on its way to the bin.
     references_scrubbed = _scrub_user_references(
         user_id, _mint_user_tombstone(), dry_run=False
     )
+    # ...and from the record of erasures this account asked for. Those stay
+    # on record; who asked does not.
+    tombstones.forget_requester(user_id)
 
-    # Step 6 — the user record itself. Last, so a crash before here leaves a
+    # Step 7 — the user record itself. Last, so a crash before here leaves a
     # user whose memberships are gone rather than memberships pointing at a
     # user who isn't there. Reported outside ``erased``, which keeps exactly
     # the spec's counter keys.
@@ -702,9 +811,15 @@ async def execute_account_deletion(
         # stale bucket pointing at an erased team the way targeted edits can.
         rebuild_index()
 
+    # Step 8 — from now on a token of this account is refused, however long
+    # it still has to run. Only once everything above is done: until then the
+    # person can send the request again and have it finish.
+    deleted_accounts.remember(user_id)
+
+    # Counts only. The log outlives the account, and a team's ID is its name.
     logger.info(
-        "Account %s deleted: %s (cascaded teams: %s)",
-        user_id, erased, cascaded_team_ids or "none",
+        "Account deleted: %s (teams erased with it: %d)",
+        erased, len(cascaded_team_ids),
     )
 
     return {

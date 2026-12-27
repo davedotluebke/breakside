@@ -27,8 +27,6 @@ try:
     from narration import router as narration_router
     from narration_lineup import router as narration_lineup_router
     from narration_squads import router as narration_squads_router
-    from account_deletion import set_team_eraser
-    from storage.erasure import erase_team
     from mail.inbound import build_poller
     import routers
 except ImportError:
@@ -42,8 +40,6 @@ except ImportError:
     from breakside_server.narration import router as narration_router
     from breakside_server.narration_lineup import router as narration_lineup_router
     from breakside_server.narration_squads import router as narration_squads_router
-    from breakside_server.account_deletion import set_team_eraser
-    from breakside_server.storage.erasure import erase_team
     from breakside_server.mail.inbound import build_poller
     from breakside_server import routers
 
@@ -78,13 +74,6 @@ async def lifespan(app: FastAPI):
     # nested dirs) instead of 500ing on every later save. Root-owned dirs
     # from scripts run as root are the known way this breaks (2026-07-03).
     assert_data_dir_writable()
-    # Hand account deletion the real team cascade. Without this it silently
-    # falls back to its own minimal one, which deletes the games, shares and
-    # invites but does NOT record a team tombstone — so an offline client
-    # could POST the team straight back after the account was gone. The two
-    # halves were built independently and each is green on its own; this is
-    # the line that connects them.
-    set_team_eraser(erase_team)
     # Team mailing lists: long-poll the inbound queue while the app runs.
     # build_poller() returns None unless BREAKSIDE_MAIL_TRANSPORT=ses and a
     # queue URL are configured, so dev backends and tests start nothing.

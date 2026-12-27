@@ -15,12 +15,22 @@ The Supabase admin API is NEVER called for real. Every test either patches
 ``account_deletion.delete_supabase_auth_user`` outright or clears the config so
 the "not configured" branch fires without touching the network.
 
-Run: cd breakside_server && python -m pytest test_account_deletion.py -v
-"""
-import os
+Every request goes to the app as production starts it: the ``client`` fixture
+runs the app's startup, so what these tests exercise is what a server does.
 
+Run: pytest breakside_server/test_account_deletion.py
+"""
+import json
+import logging
+import time
+from types import SimpleNamespace
+
+import jwt
 import pytest
 from fastapi.testclient import TestClient
+
+# Long enough to be a signing secret (auth/jwt_validation.py refuses less).
+TOKEN_SECRET = "account-deletion-tests-" + "s" * 32
 
 
 SOLO = {"id": "acct-solo", "email": "solo@test", "role": "authenticated"}
@@ -39,13 +49,10 @@ CO_GAME = "2026-08-03_Co-Team_vs_Rivals_c0c0"
 # =============================================================================
 
 @pytest.fixture
-def seeded(tmp_path, monkeypatch):
-    """Function-scoped isolated data dir. Deletion is destructive, so no test
-    may inherit another's leftovers.
-
-    Storage modules snapshot their dir constants at import time, so both
-    ``config`` and each module's captured global are patched (same shape as
-    conftest.py's ``narration_data`` and test_shares.py's ``seeded``).
+def seeded(isolated_data, monkeypatch):
+    """Function-scoped isolated data dir (conftest's ``isolated_data``, which
+    redirects every storage module, the erasure list and the email lists).
+    Deletion is destructive, so no test may inherit another's leftovers.
 
     Seeds four positions the sole-coach logic has to tell apart:
 
@@ -56,47 +63,17 @@ def seeded(tmp_path, monkeypatch):
     * SOLO also holds a viewer membership on ``Co Team`` so the
       "membership goes, team carries on" path is exercised too.
     """
-    import config
     from storage import (
         game_storage, team_storage, player_storage, user_storage,
         membership_storage, share_storage, invite_storage, event_storage,
         index_storage,
     )
 
-    patches = [
-        (config, "DATA_DIR", tmp_path),
-        (config, "GAMES_DIR", tmp_path / "games"),
-        (config, "TEAMS_DIR", tmp_path / "teams"),
-        (config, "PLAYERS_DIR", tmp_path / "players"),
-        (config, "USERS_DIR", tmp_path / "users"),
-        (config, "MEMBERSHIPS_DIR", tmp_path / "memberships"),
-        (config, "SHARES_DIR", tmp_path / "shares"),
-        (config, "INVITES_DIR", tmp_path / "invites"),
-        (config, "EVENTS_DIR", tmp_path / "events"),
-        (config, "INDEX_FILE", tmp_path / "index.json"),
-        (game_storage, "GAMES_DIR", tmp_path / "games"),
-        (team_storage, "TEAMS_DIR", tmp_path / "teams"),
-        (player_storage, "PLAYERS_DIR", tmp_path / "players"),
-        (user_storage, "USERS_DIR", tmp_path / "users"),
-        (membership_storage, "MEMBERSHIPS_DIR", tmp_path / "memberships"),
-        (membership_storage, "INDEX_FILE", tmp_path / "memberships" / "_index.json"),
-        (share_storage, "SHARES_DIR", tmp_path / "shares"),
-        (share_storage, "INDEX_FILE", tmp_path / "shares" / "_index.json"),
-        (invite_storage, "INVITES_DIR", tmp_path / "invites"),
-        (invite_storage, "INDEX_FILE", tmp_path / "invites" / "_index.json"),
-        (event_storage, "EVENTS_DIR", tmp_path / "events"),
-        (index_storage, "INDEX_FILE", tmp_path / "index.json"),
-        (index_storage, "GAMES_DIR", tmp_path / "games"),
-        (index_storage, "TEAMS_DIR", tmp_path / "teams"),
-        (index_storage, "PLAYERS_DIR", tmp_path / "players"),
-    ]
-    saved = [(mod, name, getattr(mod, name)) for mod, name, _ in patches]
-    for mod, name, value in patches:
-        if name.endswith("_DIR"):
-            value.mkdir(parents=True, exist_ok=True)
-        setattr(mod, name, value)
-
+    tmp_path = isolated_data
     monkeypatch.setenv("BREAKSIDE_AUTH_REQUIRED", "true")
+    # The app's startup refuses to run with auth on and nothing to check a
+    # token against.
+    monkeypatch.setenv("SUPABASE_JWT_SECRET", TOKEN_SECRET)
 
     # --- players (names live in the ids, which is the whole point of § A) ---
     solo_player = player_storage.save_player({"name": "Solo Only Player"})
@@ -154,15 +131,29 @@ def seeded(tmp_path, monkeypatch):
 
     from main import app
     app.dependency_overrides.clear()
-    for mod, name, original in saved:
-        setattr(mod, name, original)
 
 
 @pytest.fixture
 def client(seeded):
+    """The app, started the way a server starts it.
+
+    ``with`` is what runs the startup and shutdown code. A client made
+    without it talks to an app that never started, and whatever startup would
+    have set up is then missing from every test.
+    """
     from main import app
-    c = TestClient(app)
-    yield c
+    with TestClient(app) as started:
+        yield started
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture
+def quiet_client(seeded):
+    """As ``client``, but a server error comes back as a 500 response instead
+    of being raised into the test."""
+    from main import app
+    with TestClient(app, raise_server_exceptions=False) as started:
+        yield started
     app.dependency_overrides.clear()
 
 
@@ -227,6 +218,29 @@ def _snapshot(data_dir):
         str(p.relative_to(data_dir)): p.read_bytes()
         for p in sorted(data_dir.rglob("*")) if p.is_file()
     }
+
+
+def _token(user, lifetime=3600):
+    """A sign-in token for ``user`` as the server's shared secret signs one."""
+    now = int(time.time())
+    return jwt.encode(
+        {"sub": user["id"], "email": user["email"], "aud": "authenticated",
+         "role": "authenticated", "iat": now, "exp": now + lifetime},
+        TOKEN_SECRET, algorithm="HS256")
+
+
+def _bearer(user):
+    return {"Authorization": f"Bearer {_token(user)}"}
+
+
+def _signed_in_for_real():
+    """Drop the stand-in sign-in, so requests are checked by their token."""
+    from main import app
+    app.dependency_overrides.clear()
+
+
+def _log_text(caplog):
+    return "\n".join(record.getMessage() for record in caplog.records)
 
 
 # =============================================================================
@@ -297,16 +311,28 @@ class TestPreview:
         assert will["invites"] == 2
         # Solo Team's own membership + the viewer membership on Co Team.
         assert will["memberships"] == 2
+        # The one player who is on Solo Team and nowhere else goes with it.
+        assert will["players"] == 1
 
         assert body["canDelete"] is True
         assert body["requiresTeamCascadeConfirmation"] is True
         assert [t["teamId"] for t in body["teamsToErase"]] == [seeded["solo_team"]]
 
-    def test_preview_warns_about_orphaned_players_and_live_shares(self, client, seeded):
+    def test_preview_says_which_players_go_and_which_links_stay(self, client, seeded):
         _as(SOLO)
         warnings = " ".join(client.get("/api/auth/me/delete-preview").json()["warnings"])
-        assert "player record" in warnings
+        assert "1 player on no other team will be permanently erased" in warnings
         assert "share link" in warnings
+
+    def test_preview_matches_what_the_delete_then_does(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        _allow_auth_delete(monkeypatch)
+        _as(SOLO)
+        promised = client.get("/api/auth/me/delete-preview").json()["willErase"]
+        done = client.request(
+            "DELETE", "/api/auth/me?confirm_erase_teams=true").json()["erased"]
+        assert done == promised
 
     def test_preview_excludes_records_the_cascade_will_delete(self, seeded):
         """The redaction warning must not promise anything about doomed data.
@@ -683,53 +709,536 @@ class TestAfterDeletion:
 
 
 # =============================================================================
-# The § B seam
+# What goes with a team that was this account's alone
 # =============================================================================
 
-class TestTeamEraserSeam:
-    def test_a_registered_eraser_replaces_the_fallback(self, seeded):
-        """Spec § B can take over the cascade without touching this module."""
-        import account_deletion
+class TestTeamsErasedWithTheAccount:
+    """The team goes the way an erased team goes, with all that entails."""
 
-        calls = []
+    def _delete(self, client, monkeypatch, user=SOLO):
+        _allow_auth_delete(monkeypatch)
+        _as(user)
+        response = client.request("DELETE", "/api/auth/me?confirm_erase_teams=true")
+        assert response.status_code == 200, response.text
+        return response.json()
 
-        def fake_eraser(team_id, *, dry_run=False):
-            calls.append((team_id, dry_run))
-            counts = {k: 0 for k in account_deletion.COUNT_KEYS}
-            counts["teams"] = 1
-            return counts
+    def test_the_team_cannot_be_created_again_afterwards(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        """A device that still holds the team must not be able to send it back."""
+        self._delete(client, monkeypatch)
 
-        original = account_deletion.get_team_eraser()
-        account_deletion.set_team_eraser(fake_eraser)
-        try:
-            plan = account_deletion.plan_account_deletion(SOLO["id"])
-            assert calls == [(seeded["solo_team"], True)]
-            assert plan["willErase"]["teams"] == 1
-        finally:
-            account_deletion.set_team_eraser(
-                None if original is account_deletion._fallback_erase_team else original
-            )
+        _as(OUTSIDER)
+        response = client.post(
+            "/api/teams", json={"id": seeded["solo_team"], "name": "Solo Team"})
 
+        assert response.status_code == 410
 
-class TestTeamEraseCascade:
-    """The team cascade (``_fallback_erase_team``) on a still-seeded team."""
+    def test_the_players_who_were_only_on_that_team_are_erased(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        from storage import player_storage
 
-    def test_event_shares_go_with_an_erased_team(self, seeded):
-        """A share link on the erased team's event is the team's record, not
-        a bystander's: the cascade removes it along with the game shares."""
-        import account_deletion
+        result = self._delete(client, monkeypatch)
+
+        assert result["erased"]["players"] == 1
+        assert not player_storage.player_exists(seeded["solo_player"])
+        assert player_storage.player_exists(seeded["shared_player"])
+
+    def test_a_player_who_is_also_on_another_team_stays(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        from storage import index_storage, player_storage, team_storage
+
+        co_team = team_storage.get_team(seeded["co_team"])
+        co_team["playerIds"] = [seeded["solo_player"]]
+        team_storage.save_team(co_team, seeded["co_team"])
+        index_storage.rebuild_index()
+
+        result = self._delete(client, monkeypatch)
+
+        assert result["erased"]["players"] == 0
+        assert player_storage.player_exists(seeded["solo_player"])
+        assert team_storage.get_team(seeded["co_team"])["playerIds"] == [seeded["solo_player"]]
+
+    def test_a_player_in_another_teams_games_is_kept_and_that_game_untouched(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        """On no other roster, but in the history of a team that carries on:
+        that history is not this account's to rewrite."""
+        from storage import game_storage, index_storage, player_storage
+
+        game = game_storage.get_game_current(CO_GAME)
+        game["rosterSnapshot"] = {"players": [
+            {"id": seeded["solo_player"], "name": "Solo Only Player"}]}
+        game_storage.save_game_version(CO_GAME, game)
+        index_storage.rebuild_index()
+        before = (seeded["data_dir"] / "games" / CO_GAME / "current.json").read_bytes()
+
+        _as(SOLO)
+        preview = client.get("/api/auth/me/delete-preview").json()
+        assert preview["willErase"]["players"] == 0
+        assert "kept" in " ".join(preview["warnings"])
+
+        result = self._delete(client, monkeypatch)
+
+        assert result["erased"]["players"] == 0
+        assert player_storage.player_exists(seeded["solo_player"])
+        assert (seeded["data_dir"] / "games" / CO_GAME / "current.json").read_bytes() == before
+
+    def test_two_teams_that_share_a_player_count_that_player_once(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        """Last season's team and this season's, with the same players: the
+        preview has to say what the delete then does."""
+        from storage import index_storage, membership_storage, player_storage, team_storage
+
+        second = team_storage.save_team(
+            {"name": "Solo Team Two", "playerIds": [seeded["solo_player"]]})
+        membership_storage.create_membership(second, SOLO["id"], "coach")
+        index_storage.rebuild_index()
+
+        _as(SOLO)
+        preview = client.get("/api/auth/me/delete-preview").json()
+        assert preview["willErase"]["teams"] == 2
+        assert preview["willErase"]["players"] == 1
+
+        result = self._delete(client, monkeypatch)
+
+        assert result["erased"]["teams"] == 2
+        assert result["erased"]["players"] == 1
+        assert not player_storage.player_exists(seeded["solo_player"])
+
+    def test_the_teams_email_lists_go_with_it(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        from storage import mail_storage
+
+        mail_storage.create_mail_directory(seeded["solo_team"], "soloteam", "Solo Team")
+        mail_storage.add_mail_contact(seeded["solo_team"], {
+            "kind": "other", "name": "Morgan Vale", "emails": ["morgan@example.test"]})
+
+        self._delete(client, monkeypatch)
+
+        assert mail_storage.get_mail_directory(seeded["solo_team"]) is None
+        assert not (seeded["data_dir"] / "mail" / seeded["solo_team"]).exists()
+
+    def test_share_links_to_the_teams_events_go_with_it(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
         from storage import event_storage, share_storage
 
         event_id = event_storage.list_team_events(seeded["solo_team"])[0]["id"]
         share = share_storage.create_event_share_link(
             event_id, seeded["solo_team"], SOLO["id"])
-        assert share_storage.get_share_by_hash(share["hash"]) is not None
 
-        counts = account_deletion._fallback_erase_team(seeded["solo_team"], dry_run=True)
-        assert counts["shares"] == 1
-        assert share_storage.get_share_by_hash(share["hash"]) is not None, "dry run deletes nothing"
+        _as(SOLO)
+        assert client.get("/api/auth/me/delete-preview").json()["willErase"]["shares"] == 1
+        result = self._delete(client, monkeypatch)
 
-        counts = account_deletion._fallback_erase_team(seeded["solo_team"])
-        assert counts["shares"] == 1
+        assert result["erased"]["shares"] == 1
         assert share_storage.get_share_by_hash(share["hash"]) is None
-        assert share_storage.list_event_shares(event_id) == []
+
+    def test_what_is_left_of_a_team_whose_record_is_gone_goes_too(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        """The record was deleted and its games were left behind. This account
+        is the only one that can still reach them, so they go with it."""
+        from storage import game_storage, team_storage
+
+        team_storage.delete_team(seeded["solo_team"])
+
+        _as(SOLO)
+        preview = client.get("/api/auth/me/delete-preview").json()
+        assert [t["teamId"] for t in preview["teamsToErase"]] == [seeded["solo_team"]]
+        assert preview["willErase"]["games"] == 1
+        assert preview["willErase"]["teams"] == 0
+
+        self._delete(client, monkeypatch)
+
+        assert not game_storage.game_exists(SOLO_GAME)
+
+    def test_a_membership_of_a_team_with_nothing_left_is_simply_removed(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        from storage import erasure, membership_storage, team_storage
+
+        erasure.erase_team(seeded["solo_team"])
+        membership_storage.create_membership(seeded["solo_team"], SOLO["id"], "coach")
+        assert not team_storage.team_exists(seeded["solo_team"])
+
+        _as(SOLO)
+        preview = client.get("/api/auth/me/delete-preview").json()
+        assert preview["teamsToErase"] == []
+        assert preview["requiresTeamCascadeConfirmation"] is False
+
+        _allow_auth_delete(monkeypatch)
+        assert client.request("DELETE", "/api/auth/me").status_code == 200
+        assert membership_storage.get_user_memberships(SOLO["id"]) == []
+
+
+# =============================================================================
+# Player records only this account could reach
+# =============================================================================
+
+class TestPlayersOnNoTeam:
+    def _own_player(self, name):
+        from storage import player_storage
+        return player_storage.save_player({"name": name, "createdBy": CO_COACH["id"]})
+
+    def _delete(self, client, monkeypatch):
+        _allow_auth_delete(monkeypatch)
+        _as(CO_COACH)
+        response = client.request("DELETE", "/api/auth/me")
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def test_a_record_on_no_team_is_deleted_with_its_creator(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        """Nobody else can open, edit or erase it once the account is gone."""
+        from storage import player_storage
+
+        loose = self._own_player("Loose Player")
+
+        _as(CO_COACH)
+        preview = client.get("/api/auth/me/delete-preview").json()
+        assert preview["willErase"]["players"] == 1
+
+        result = self._delete(client, monkeypatch)
+
+        assert result["erased"]["players"] == 1
+        assert not player_storage.player_exists(loose)
+
+    def test_a_record_that_a_teams_games_still_use_is_kept(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        from storage import game_storage, index_storage, player_storage
+
+        former = self._own_player("Former Player")
+        game = game_storage.get_game_current(CO_GAME)
+        game["rosterSnapshot"] = {"players": [{"id": former, "name": "Former Player"}]}
+        game_storage.save_game_version(CO_GAME, game)
+        index_storage.rebuild_index()
+
+        result = self._delete(client, monkeypatch)
+
+        assert result["erased"]["players"] == 0
+        assert player_storage.player_exists(former)
+        assert game_storage.get_game_current(CO_GAME)["rosterSnapshot"]["players"][0]["id"] == former
+
+    def test_a_record_on_a_roster_is_kept(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        from storage import index_storage, player_storage, team_storage
+
+        rostered = self._own_player("Rostered Player")
+        co_team = team_storage.get_team(seeded["co_team"])
+        co_team["playerIds"] = [rostered]
+        team_storage.save_team(co_team, seeded["co_team"])
+        index_storage.rebuild_index()
+
+        result = self._delete(client, monkeypatch)
+
+        assert result["erased"]["players"] == 0
+        assert player_storage.player_exists(rostered)
+
+    def test_somebody_elses_record_on_no_team_is_left_alone(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        from storage import player_storage
+
+        theirs = player_storage.save_player(
+            {"name": "Their Player", "createdBy": SHARED_COACH["id"]})
+
+        self._delete(client, monkeypatch)
+
+        assert player_storage.player_exists(theirs)
+
+
+# =============================================================================
+# The sign-in token of a deleted account
+# =============================================================================
+
+class TestTheTokenAfterwards:
+    """A token is checked without asking the sign-in service, so the one in
+    the deleted person's browser stays valid until it expires. The server
+    refuses it from the moment the account is deleted."""
+
+    def _delete_with_token(self, client, monkeypatch, user=OUTSIDER):
+        _allow_auth_delete(monkeypatch)
+        _signed_in_for_real()
+        assert client.get("/api/auth/me", headers=_bearer(user)).status_code == 200
+        response = client.request("DELETE", "/api/auth/me", headers=_bearer(user))
+        assert response.status_code == 200, response.text
+
+    def test_the_token_is_refused(self, client, seeded, monkeypatch, no_supabase_calls):
+        self._delete_with_token(client, monkeypatch)
+
+        for path in ("/api/auth/me", "/api/auth/me/delete-preview"):
+            response = client.get(path, headers=_bearer(OUTSIDER))
+            assert response.status_code == 401, (path, response.text)
+
+    def test_a_route_that_also_serves_the_signed_out_gives_it_nothing(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        self._delete_with_token(client, monkeypatch, user=VIEWER)
+
+        response = client.get("/api/teams", headers=_bearer(VIEWER))
+
+        assert "Shared Team" not in response.text
+        assert response.json().get("teams", []) == []
+
+    def test_it_cannot_bring_the_user_record_back(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        from storage import user_storage
+
+        self._delete_with_token(client, monkeypatch)
+        client.get("/api/auth/me", headers=_bearer(OUTSIDER))
+        client.post("/api/teams", json={"name": "Team E"}, headers=_bearer(OUTSIDER))
+
+        assert user_storage.get_user(OUTSIDER["id"]) is None
+        assert not list((seeded["data_dir"] / "teams").glob("Team-E-*.json"))
+
+    def test_it_is_still_refused_after_a_restart(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        from auth import jwt_validation
+        from storage import deleted_accounts
+
+        self._delete_with_token(client, monkeypatch)
+        # What a restart forgets.
+        deleted_accounts.forget_cache()
+        jwt_validation._synced_users.clear()
+
+        response = client.get("/api/auth/me", headers=_bearer(OUTSIDER))
+
+        assert response.status_code == 401
+
+    def test_other_accounts_are_not_affected(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        self._delete_with_token(client, monkeypatch)
+        assert client.get("/api/auth/me", headers=_bearer(VIEWER)).status_code == 200
+
+    def test_the_account_id_is_not_what_is_remembered(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        self._delete_with_token(client, monkeypatch)
+        hits = [
+            str(p.relative_to(seeded["data_dir"]))
+            for p in seeded["data_dir"].rglob("*")
+            if p.is_file() and OUTSIDER["id"].encode() in p.read_bytes()
+        ]
+        assert hits == []
+
+    def test_an_entry_stops_counting_after_its_time(self, seeded, monkeypatch):
+        from storage import deleted_accounts
+
+        deleted_accounts.remember("some-account-id")
+        assert deleted_accounts.is_deleted("some-account-id") is True
+
+        # The module's own clock only, not everybody's.
+        later = time.time() + deleted_accounts.RETENTION_SECONDS + 60
+        monkeypatch.setattr(deleted_accounts, "time", SimpleNamespace(time=lambda: later))
+        assert deleted_accounts.is_deleted("some-account-id") is False
+
+    def test_an_unreadable_list_refuses_nobody(self, seeded, caplog):
+        """A damaged file must not lock every account out."""
+        from storage import deleted_accounts
+
+        deleted_accounts.remember("some-account-id")
+        deleted_accounts.list_path().write_text("{ not json")
+        deleted_accounts.forget_cache()
+
+        assert deleted_accounts.is_deleted("some-account-id") is False
+        assert deleted_accounts.is_deleted("another-account-id") is False
+        assert any(r.levelno >= logging.ERROR for r in caplog.records)
+
+
+# =============================================================================
+# What the erasure list and the log keep
+# =============================================================================
+
+class TestWhatIsKeptAboutTheAccount:
+    def test_an_earlier_erasure_no_longer_points_at_the_account(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        """An erasure records who asked for it. When that account is deleted
+        the erasure stays on record and the pointer to the person goes."""
+        _as(SOLO)
+        erased = client.post(f"/api/players/{seeded['solo_player']}/erase")
+        assert erased.status_code == 200, erased.text
+        on_record = json.loads((seeded["data_dir"] / "erased.json").read_text())
+        assert SOLO["id"] in json.dumps(on_record)
+
+        _allow_auth_delete(monkeypatch)
+        response = client.request("DELETE", "/api/auth/me?confirm_erase_teams=true")
+        assert response.status_code == 200, response.text
+
+        after = json.loads((seeded["data_dir"] / "erased.json").read_text())
+        assert SOLO["id"] not in json.dumps(after)
+        assert len(after["players"]) == len(on_record["players"])
+
+    def test_the_log_line_names_no_team(
+        self, client, seeded, monkeypatch, no_supabase_calls, caplog
+    ):
+        caplog.set_level(logging.DEBUG)
+        _allow_auth_delete(monkeypatch)
+        _as(SOLO)
+        assert client.request(
+            "DELETE", "/api/auth/me?confirm_erase_teams=true").status_code == 200
+
+        text = _log_text(caplog)
+        assert "Account deleted" in text
+        assert seeded["solo_team"] not in text
+        assert seeded["solo_player"] not in text
+        assert SOLO["email"] not in text
+
+    def test_a_failure_after_the_sign_in_is_gone_is_logged_for_an_operator(
+        self, quiet_client, seeded, monkeypatch, no_supabase_calls, caplog
+    ):
+        """The sign-in identity goes first and cannot be brought back. If a
+        later step fails, the person can no longer sign in to retry once
+        their token has expired, so somebody has to be told."""
+        import account_deletion
+
+        def _unwritable(user_id):
+            raise OSError("read-only file system")
+
+        _allow_auth_delete(monkeypatch)
+        monkeypatch.setattr(account_deletion, "delete_user", _unwritable)
+        caplog.set_level(logging.DEBUG)
+        _as(SOLO)
+
+        response = quiet_client.request(
+            "DELETE", "/api/auth/me?confirm_erase_teams=true")
+
+        assert response.status_code == 500
+        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+        assert any("ACCOUNT DELETION INCOMPLETE" in line and SOLO["id"] in line
+                   for line in errors)
+
+    def test_a_retry_after_such_a_failure_finishes_the_job(
+        self, quiet_client, seeded, monkeypatch, no_supabase_calls
+    ):
+        import account_deletion
+        from storage import user_storage
+
+        real_delete_user = account_deletion.delete_user
+        _allow_auth_delete(monkeypatch)
+        _signed_in_for_real()
+        headers = _bearer(SOLO)
+
+        def _unwritable(user_id):
+            raise OSError("read-only file system")
+
+        monkeypatch.setattr(account_deletion, "delete_user", _unwritable)
+        failed = quiet_client.request(
+            "DELETE", "/api/auth/me?confirm_erase_teams=true", headers=headers)
+        assert failed.status_code == 500
+
+        monkeypatch.setattr(account_deletion, "delete_user", real_delete_user)
+        retried = quiet_client.request(
+            "DELETE", "/api/auth/me?confirm_erase_teams=true", headers=headers)
+
+        assert retried.status_code == 200, retried.text
+        assert user_storage.get_user(SOLO["id"]) is None
+
+    def test_an_operator_can_finish_it_without_the_person(
+        self, quiet_client, seeded, monkeypatch, no_supabase_calls
+    ):
+        """Once the token has expired nobody can send the request again. The
+        part that runs on this server can be run on its own."""
+        import account_deletion
+        from storage import membership_storage, team_storage, user_storage
+
+        real_delete_user = account_deletion.delete_user
+        _allow_auth_delete(monkeypatch)
+        _signed_in_for_real()
+
+        def _unwritable(user_id):
+            raise OSError("read-only file system")
+
+        monkeypatch.setattr(account_deletion, "delete_user", _unwritable)
+        failed = quiet_client.request(
+            "DELETE", "/api/auth/me?confirm_erase_teams=true", headers=_bearer(SOLO))
+        assert failed.status_code == 500
+        monkeypatch.setattr(account_deletion, "delete_user", real_delete_user)
+
+        account_deletion.delete_local_data(SOLO["id"], confirm_erase_teams=True)
+
+        assert user_storage.get_user(SOLO["id"]) is None
+        assert membership_storage.get_user_memberships(SOLO["id"]) == []
+        assert not team_storage.team_exists(seeded["solo_team"])
+        response = quiet_client.get("/api/auth/me", headers=_bearer(SOLO))
+        assert response.status_code == 401
+
+    def test_nothing_in_memory_still_knows_the_account(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        from auth import jwt_validation
+
+        _allow_auth_delete(monkeypatch)
+        _signed_in_for_real()
+        assert client.get("/api/auth/me", headers=_bearer(OUTSIDER)).status_code == 200
+        assert any(key[0] == OUTSIDER["id"] for key in jwt_validation._synced_users)
+
+        assert client.request(
+            "DELETE", "/api/auth/me", headers=_bearer(OUTSIDER)).status_code == 200
+
+        assert not any(key[0] == OUTSIDER["id"] for key in jwt_validation._synced_users)
+
+
+# =============================================================================
+# What the preview says about email lists
+# =============================================================================
+
+class TestEmailListsInThePreview:
+    def _warnings(self, client, user):
+        _as(user)
+        return " ".join(client.get("/api/auth/me/delete-preview").json()["warnings"])
+
+    def test_the_lists_of_a_team_that_goes_are_named(self, client, seeded):
+        from storage import mail_storage
+
+        assert "email lists" not in self._warnings(client, SOLO)
+
+        mail_storage.create_mail_directory(seeded["solo_team"], "soloteam", "Solo Team")
+
+        assert "The email lists of 1 team will be deleted with it" in self._warnings(client, SOLO)
+
+    def test_an_address_on_a_list_that_stays_is_named(self, client, seeded):
+        from storage import mail_storage, user_storage
+
+        user_storage.create_or_update_user(SOLO["id"], "Solo.Coach@example.test")
+        mail_storage.create_mail_directory(seeded["co_team"], "coteam", "Co Team")
+        mail_storage.add_mail_contact(seeded["co_team"], {
+            "kind": "other", "name": "Morgan Vale", "emails": ["solo.coach@example.test"]})
+
+        warnings = self._warnings(client, SOLO)
+
+        assert "Your email address is on the email lists of 1 team" in warnings
+
+    def test_mail_sent_to_a_list_that_stays_is_named(self, client, seeded):
+        from storage import mail_storage
+
+        mail_storage.create_mail_directory(seeded["co_team"], "coteam", "Co Team")
+        mail_storage.append_mail_log(seeded["co_team"], {
+            "action": "relayed", "list": "coaches-coteam", "from": SOLO["email"],
+            "subject": "Practice moved to Sunday", "recipients": 2})
+
+        warnings = self._warnings(client, SOLO)
+
+        assert "The email log of 1 team" in warnings
+        assert "email lists of" not in warnings
+
+    def test_nothing_is_said_when_no_list_is_involved(self, client, seeded):
+        from storage import mail_storage
+
+        mail_storage.create_mail_directory(seeded["co_team"], "coteam", "Co Team")
+
+        warnings = self._warnings(client, SOLO)
+
+        assert "email" not in warnings.lower()

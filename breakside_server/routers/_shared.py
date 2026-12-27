@@ -46,6 +46,7 @@ globals().update({_name: getattr(storage, _name) for _name in storage.__all__})
 # Auth dependencies — explicit so they stay greppable.
 get_current_user = auth.get_current_user
 get_optional_user = auth.get_optional_user
+forget_signed_in_user = auth.forget_signed_in_user
 verification_problem = auth.verification_problem
 get_json_body = auth.get_json_body
 is_admin = auth.is_admin

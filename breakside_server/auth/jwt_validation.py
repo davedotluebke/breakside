@@ -284,6 +284,12 @@ async def verify_supabase_token(token: str) -> dict:
     user_id = payload.get("sub")
     if not user_id:
         raise _unauthorized("Invalid token: missing user ID")
+    if _account_deleted(user_id):
+        # Signed by the right key and not yet expired, but the account behind
+        # it has been deleted since. Without this the token would be good for
+        # the rest of its life, and the first request made with it would write
+        # a fresh user record for the account that was just removed.
+        raise _unauthorized("This account has been deleted")
 
     _note_accepted(kind)
     # Keep the published keys current. Done for both kinds of token, so a
@@ -301,6 +307,23 @@ async def verify_supabase_token(token: str) -> dict:
         "app_metadata": payload.get("app_metadata", {}),
         "user_metadata": payload.get("user_metadata", {}),
     }
+
+
+def _account_deleted(user_id: Any) -> bool:
+    """Whether the account was deleted while a token of it could still be
+    valid (``storage/deleted_accounts.py``)."""
+    # Imported lazily for the same reason as in _mirror_user_record.
+    try:
+        from storage import deleted_accounts
+    except ImportError:
+        from breakside_server.storage import deleted_accounts
+    return deleted_accounts.is_deleted(user_id)
+
+
+def forget_signed_in_user(user_id: str) -> None:
+    """Drop what this process remembers about an account that is gone."""
+    for key in [key for key in _synced_users if key[0] == user_id]:
+        _synced_users.discard(key)
 
 
 # (user_id, email) pairs already mirrored into local storage this process

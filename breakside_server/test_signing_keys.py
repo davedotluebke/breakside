@@ -267,15 +267,6 @@ def client():
     return TestClient(app)
 
 
-@pytest.fixture
-def startup_side_effects_stay_here(monkeypatch):
-    """Running the app lifespan installs the real team eraser into
-    account_deletion for the rest of the process; other test modules count on
-    the fallback. Put back whatever was there."""
-    import account_deletion
-    monkeypatch.setattr(account_deletion, "_team_eraser", account_deletion._team_eraser)
-
-
 def bearer(token):
     return {"Authorization": f"Bearer {token}"}
 
@@ -1521,10 +1512,6 @@ class TestWhatTheLogShows:
 # =============================================================================
 
 class TestStartupCheck:
-    @pytest.fixture(autouse=True)
-    def the_lifespan_may_run(self, startup_side_effects_stay_here):
-        pass
-
     def test_a_project_url_alone_is_enough(self):
         jwt_validation.assert_auth_configured()
 
@@ -1639,7 +1626,7 @@ class TestWhenNothingCanVerifyAToken:
         assert "SUPABASE_JWT_SECRET is not set" in errors[0]
         assert "publishes no signing key" in errors[0]
 
-    def test_a_restart_into_this_state_fails_the_health_check(self, startup_side_effects_stay_here):
+    def test_a_restart_into_this_state_fails_the_health_check(self):
         """What the deploy script looks at a few seconds after a restart."""
         with TestClient(app) as started:
             deadline = time.monotonic() + 2.0
