@@ -23,6 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from ._shared import (
     MAX_EVENT_GAMES,
     auth_required,
+    config,
     create_event_share_link,
     create_share_link,
     event_exists,
@@ -54,7 +55,7 @@ router = APIRouter()
 
 def share_url(hash: str) -> str:
     """Canonical public URL for a share hash."""
-    return f"https://www.breakside.pro/view/{hash}"
+    return f"{config.APP_ORIGIN}/view/{hash}"
 
 
 def _get_valid_share_or_raise(hash: str) -> dict:

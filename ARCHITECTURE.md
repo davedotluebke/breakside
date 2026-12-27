@@ -1225,7 +1225,7 @@ breakside_server/
 ├── config.py            # Configuration from environment variables
 ├── narration.py         # AI narration router (token + finalize endpoints)
 ├── mail/                # Team mailing lists: addresses, policy, rewrite, transport, relay, inbound poller
-├── validation.py        # ID validation + safe static-path resolution
+├── validation.py        # ID validation
 ├── requirements.txt     # Python dependencies
 │
 ├── routers/             # API endpoints, one APIRouter per group
@@ -1241,7 +1241,7 @@ breakside_server/
 │   ├── teams.py         # Team CRUD, members, roster, games, active-game
 │   ├── players.py       # Player CRUD + games/teams lookups
 │   ├── misc.py          # /api info, /health, /api/proxy-image, /api/index/*
-│   └── static_files.py  # PWA/landing/join serving; /{path} catch-all is LAST
+│   └── app_redirects.py # Paths outside /api/: redirects to the app's site, no file serving
 │
 ├── storage/             # Data storage layer
 │   ├── __init__.py
@@ -2470,15 +2470,17 @@ with 30-day expiry (both revocable). The share URL minted by the API is
 | Origin | Mechanism |
 |--------|-----------|
 | www/staging (CloudFront→S3) | No `/join/*` route exists, so the S3 404 fallback serves `index.html` — an inline `<head>` shim there redirects `/join/<code>` to the canonical page before the app boots |
-| api.breakside.pro (FastAPI) | `routers/static_files.py` 302-redirects to the canonical page |
+| api.breakside.pro (FastAPI) | `routers/app_redirects.py` 302-redirects to the invite link on the app's site (`routers/invites.py invite_url`), where the row above takes over |
 
 Do NOT serve join.html directly at `/join/{code}`: the page's relative asset
 URLs (join.js, supabaseInit.js, CSS) would resolve under `/join/` and the
 `{code}` route would answer them with HTML (this was broken until 2026-07;
-`test_invite_redeem.py::TestJoinShortLink` pins the redirect). Note also that
-the static origins have no `/api/*` — `landing/join.js` maps breakside
-hostnames to `https://api.breakside.pro` itself (mirrors `getApiBaseUrl()`);
-same-origin API calls only work when the page is served by the API host.
+`test_invite_redeem.py::TestJoinShortLink` pins the API host's redirect). Note
+also that the static origins have no `/api/*` — `landing/join.js` maps
+breakside hostnames to `https://api.breakside.pro` itself (mirrors
+`getApiBaseUrl()`). The API host serves no page (§ URL Structure, "The API
+host"), so a page never has the API at its own origin outside local
+development.
 
 The Invite Created modal also renders the invite link as a QR code under the
 link field (`teams/teamSettings.js showInviteModal`, encoder in
@@ -2512,6 +2514,43 @@ Coaches poll the ping endpoint to maintain role claims and detect other coaches.
 | `/?open=mail&team={id}` | Deep link into the signed-in app: the team's Email Lists screen. Minted by the held-mail notice (`mail/relay.py review_url`), read by `utils/deepLink.js` at boot, stashed in sessionStorage across the sign-in round trip, opened by `main.js openPendingDeepLink()` once the team list is up. `open` is an allowlist of screens (only `mail` so far) and `team` must look like an id; anything else is ignored. |
 | `/view/{game-hash}` | Game share link → the PWA in a read-only guest session (no auth); the head shim boots it as `/?share={hash}` |
 | `/join/{code}` | Invite short link → redirects to `/landing/join.html?code={code}` |
+
+**The API host** answers `/api/...` and `/health`, and serves no file: the
+server never reads its own checkout to answer a request, so there is no
+second copy of the app and no path that could be made to reach a file. The
+few other paths it knows are in `routers/app_redirects.py`:
+
+| Path on the API host | Answer |
+|----------------------|--------|
+| `/`, `/app`, `/app/...` | 301 to the root of the app's site, query string kept |
+| `/landing`, `/landing/...` | 301 to the same path on the app's site, query string kept. A path that is not plain file-name segments is a 404 |
+| `/join/{code}`, `/view/{hash}` | 302 to the invite or share link the app hands out (`invite_url`, `share_url`); anything but letters and digits is a 404 |
+| `/service-worker.js` | A small script kept in the module, never cached, that retires the service worker of an install made on this host (below) |
+| anything else | 404 |
+
+The app's site is one setting, `BREAKSIDE_APP_ORIGIN` (`config.APP_ORIGIN`,
+default `https://www.breakside.pro`): a scheme and a host, nothing after it,
+and a value that is anything else refuses the start. Invite links, share
+links and every redirect above are built on it, and nothing in a request
+(host header, path, query) can send a redirect anywhere else. A local backend
+that should send people to a local frontend sets it, for example
+`BREAKSIDE_APP_ORIGIN=http://localhost:3000`. The 301s carry
+`Cache-Control: max-age=3600`, so a browser forgets them within the hour.
+
+Until December 2026 the API host also served the app out of its checkout, so
+a browser may still hold a home-screen install made there, with a service worker that
+answers from its cache. The browser asks for the worker's script again
+whenever one of its pages is opened, and the app itself asks every five
+minutes. What it gets now has no `fetch` handler: on activation it deletes the
+worker's caches and removes the registration, and from then on every request
+reaches the server, which redirects it. It does not reload an open window.
+The app's page already reloads when its worker is replaced, unless a game is
+on screen (`main.js`, the `controllerchange` listener), and a coach in the
+middle of a point keeps the page: the API it talks to has not moved. Such an
+install has to sign in again on the app's site, and a game it had not synced
+stays behind in the old address's storage. `test_app_redirects.py` pins all
+of this; the hand-over itself was checked in a browser (old worker and cache
+present, one visit, then neither).
 
 ### Game info and status (`store/gameInfo.js`)
 
@@ -2590,7 +2629,7 @@ like it, a *same-origin* bounce):
 | Origin | Mechanism |
 |--------|-----------|
 | www/staging (CloudFront→S3) | A CloudFront Function on the viewer-request event (`scripts/cloudfront-short-links-function.js`, deploy notes in breakside-ops) 302s to **`/?share={hash}`** at the edge, keeping any other query. Fallback for an origin without it: the S3 404 fallback serves the PWA `index.html`, whose inline `<head>` shim performs the same redirect — but only after the browser's preload scanner has already requested every relative asset under `/view/`, which is why the edge function exists. `main.js initializeApp()` checks `matchShareRoute()` BEFORE auth and hands off to `startShareGuest()` |
-| api.breakside.pro (FastAPI) | `routers/static_files.py` 302-redirects to the canonical www URL (`routers/shares.py share_url`) — the API host serves no copy of the app at that path |
+| api.breakside.pro (FastAPI) | `routers/app_redirects.py` 302-redirects to the canonical www URL (`routers/shares.py share_url`) — the API host serves no copy of the app |
 | localhost (dev) | `scripts/dev-server.sh` serves `index.html` for `/join/*` and `/view/*` (production's S3 `ErrorDocument` equivalent), so the same shim runs; pair a dev backend with `?api=` |
 
 Why the shim bounces to `/` instead of booting in place: every asset

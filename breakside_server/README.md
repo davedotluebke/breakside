@@ -47,6 +47,7 @@ Set via environment variables or in `.env` file:
 | `BREAKSIDE_PORT` | `8000` | Server port |
 | `BREAKSIDE_DEBUG` | `false` | Enable debug mode |
 | `BREAKSIDE_ALLOWED_ORIGINS` | `*` | CORS allowed origins |
+| `BREAKSIDE_APP_ORIGIN` | `https://www.breakside.pro` | Scheme and host of the site that serves the app. Invite and share links are built on it, and the server redirects there instead of serving the app itself (ARCHITECTURE.md § URL Structure) |
 | `BREAKSIDE_MAIL_TRANSPORT` | `none` | Team mailing lists: `ses`, `file` (outbox dir, for dev/tests) or `none` |
 | `BREAKSIDE_MAIL_DOMAIN` | `team.breakside.pro` | Domain the list addresses live at (`parents-<slug>@`) |
 | `BREAKSIDE_MAIL_BASE_DOMAIN` | | Also answer at `<list>@<slug>.<base>` and `<slug>@<base>` (needs a wildcard MX and the base verified in SES); empty = list domain only |

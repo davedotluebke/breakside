@@ -5,11 +5,9 @@ User-supplied identifiers (game/team/player/event IDs, version timestamps,
 share hashes, invite codes) and filenames flow into ``Path(...)`` joins for
 file-based storage. Without validation, a value like ``../../etc/passwd`` (or
 URL-encoded equivalents) escapes the intended directory. These helpers reject
-such values at the API boundary and re-confirm containment for static serving.
+such values at the API boundary.
 """
 import re
-from pathlib import Path
-from typing import Optional
 
 from fastapi import HTTPException, status
 
@@ -47,27 +45,3 @@ def validate_id(value: str, name: str = "id") -> str:
             detail=f"Invalid {name}",
         )
     return value
-
-
-def safe_static_path(base_dir: Path, relative: str) -> Optional[Path]:
-    """Resolve ``relative`` under ``base_dir`` and confirm it stays inside.
-
-    Returns the resolved :class:`Path` when it is an existing file genuinely
-    contained in ``base_dir``; returns ``None`` otherwise (caller should 404).
-
-    A first-path-segment whitelist alone is insufficient — ``game/../../secret``
-    passes such a check but escapes the directory. Resolving both paths and
-    asserting ``is_relative_to`` closes that hole.
-    """
-    if not relative:
-        return None
-    base = base_dir.resolve()
-    try:
-        candidate = (base / relative).resolve()
-    except (OSError, ValueError, RuntimeError):
-        return None
-    if base != candidate and base not in candidate.parents:
-        return None
-    if not candidate.is_file():
-        return None
-    return candidate

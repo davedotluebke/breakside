@@ -256,6 +256,8 @@ class TestErasingWhatIsLeft:
 
     def test_one_of_its_coaches_sees_and_clears_what_is_left(self, client, gone):
         act_as(COACH_A)
+        link = f"/api/share/{gone['share']['hash']}"
+        assert client.get(link).status_code == 200
 
         preview = client.get(f"/api/teams/{TEAM_A}/erase-preview")
         assert preview.status_code == 200
@@ -273,7 +275,7 @@ class TestErasingWhatIsLeft:
         assert not (root / "events" / f"{EVENT_A}.json").exists()
         assert not (root / "mail" / TEAM_A).exists()
         assert members_of(TEAM_A) == []
-        assert client.get(f"/api/shares/{gone['share']['hash']}").status_code == 404
+        assert client.get(link).status_code == 404
         # The ID is retired with the data.
         assert client.post("/api/teams", json={"id": TEAM_A, "name": "Team A"}).status_code == 410
 

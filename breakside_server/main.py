@@ -3,7 +3,7 @@ Main FastAPI application for the Breakside server.
 
 App wiring only: the endpoints live in the routers/ package (games, teams,
 players, invites, shares, controller, events, feedback, auth_api, misc,
-static_files) and share storage/auth imports via routers/_shared.py.
+app_redirects) and share storage/auth imports via routers/_shared.py.
 """
 import asyncio
 import logging
@@ -13,7 +13,6 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
 
 # Dual-mode import: top-level modules (`uvicorn main:app` from inside
 # breakside_server/) or package (`from breakside_server.main import app`).
@@ -206,13 +205,13 @@ app.include_router(narration_lineup_router)
 # the two share narration_common.py)
 app.include_router(narration_squads_router)
 
-# (Until 2026-09 a standalone public viewer lived under static/ and was
-# mounted here with the PWA leaf directories it imported. Share links are
-# now a route inside the PWA — teams/shareGuest.js — so the API host serves
-# no viewer; routers/static_files.py redirects /view/{hash} to it.)
+# The app is a static site of its own and this server hands out no file:
+# nothing is mounted, and no route reads the checkout. The few paths outside
+# /api/ (redirects to the app's site, and the script that retires an old
+# install's service worker) are in routers/app_redirects.py.
 
 # API routers. All API paths carry the /api/ prefix (or are fixed paths like
-# /health), so their relative order doesn't matter...
+# /health), and no router has a catch-all, so their order doesn't matter.
 app.include_router(routers.misc.router)
 app.include_router(routers.auth_api.router)
 app.include_router(routers.events.router)
@@ -224,10 +223,7 @@ app.include_router(routers.mail.router)
 app.include_router(routers.feedback.router)
 app.include_router(routers.teams.router)
 app.include_router(routers.players.router)
-
-# ...except static_files, whose /{filename:path} catch-all would swallow any
-# route registered after it. It MUST stay last.
-app.include_router(routers.static_files.router)
+app.include_router(routers.app_redirects.router)
 
 
 if __name__ == "__main__":

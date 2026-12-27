@@ -4,8 +4,8 @@ Tests for the invite redemption lifecycle and the /join short-link route.
 POST /api/invites/{code}/redeem had no coverage before the 2026-07-22 invite-
 URL fix; these pin the full lifecycle (single-use coach invites, already-
 member, revoked/expired/unknown codes, case-insensitivity, multi-use viewer
-invites) plus the /join/{code} redirect that replaced direct join.html serving
-(serving the page at /join/<code> broke its own relative asset URLs).
+invites) plus the /join/{code} redirect to the invite link on the app's site
+(the API host has no copy of the join page).
 
 Run: cd breakside_server && python -m pytest test_invite_redeem.py -v
 """
@@ -180,17 +180,21 @@ class TestRedeem:
 
 
 class TestJoinShortLink:
-    """/join/{code} must REDIRECT to the canonical join page, never serve it.
-
-    Serving join.html at /join/<code> made the page's relative asset URLs
-    (join.js etc.) resolve under /join/, where this same route answered them
-    with HTML — a dead page. The redirect is the regression guard.
+    """/join/{code} on the API host must REDIRECT to the invite link on the
+    app's site, never serve a page: this host has no copy of the join page.
     """
 
-    def test_redirects_to_canonical_join_page(self, client, seeded):
+    def test_redirects_to_the_join_link_on_the_apps_site(self, client, seeded):
         r = client.get("/join/ABC12", follow_redirects=False)
         assert r.status_code == 302
-        assert r.headers["location"] == "/landing/join.html?code=ABC12"
+        assert r.headers["location"] == "https://www.breakside.pro/join/ABC12"
+
+    def test_it_is_the_link_the_invite_was_handed_out_with(self, client, seeded):
+        _as(OWNER)
+        made = client.post(f"/api/teams/{seeded['team_id']}/invites",
+                           json={"role": "viewer"}).json()
+        r = client.get(f"/join/{made['code']}", follow_redirects=False)
+        assert r.headers["location"] == made["url"]
 
     def test_asset_like_paths_are_not_answered_with_html(self, client, seeded):
         # join.js / landing.css style requests must not get a document back.
@@ -198,10 +202,11 @@ class TestJoinShortLink:
             r = client.get(path, follow_redirects=False)
             assert r.status_code == 404, path
 
-    def test_canonical_join_page_serves_html(self, client, seeded):
-        r = client.get("/landing/join.html")
-        assert r.status_code == 200
-        assert "You've been invited" in r.text
+    def test_the_join_page_itself_is_on_the_apps_site(self, client, seeded):
+        r = client.get("/landing/join.html?code=ABC12", follow_redirects=False)
+        assert r.status_code == 301
+        assert r.headers["location"] == (
+            "https://www.breakside.pro/landing/join.html?code=ABC12")
 
 
 class TestCodeLength:

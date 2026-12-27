@@ -2,7 +2,8 @@
 Tests for the backend security cluster fixes:
 
 - AUTH_REQUIRED unification (default true) + X-Test-User-Id gating
-- Path-traversal validation (validate_id / safe_static_path / static handlers)
+- Path-traversal validation (validate_id); no file is served from the
+  checkout at all (test_app_redirects.py has the rest of that)
 - /api/proxy-image SSRF guard + auth requirement
 - Player read/list authorization + create-overwrite hole
 - Atomic + locked storage writes; version pruning + collision-free timestamps
@@ -51,21 +52,6 @@ class TestValidation:
         with pytest.raises(HTTPException) as exc:
             validate_id("../secret", "game_id")
         assert exc.value.status_code == 400
-
-    def test_safe_static_path_blocks_escape(self, tmp_path):
-        from validation import safe_static_path
-        base = tmp_path / "base"
-        base.mkdir()
-        (base / "ok.txt").write_text("hi")
-        secret = tmp_path / "secret.txt"
-        secret.write_text("nope")
-        # legit file inside base
-        assert safe_static_path(base, "ok.txt") == (base / "ok.txt").resolve()
-        # escape attempts
-        assert safe_static_path(base, "../secret.txt") is None
-        assert safe_static_path(base, "sub/../../secret.txt") is None
-        # nonexistent
-        assert safe_static_path(base, "missing.txt") is None
 
 
 class TestFileUtils:
@@ -449,16 +435,22 @@ class TestProxyImageSSRF:
         assert r.status_code == 400
 
 
-class TestStaticTraversal:
-    def test_traversal_blocked(self, client, seeded):
-        for path in ["/app/../../config.py",
-                     "/landing/../../config.py"]:
-            r = client.get(path)
-            assert r.status_code == 404, path
+class TestNoFileServing:
+    """The server hands out no file of its checkout, by any spelling of the
+    path. What it answers outside /api/ is in test_app_redirects.py."""
 
-    def test_legit_static_served(self, client, seeded):
-        r = client.get("/version.json")
-        assert r.status_code == 200
+    def test_no_path_reaches_the_server_code(self, client, seeded):
+        for path in ["/app/../../config.py",
+                     "/landing/../../config.py",
+                     "/breakside_server/config.py",
+                     "/config.py"]:
+            r = client.get(path, follow_redirects=False)
+            assert r.status_code in (301, 404), path
+            assert "SUPABASE" not in r.text, path
+
+    def test_an_app_file_is_not_served(self, client, seeded):
+        for path in ["/version.json", "/main.js", "/auth/config.js", "/data/index.json"]:
+            assert client.get(path).status_code == 404, path
 
 
 # =============================================================================

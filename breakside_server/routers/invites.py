@@ -7,6 +7,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException
 
 from ._shared import (
     GAME_RECORDER_ROLES,
+    config,
     create_invite,
     get_current_user,
     get_invite,
@@ -27,6 +28,11 @@ from ._shared import (
 from ._shared import revoke_invite as revoke_invite_storage
 
 router = APIRouter()
+
+
+def invite_url(code: str) -> str:
+    """The link a coach hands out for an invite code."""
+    return f"{config.APP_ORIGIN}/join/{code}"
 
 
 @router.post("/api/teams/{team_id}/invites")
@@ -59,7 +65,7 @@ async def create_team_invite(
 
     return {
         "invite": invite,
-        "url": f"https://www.breakside.pro/join/{invite['code']}",
+        "url": invite_url(invite["code"]),
         "code": invite["code"]
     }
 

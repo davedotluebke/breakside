@@ -2,6 +2,7 @@
 Configuration for the Breakside server.
 """
 import os
+import re
 from typing import Dict
 from pathlib import Path
 
@@ -66,6 +67,35 @@ JWT_EXPIRATION_HOURS = 24 * 7  # 7 days
 
 # CORS
 ALLOWED_ORIGINS = os.getenv("BREAKSIDE_ALLOWED_ORIGINS", "*").split(",")
+
+
+# A scheme, a host name of letters, digits, dots and hyphens, and maybe a port.
+_APP_ORIGIN_RE = re.compile(
+    r"https?://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?")
+
+
+def _app_origin(value: str) -> str:
+    """``scheme://host[:port]`` of the site that serves the app.
+
+    The server sends people there (invite and share links, and whoever asks
+    it for the app itself), so a value it cannot use refuses the start
+    instead of turning into a redirect to somewhere odd.
+    """
+    origin = value.strip().rstrip("/")
+    if not _APP_ORIGIN_RE.fullmatch(origin):
+        raise RuntimeError(
+            "BREAKSIDE_APP_ORIGIN must be the scheme and host of the app's site, "
+            "like https://www.example.org, with nothing after the host"
+        )
+    return origin
+
+
+# Where the app itself is served: a static site of its own, at the root of
+# its origin. Invite and share links are built on it, and the server sends
+# anyone who asks it for the app there (routers/app_redirects.py). A local
+# backend that should point at a local frontend sets it, for example
+# BREAKSIDE_APP_ORIGIN=http://localhost:3000.
+APP_ORIGIN = _app_origin(os.getenv("BREAKSIDE_APP_ORIGIN", "https://www.breakside.pro"))
 
 # Git versioning (optional)
 ENABLE_GIT_VERSIONING = os.getenv("BREAKSIDE_ENABLE_GIT_VERSIONING", "false").lower() == "true"
