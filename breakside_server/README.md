@@ -78,7 +78,7 @@ healthy on an empty dataset.
 - `GET /api/teams`, `GET /api/players` - List all
 
 ### Utilities
-- `GET /health` - Health check
+- `GET /health` - Health check. 200 while the server is up; 503 when its configuration lets it verify no sign-in token at all (ARCHITECTURE.md § Token verification)
 - `POST /api/index/rebuild` - Rebuild search index
 
 ## Testing

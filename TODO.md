@@ -1972,8 +1972,9 @@ Higher-leverage interventions, in roughly priority order:
 # ...or disable auth explicitly:
 cd breakside_server && BREAKSIDE_AUTH_REQUIRED=false python3 main.py
 
-# Test with auth enabled
-BREAKSIDE_AUTH_REQUIRED=true SUPABASE_JWT_SECRET=your-secret python3 main.py
+# Test with auth enabled (the secret must be the real one, at least 32
+# bytes; anything shorter refuses the start. ARCHITECTURE.md § Token verification)
+BREAKSIDE_AUTH_REQUIRED=true SUPABASE_JWT_SECRET=<the-project's-jwt-secret> python3 main.py
 
 # Run auth tests
 pytest test_auth.py -v
