@@ -17,7 +17,8 @@
  *   - the landing, join, docs and privacy pages load with nothing refused;
  *   - short links still land where they should;
  *   - with the service worker in control, another origin's stylesheet and
- *     script still load (the worker leaves them to the browser).
+ *     script still load (the worker leaves them to the browser);
+ *   - on the staging host, the page is marked as staging before it is drawn.
  *
  * The only changes made to the policy are the ones a local run needs and a
  * live site does not: the test backend is added as a place to connect to,
@@ -539,5 +540,63 @@ test.describe('the site under its content security policy, enforced', () => {
       }).catch(() => {});
       await outside.close();
     }
+  });
+});
+
+test.describe('the staging site, under the same policy', () => {
+  // The page below is served as if from the staging host. No worker may be
+  // registered from it: a worker's own requests are not answered by this
+  // test, and nothing here is to reach the real site.
+  test.use({ serviceWorkers: 'block' });
+
+  test('the page is marked as staging before it is drawn', async ({ page, site, refused }) => {
+    const STAGING = 'http://staging.breakside.pro';
+    // Every outside host is refused, the staging host included...
+    await page.route(url => !['localhost', '127.0.0.1'].includes(url.hostname), route => route.abort());
+    // ...except that its plain-http address is answered by the local server.
+    await page.route(`${STAGING}/**`, async (route) => {
+      const asked = new URL(route.request().url());
+      const response = await route.fetch({ url: `${site.url}${asked.pathname}${asked.search}` });
+      await route.fulfill({ response });
+    });
+
+    // The state of the page right after the parser added the splash and
+    // every observer had its say: before the splash is first painted, and
+    // long before any module runs.
+    let report: (state: unknown) => void = () => {};
+    const atSplash = new Promise<unknown>((resolve) => { report = resolve; });
+    await page.exposeFunction('__atSplash', (state: unknown) => report(state));
+    await page.addInitScript(() => {
+      new MutationObserver((records, observer) => {
+        if (!document.getElementById('splashScreen')) return;
+        observer.disconnect();
+        queueMicrotask(() => {
+          const href = (selector: string) => document.head.querySelector(selector)?.getAttribute('href');
+          (window as any).__atSplash({
+            host: location.hostname,
+            isStaging: (window as any)._isStaging,
+            bodyClass: document.body.className,
+            title: document.title,
+            homeScreenName: document.getElementById('appTitle')?.getAttribute('content'),
+            manifest: href('link[rel="manifest"]'),
+            firstIcon: href('link[rel="icon"]'),
+            touchIcon: href('link[rel="apple-touch-icon"]'),
+          });
+        });
+      }).observe(document, { childList: true, subtree: true });
+    });
+
+    await page.goto(`${STAGING}/`);
+    expect(await atSplash).toEqual({
+      host: 'staging.breakside.pro',
+      isStaging: true,
+      bodyClass: 'staging',
+      title: 'Breakside STG',
+      homeScreenName: 'Breakside STG',
+      manifest: 'manifest-staging.json',
+      firstIcon: 'images/staging/favicon.ico',
+      touchIcon: 'images/staging/favicon-192x192.png',
+    });
+    expect(refused).toEqual([]);
   });
 });
