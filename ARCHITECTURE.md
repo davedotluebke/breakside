@@ -1297,6 +1297,11 @@ breakside_server/
 │   └── {player_id}.json
 ├── users/
 │   └── {user_id}.json        # User profile (synced from Supabase)
+├── memberships/              # Team memberships and their index
+├── invites/                  # Invite codes
+├── events/
+│   └── {event_id}.json       # Tournament events
+├── shares/                   # Share links
 ├── mail/
 │   ├── _slugs.json           # slug → teamId (routes inbound list mail)
 │   └── {team_id}/
@@ -1304,8 +1309,10 @@ breakside_server/
 │       ├── log/{YYYY-MM}.jsonl
 │       ├── delivery/{YYYY-MM}.jsonl   # per-recipient delivery facts, kept ~3 months
 │       └── quarantine/{id}.json + {id}.eml
-├── memberships.json          # Team membership index
-└── index.json                # Cross-entity index
+├── index.json                # Cross-entity index
+├── erased.json               # Erased player and team IDs, as digests (§ Erasure)
+├── deleted-accounts.json     # Accounts deleted in the last eight days, as digests (§ Erasure)
+└── signing-keys.json         # Last key set that loaded, public keys only (§ Token verification)
 ```
 
 **Ops rule: never run servers or scripts that touch `/var/lib/breakside/data`
@@ -1333,9 +1340,12 @@ below).
 - `DELETE /api/games/{game_id}` - Delete game
 
 #### Teams
-- `POST /api/teams/{team_id}/sync` - Sync team data
-- `GET /api/teams/{team_id}` - Get team
-- `GET /api/teams` - List all teams
+- `POST /api/teams` - Create a team, or update one by ID (the roster is admitted entry by entry: § Player records and rosters)
+- `GET /api/teams/{team_id}`, `PUT /api/teams/{team_id}` - Get / update a team
+- `GET /api/teams` - List the caller's teams
+- `DELETE /api/teams/{team_id}` - Delete a team that has nothing but members; `409` for one with games, events, share links or email lists (§ Erasure)
+- `GET /api/teams/{team_id}/erase-preview`, `POST /api/teams/{team_id}/erase` - What erasing the team would remove / erase it (§ Erasure)
+- `GET /api/teams/{team_id}/players`, `/games`, `/active-game` - The team's players, games, and the game being scored now
 - `GET /api/teams/{team_id}/events` - List a team's tournament events
 
 #### Events
@@ -1345,13 +1355,16 @@ below).
 - `DELETE /api/events/{event_id}` - Delete an event (games become standalone)
 
 #### Players
-- `POST /api/players/{player_id}/sync` - Sync player data
-- `GET /api/players/{player_id}` - Get player
-- `GET /api/players` - List all players
+- `POST /api/players` - Create a player, or update one by ID
+- `GET /api/players/{player_id}`, `PUT`, `DELETE` - Get / update / delete one record (delete only unlinks: § Erasure)
+- `GET /api/players` - List the players of the caller's teams
+- `GET /api/players/{player_id}/games`, `/teams` - Where the player appears, among the caller's own teams
+- `GET /api/players/{player_id}/erase-preview`, `POST /api/players/{player_id}/erase` - What erasing the player would rewrite / erase them (§ Erasure)
 
-#### Index
+#### Index and administration (server admins)
 - `POST /api/index/rebuild` - Rebuild cross-entity index
-- `GET /api/index` - Get current index
+- `GET /api/index/status` - Index status
+- `POST /api/erased/clear` - Take one player or team ID off the list of erased IDs (§ Erasure)
 
 #### Versions
 - `GET /api/games/{game_id}/versions` - List all versions
@@ -1364,6 +1377,7 @@ below).
 #### Authentication
 - `GET /api/auth/me` - Get current user profile (requires auth)
 - `PATCH /api/auth/me` - Update current user profile
+- `GET /api/auth/me/delete-preview`, `DELETE /api/auth/me` - What deleting the account would remove / delete it (§ Erasure)
 - `GET /api/auth/teams` - List teams user has access to
 
 #### Memberships
@@ -1567,7 +1581,7 @@ Events carry an ordered, free-form **phases** list, and each game carries an opt
 
 - **Retroactive & backwards-compatible.** Both fields default to `[]` / `null`. Games predating the feature read back as `phase: null` ("Unassigned"); events without phases behave exactly as before. The schema-loose JSON storage round-trips both with no migration.
 - **Phase writes are metadata-only.** The per-game phase picker calls `PATCH /api/games/{id}/phase` rather than a full game sync, so labeling doesn't spawn a version backup of the whole game.
-- **`gameIds` belongs to the server.** Every game sync adds the game to its event's list (`add_game_to_event`), and `DELETE /api/games/{id}` takes it out (`remove_game_from_event`). `PUT /api/events/{id}` replaces the rest of the event but keeps the stored `gameIds` (`server_fields` in `storage/entity_store.py`), because the Event Settings dialog, the event roster save and a mid-game player add all send a whole event copied from an earlier fetch: a copy older than a delete would restore the deleted game, and one older than a new game's first sync would drop it. Clients never write the list.
+- **`gameIds` belongs to the server.** A new event starts with an empty list, whatever the request holds. Every game sync adds the game to the list of the event it names (`add_game_to_event`), provided that event belongs to the game's own team; a game that names another team's event is stored as sent and joins nothing. `DELETE /api/games/{id}` takes it out (`remove_game_from_event`). The list has an end, 200 games (`MAX_EVENT_GAMES`, far above any tournament or season of scrimmages): a game past it is stored and still carries its `eventId`, but is not on the list, so the event's share link does not show it. `PUT /api/events/{id}` replaces the rest of the event but keeps the stored `gameIds` (`server_fields` in `storage/entity_store.py`), because the Event Settings dialog, the event roster save and a mid-game player add all send a whole event copied from an earlier fetch: a copy older than a delete would restore the deleted game, and one older than a new game's first sync would drop it. Clients never write the list.
 - **Stats are phase-aware.** `getEventPlayerStats`, `getEventRecord`, and `getEventTeamStats` take an optional `{ phase }` filter to scope aggregation to one phase ("Day 1 holds", "bracket-only hockey assists").
 - **Editing the event roster during an event.** An event game's Line tab offers `getActiveRoster()` (`store/storage.js`), which reads `currentEvent.roster` live, so the roster a game fields is whatever copy of the event this device holds in `currentEvent`; the game's `rosterSnapshot` is a record, not the source. Three rules keep that copy honest, each a lesson from the first tournament weekend, when players re-checked on Day 2 never appeared on the Line tab. (1) **Events are edited and seeded from the stored copy, never the team list's.** The list hands every card button the event from its last draw, up to a refresh interval behind an edit made on the Event Roster screen or on another device; New Event Game, the Event Roster screen and the Event Settings dialog all start from `getEventFromCloud` (`store/sync.js`), falling back to the list's copy offline. The settings dialog matters as much as the rest: its save sends the whole event back, roster included, so a stale copy there put the old roster back. The roster save itself returns through `showSelectTeamScreen()` so the list is redrawn before the next tap. (2) **Game entry refetches the event every time, and the ping reports when it moves** (`refreshCurrentEvent`, `game/gameScreenSync.js`). The entry refetch is no longer only for a missing or other event's `currentEvent`; and `POST /api/games/{id}/ping` carries `eventStamp` (the stored event's mtime, beside `gameStamp`), so the first ping after any PUT has every coach in the game refetch the event, redraw the Line tab when the roster differs (`eventRosterDiffers`, `utils/gameRoster.js`) and see a toast naming who was added or removed (`describeEventRosterChange`). An edit still on the sync queue (saved offline) is left alone since the stored copy predates it. The baseline is the first ping after entry, so an edit that lands between the entry refetch and that ping is not noticed until the next move of the stamp (seconds; the entry refetch covers everything before it). The auth dependency leaves the parsed game on `request.state.game`, so the ping reads `eventId` without a second parse. (3) **The in-game menu's Event Roster + Stats** (an event game, coaches only; `openEventRosterFromGame`, `game/gameScreenEvents.js`) opens the same screen over the live game, `showEventRosterUI(event, { returnTo: 'gameScreen' })`: Back returns without saving, Save persists (`persistEventRoster` pushes the result into `currentEvent` synchronously), then `applyEventRosterToLiveGame` grows the game's snapshot with anyone now on the roster (`mergeRosterSnapshot`, `store/models.js` — additive, so a player taken off stays listed in Review, with a fresh `capturedAt` so `_adopt_newer_squad` keeps the grown snapshot whoever syncs it) and prunes the planned lines of anyone taken off (`pruneLinesToSquad`); a point already on the field keeps its line. A save the server cannot be reached for is kept on this device and queued (`syncEventToCloud`), with a toast, because a sideline has no reliable signal. The injury-sub and Correct Lineup dialogs offer the whole team roster regardless (`substitutableRoster`), which is why Correct Lineup was the workaround. Review and the per-game export list the snapshot plus anyone with stats the snapshot lacks (`summaryRosterPlayers`, `utils/gameRoster.js`): a game started from a stale copy before 2.13.0 never grew its snapshot, and listing only the snapshot hid such a player's whole game; the same rule covers a mid-game team add and a Correct Lineup name in any game.
 
@@ -2405,6 +2419,59 @@ This protocol also handles connectivity loss—any Coach can take over after the
 }
 ```
 
+### Player records and rosters
+
+A player record belongs to nobody in particular: it is a file of its own, and teams list players by ID. What decides who may read and change one is the rosters.
+
+- **Reading and editing.** The members of a team that lists a player may read the record; its coaches may change or delete it (`assert_player_edit_access` in `auth/dependencies.py`). A record on no roster is its creator's (`createdBy`), which is what keeps the offline flow working: the app creates a player, syncs it, and only then syncs the team. An update never changes `createdBy`. Admins always pass.
+- **A roster entry is a grant**, so a team write does not store `playerIds` as sent (`admit_roster_entries`). An entry is kept when the stored roster already has it; when the player has a record that the caller may already edit; or when the player has no record yet, because the app's queue can deliver the team before the player. That last kind grants nothing while there is no record, and is taken away again when somebody who does not coach the team creates one (`release_roster_entries`). Any other entry is dropped and the rest of the write is stored: failing the request would lose a coach's legitimate changes over one stale entry. Erased players are stripped the same way (§ Erasure).
+- The player upsert links a player only to a team the caller coaches, and `GET /api/players/{id}/teams` answers with the caller's own teams, not every team that lists the player.
+
+### Erasure
+
+*Deleting* unlinks: `DELETE /api/players/{id}` removes one file and leaves the player in every game that mentions them. *Erasing* removes the person, and is a separate pair of routes for a player, a team and an account, each with a preview that runs the same traversal with writes off (`storage/erasure.py`, `account_deletion.py`). There is no undo.
+
+**What an erased player becomes.** Entity IDs are built from names (§ Entity IDs), so the ID has to go as well as the name. Each erasure mints a random stand-in (`Removed-3f9a1c02`, display name `Removed Player`), one per erasure so that two erased players never merge into one row of old statistics, and rewrites every reference to it:
+
+| Where | What is rewritten |
+|---|---|
+| Games | `current.json`, every version backup and every conflict copy: roster snapshots, lines, events, and the lineup lists a substitution keeps |
+| Sentences in a game | The note kept for each substitution and lineup correction: the player's name is replaced as a whole word. A first name that a teammate still in the game shares is left alone |
+| Teams | Roster entries and saved lines |
+| Tournament events | Roster entries, pickup players, the settings filed under the player's ID, and the lists that refer to players |
+| Email lists | The player's contacts and event-list entries, held mail, log lines and delivery records; in what remains, the player's name in subjects and in the notes of contacts that stay |
+| The record | Deleted last, so that an erasure interrupted half way can be run again |
+
+A deployment that keeps its games under version control loses that history for the games an erasure rewrote; the receipt says so. The receipt also says what free text can still hold (only names spelled as the record spells them are found).
+
+**Who may erase a player.** Erasing rewrites every team's documents that mention the player, so it is settled against the documents and not the roster alone:
+
+- A player **with a record**: the caller must coach every team that holds the player, on a roster, in a game, in an event or on an email list, or be an admin. Otherwise `409` with the number of other teams, and nothing is changed.
+- A player **without one** (a pickup player, or a player whose record was deleted): erased from the documents of the caller's own teams and nobody else's; `404` when those hold nothing under the ID.
+- Asking again is answered with zero counts for whoever did it and for the coaches of the teams it reached. To anyone else an erased ID is not found.
+
+**The list of erased IDs** (`erased.json`, `storage/tombstones.py`) is what makes an erasure last. The app is offline-first and re-sends whole documents, so a device that has not synced since would otherwise put the player straight back. With the list, a player write under an erased ID is refused, and team, game and event writes have erased players taken out before they are stored (`strip_erased_from_team`, `scrub_erased_from_game`, `strip_erased_from_event`); the email-list routes refuse to link one. An entry holds digests, never the ID or the name, and belongs to the teams the erasure reached:
+
+- The ID can never be given to a new record by anyone. Inside a team's or a game's document it is recognised only for the teams the erasure reached; another team that sends the same ID gets its document stored as sent.
+- A display name is remembered per team and matched only in that team's documents, and never against a value that sits where an ID belongs. Two teams each have a "Sam".
+- Each entry records who asked and when, and is written before any file is rewritten. A list that cannot be read is set aside, not replaced.
+- `POST /api/erased/clear` (admins) takes an ID off the list, for an erasure made by mistake. It gives nothing back; it only lets the ID exist again.
+
+**Teams.** `POST /api/teams/{id}/erase` removes the team record with everything stored under its ID (memberships, invites, games, tournament events, share links, email lists) and, when asked to, the players it leaves on no team. A player another team still holds in a game, an event or an email list is kept. `DELETE /api/teams/{id}` is the small case only: a team with nothing but members goes with its memberships and invites, and one with content answers `409`.
+
+All of that data is keyed to the team's ID, and it can outlive the record (an older delete, an interrupted erase). **An ID with data still stored under it belongs to the coaches whose memberships of it are still there** (`team_dependants`, `may_claim_team_id`): creating a team under such an ID works for one of them or an admin and is `409` for anyone else, and the erase routes work on it for the same people. An ID with nothing stored under it is free. Whoever erased a team is answered when they ask again; everyone else gets the same `403` whatever the state of the ID.
+
+**Accounts.** `DELETE /api/auth/me` deletes the caller's own account and nothing in the request can name another. The sign-in identity at Supabase goes first, and a failure there stops everything before a local file is touched. Then:
+
+- A team whose only member was this account is erased exactly as above, including what is left under an ID whose record is already gone. The request must confirm it (`confirm_erase_teams`), and the preview names those teams. A team where the account is the last coach but others still belong must be handed over first (`409`).
+- A team that carries on is changed in one way only: the account's ID is taken out of its records.
+- Player records the account created that no team holds are erased with it.
+- Erasures the account asked for stay on the list without naming it.
+- The access token already in the browser stays validly signed until it expires, so the account goes on a second list, `deleted-accounts.json` (`storage/deleted_accounts.py`: a salted digest and an end date, eight days, longer than any token can live). A verified token of a listed account is a `401`, on every route, so it can neither read anything nor write the user record back.
+- If a step fails after the identity is gone, the person cannot sign in to try again. The log then carries a line beginning `ACCOUNT DELETION INCOMPLETE`, and `account_deletion.delete_local_data(user_id, confirm_erase_teams=True)` finishes the job; it is safe to run twice.
+
+The previews and the erasures read every stored game, so they run off the event loop.
+
 ### Game Controller State
 
 Per-game controller state (in-memory, managed by `controller_storage.py`):
@@ -2686,9 +2753,9 @@ What the public endpoints answer, for an event hash:
 
 | Endpoint | Payload |
 |----------|---------|
-| `GET /api/share/{hash}` | `event` (allowlist `_PUBLIC_TOURNAMENT_FIELDS`: name, phases, status — never the roster, defaults or ids), `games` (one card per listed game: id, phase, both team names, score, start/end timestamps, that game's change stamp as `version`, `updatedAt`; chronological), `version`, `viewerStatsLevel`, `shareInfo` |
-| `GET /api/share/{hash}/poll` | `version` only: a hash over the event file's mtime and every card's (id, stamp), so it moves when the event is renamed, any game changes, or a game joins or leaves the event |
-| `GET /api/share/{hash}/games/{game_id}` (+ `/poll`) | exactly what a game share serves — `_public_game_view`, same allowlist — but only for a game the event lists **now** (`_shared_event_game_or_raise`): a game added later is reachable without a new link, a game removed from the event is 404 through it, and a single-game hash answers 404 here. A card carries the game's id because it is the fetch key; the id is `{date}_{team}_vs_{opponent}_{hash}`, nothing the card doesn't already say |
+| `GET /api/share/{hash}` | `event` (allowlist `_PUBLIC_TOURNAMENT_FIELDS`: name, phases, status — never the roster, defaults or ids), `games` (one card per listed game that is stored and belongs to the event's team: id, phase, both team names, score, start/end timestamps, that game's change stamp as `version`, `updatedAt`; chronological), `version`, `viewerStatsLevel`, `shareInfo` |
+| `GET /api/share/{hash}/poll` | `version` only: a hash over the event file's mtime and the (id, stamp) of every listed game that is stored, so it moves when the event is renamed, any game changes, or a game joins or leaves the event. It is built from one `stat` per game and opens none |
+| `GET /api/share/{hash}/games/{game_id}` (+ `/poll`) | exactly what a game share serves — `_public_game_view`, same allowlist — but only for a game the event lists **now** and that belongs to the event's team (`_shared_event_game_or_raise`): a game added later is reachable without a new link; a game removed from the event, one that is not stored and one of another team are the same 404 through it; and a single-game hash answers 404 here. A card carries the game's id because it is the fetch key; the id is `{date}_{team}_vs_{opponent}_{hash}`, nothing the card doesn't already say |
 
 The guest (`teams/shareGuest.js`) sees `event` in the payload and lands on
 `#shareEventScreen` (`teams/shareEventScreen.js`): the record, the games by
@@ -2702,6 +2769,14 @@ scope menu (all games / phase / game) and the export's per-game sheets
 work. The per-game stamps on the cards are what make polling cheap: when
 the event stamp moves, `diffEventGames` refetches only the games whose
 stamp changed and drops the ones no longer listed.
+
+The server keeps the same economy on its side. Which games a link shows is
+decided on every read (listed, stored, and of the event's team), but a
+game's card is remembered with the stamp of the game it was built from
+(`_card_cache` in `routers/shares.py`, bounded, in memory), so the full
+view opens a game again only after a sync moved its stamp, and the polls
+open no game at all. A guest's page polls every few seconds, so a poll
+has to cost a `stat` per game and not a parse.
 
 Tapping a game shows it on the Review screen exactly as a game share
 would, with a back button to the event (`#shareEventBackBtn`; the usual
