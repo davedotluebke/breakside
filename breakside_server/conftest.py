@@ -19,8 +19,9 @@ def no_supabase_network(monkeypatch):
     keys from it (``auth/signing_keys.py``), and a developer's shell may well
     export the real one. So every test starts with no project URL, with
     nothing in the key module's memory, and with a transport that refuses to
-    open a connection. Tests of the key set put a fake endpoint in its place
-    (``test_signing_keys.py``).
+    open a connection, and with no place for the copy of the key set that the
+    server keeps on disk. Tests of the key set put a fake endpoint in its
+    place and name a file of their own (``test_signing_keys.py``).
     """
     import httpx
 
@@ -36,6 +37,9 @@ def no_supabase_network(monkeypatch):
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.setattr(config, "SUPABASE_URL", "")
     monkeypatch.setattr(signing_keys, "_transport", NoNetwork())
+    # The key set is also kept as a file in the data directory. No test
+    # writes or reads one unless it names a place for it itself.
+    monkeypatch.setattr(signing_keys, "_saved_file", lambda: None, raising=False)
     signing_keys.reset()
     yield
     signing_keys.reset()

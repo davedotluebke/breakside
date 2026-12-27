@@ -979,15 +979,15 @@ class TestTheTokenAfterwards:
             response = client.get(path, headers=_bearer(OUTSIDER))
             assert response.status_code == 401, (path, response.text)
 
-    def test_a_route_that_also_serves_the_signed_out_gives_it_nothing(
+    def test_a_route_that_also_serves_the_signed_out_refuses_it_too(
         self, client, seeded, monkeypatch, no_supabase_calls
     ):
         self._delete_with_token(client, monkeypatch, user=VIEWER)
 
-        response = client.get("/api/teams", headers=_bearer(VIEWER))
-
-        assert "Shared Team" not in response.text
-        assert response.json().get("teams", []) == []
+        for path in ("/api/teams", "/api/games", "/api/players"):
+            response = client.get(path, headers=_bearer(VIEWER))
+            assert response.status_code == 401, (path, response.text)
+            assert "Shared Team" not in response.text
 
     def test_it_cannot_bring_the_user_record_back(
         self, client, seeded, monkeypatch, no_supabase_calls

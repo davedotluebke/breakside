@@ -35,6 +35,7 @@ from auth import jwt_validation, signing_keys
 PROJECT_URL = "https://project.example.test"
 KEYS_ADDRESS = PROJECT_URL + "/auth/v1/.well-known/jwks.json"
 REAL_FETCH = signing_keys._fetch  # the ``published`` fixture puts a fake in its place
+REAL_SAVED_FILE = getattr(signing_keys, "_saved_file", None)  # conftest puts "no copy" in its place
 SHARED_SECRET = "shared-secret-for-tests-" + "0123456789abcdef"  # 40 bytes, not a real one
 
 EC_KEY = ec.generate_private_key(ec.SECP256R1())
@@ -501,6 +502,58 @@ class TestPublicKeyTokens:
         error = rejected(signed(EC_KEY, "ec-1"))
         assert error.status_code == 401
         assert published.fetches == 0
+
+
+class TestClockDifference:
+    """Two machines never agree to the second. A token stamped a few seconds
+    ahead of this server's clock is a good token; one stamped minutes ahead is
+    not, and neither is one that ran out a minute ago. Both kinds of token
+    are checked the same way."""
+
+    @pytest.fixture(params=["public key", "shared secret"])
+    def minted(self, request, monkeypatch):
+        if request.param == "shared secret":
+            monkeypatch.setenv("SUPABASE_JWT_SECRET", SHARED_SECRET)
+            return shared_secret_token
+        return lambda **overrides: signed(EC_KEY, "ec-1", **overrides)
+
+    def test_stamped_a_few_seconds_ahead_of_this_clock(self, minted):
+        ahead = int(time.time()) + 10
+        assert verify(minted(iat=ahead, nbf=ahead, user_id="ahead"))["id"] == "ahead"
+
+    def test_stamped_minutes_ahead(self, minted):
+        ahead = int(time.time()) + 300
+        assert rejected(minted(iat=ahead)).status_code == 401
+        assert rejected(minted(nbf=ahead)).status_code == 401
+
+    def test_run_out_a_few_seconds_ago(self, minted):
+        just_now = int(time.time()) - 10
+        assert verify(minted(exp=just_now, user_id="just-now"))["id"] == "just-now"
+
+    def test_run_out_a_minute_ago(self, minted):
+        error = rejected(minted(exp=int(time.time()) - 90))
+        assert error.status_code == 401
+        assert "expired" in error.detail.lower()
+
+    def test_the_allowance_is_seconds_not_minutes(self):
+        assert 0 < jwt_validation.CLOCK_LEEWAY_SECONDS <= 60
+
+
+class TestSharedSecretTokens:
+    @pytest.fixture(autouse=True)
+    def with_the_secret(self, monkeypatch):
+        monkeypatch.setenv("SUPABASE_JWT_SECRET", SHARED_SECRET)
+
+    def test_one_with_an_expiry_is_accepted(self):
+        assert verify(shared_secret_token(user_id="old-kind"))["id"] == "old-kind"
+
+    def test_one_that_never_expires_is_refused(self):
+        """Supabase never issues one. A token without an end would be good
+        for as long as the secret is, whatever happens to the session."""
+        assert rejected(shared_secret_token(exp=None)).status_code == 401
+
+    def test_an_expiry_that_is_not_a_number_is_refused(self):
+        assert rejected(shared_secret_token(exp="never")).status_code == 401
 
 
 class TestATokenCannotChooseItsCheck:
@@ -1308,6 +1361,446 @@ class TestFetchingTheDocument:
         assert asyncio.run(signing_keys.refresh()) is False
 
 
+class TestOneClientForEveryFetch:
+    """Building an HTTP client sets up TLS, which is the slow part of a
+    fetch and happens on the event loop. One client serves every fetch."""
+
+    @pytest.fixture(autouse=True)
+    def real_fetch(self, monkeypatch, published):
+        monkeypatch.setattr(signing_keys, "_fetch", REAL_FETCH)
+
+    @pytest.fixture
+    def built(self, monkeypatch):
+        """Every HTTP client that gets built, with the arguments it got."""
+        import httpx
+
+        made = []
+        real_init = httpx.AsyncClient.__init__
+
+        def counting(client, *args, **kwargs):
+            made.append((client, kwargs))
+            real_init(client, *args, **kwargs)
+
+        monkeypatch.setattr(httpx.AsyncClient, "__init__", counting)
+        return made
+
+    def _serving(self, monkeypatch, *statuses):
+        """A stand-in for the network that answers with the key set; the
+        statuses, if given, are used up first. Returns the requests seen."""
+        import httpx
+
+        seen = []
+        left = list(statuses)
+        document = json.dumps({"keys": [public_jwk(EC_KEY, "ec-1")]}).encode()
+
+        def answering(request):
+            seen.append(request)
+            return httpx.Response(left.pop(0) if left else 200, content=body(document))
+
+        monkeypatch.setattr(signing_keys, "_transport", httpx.MockTransport(answering))
+        return seen
+
+    def test_two_fetches_share_one_client(self, monkeypatch, clock, built):
+        seen = self._serving(monkeypatch)
+
+        async def twice():
+            first = await signing_keys.refresh()
+            clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+            return first, await signing_keys.refresh()
+
+        assert asyncio.run(twice()) == (True, True)
+        assert len(seen) == 2
+        assert len(built) == 1
+
+    def test_a_fetch_that_failed_leaves_the_client_in_use(self, monkeypatch, clock, built):
+        seen = self._serving(monkeypatch, 503)
+
+        async def fail_then_work():
+            first = await signing_keys.refresh()
+            clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+            return first, await signing_keys.refresh()
+
+        assert asyncio.run(fail_then_work()) == (False, True)
+        assert len(seen) == 2
+        assert len(built) == 1
+
+    def test_a_fetch_that_broke_gets_a_new_client_next_time(self, monkeypatch, clock, built):
+        """A connection that failed leaves the client in a state nobody
+        vouches for. It is closed, and the next fetch starts clean."""
+        import httpx
+
+        calls = []
+        document = json.dumps({"keys": [public_jwk(EC_KEY, "ec-1")]}).encode()
+
+        def answering(request):
+            calls.append(request)
+            if len(calls) == 1:
+                raise httpx.ConnectError("connection refused")
+            return httpx.Response(200, content=body(document))
+
+        monkeypatch.setattr(signing_keys, "_transport", httpx.MockTransport(answering))
+
+        async def fail_then_work():
+            first = await signing_keys.refresh()
+            clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+            second = await signing_keys.refresh()
+            await asyncio.sleep(0)  # let the first client finish closing
+            return first, second
+
+        assert asyncio.run(fail_then_work()) == (False, True)
+        assert len(built) == 2
+        assert built[0][0].is_closed
+
+    def test_a_fetch_that_ran_out_of_time_gets_a_new_client_next_time(
+        self, monkeypatch, clock, built
+    ):
+        import httpx
+
+        calls = []
+        document = json.dumps({"keys": [public_jwk(EC_KEY, "ec-1")]}).encode()
+
+        async def answering(request):
+            calls.append(request)
+            if len(calls) == 1:
+                await asyncio.sleep(30)
+            return httpx.Response(200, content=body(document))
+
+        monkeypatch.setattr(signing_keys, "_transport", httpx.MockTransport(answering))
+        monkeypatch.setattr(signing_keys, "FETCH_DEADLINE_SECONDS", 0.05)
+
+        async def stall_then_work():
+            first = await signing_keys.refresh()
+            clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+            return first, await signing_keys.refresh()
+
+        assert asyncio.run(stall_then_work()) == (False, True)
+        assert len(built) == 2
+        assert built[0][0].is_closed
+
+    def test_it_keeps_no_connection_open_between_fetches(self, monkeypatch, built):
+        """Ten minutes pass between two fetches. A connection kept that long
+        is one the other end has closed by then."""
+        self._serving(monkeypatch)
+        assert asyncio.run(signing_keys.refresh()) is True
+        (_, kwargs), = built
+        assert kwargs["limits"].max_keepalive_connections == 0
+        assert kwargs["follow_redirects"] is False
+
+    def test_shutdown_closes_it(self, monkeypatch, built):
+        self._serving(monkeypatch)
+
+        async def run():
+            await signing_keys.refresh()
+            await signing_keys.shutdown()
+
+        asyncio.run(run())
+        (client, _), = built
+        assert client.is_closed
+
+    def test_another_event_loop_gets_a_client_of_its_own(self, monkeypatch, clock, built):
+        """The test client runs every request on a new event loop, and a
+        client must not be carried from one loop to the next."""
+        seen = self._serving(monkeypatch)
+        assert asyncio.run(signing_keys.refresh()) is True
+        clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+        assert asyncio.run(signing_keys.refresh()) is True
+        assert len(seen) == 2
+        assert len(built) == 2
+
+    def test_a_changed_stand_in_is_not_answered_by_the_old_client(self, monkeypatch, clock):
+        first = self._serving(monkeypatch)
+
+        async def run():
+            await signing_keys.refresh()
+            second = self._serving(monkeypatch)
+            clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+            await signing_keys.refresh()
+            return second
+
+        second = asyncio.run(run())
+        assert (len(first), len(second)) == (1, 1)
+
+
+class TestTheSavedCopy:
+    """The key set lives in memory, so a restart begins with none. If the
+    project's key address cannot be reached just then, nobody who is signed
+    in could be verified until it is back. A copy of the last set that loaded
+    is kept on disk for exactly that case, and for no other."""
+
+    @pytest.fixture(autouse=True)
+    def copy_file(self, tmp_path, monkeypatch):
+        path = tmp_path / "signing-keys.json"
+        monkeypatch.setattr(signing_keys, "_saved_file", lambda: path)
+        return path
+
+    def restart(self):
+        """What a restart does to the key set: memory is empty again."""
+        signing_keys.reset()
+
+    def down(self, published):
+        published.error = OSError("network is unreachable")
+
+    def write(self, copy_file, *jwks, **overrides):
+        document = {"version": 1, "source": KEYS_ADDRESS, "savedAt": time.time(),
+                    "keys": list(jwks)}
+        document.update(overrides)
+        copy_file.write_text(json.dumps(document))
+
+    def kids(self, copy_file):
+        return [key["kid"] for key in json.loads(copy_file.read_text())["keys"]]
+
+    # ---- writing it --------------------------------------------------------
+
+    def test_a_set_that_loads_is_written_down(self, copy_file):
+        verify(signed(EC_KEY, "ec-1"))
+        saved = json.loads(copy_file.read_text())
+        assert self.kids(copy_file) == ["ec-1"]
+        assert saved["source"] == KEYS_ADDRESS
+        assert abs(saved["savedAt"] - time.time()) < 60
+
+    def test_it_holds_public_keys_and_nothing_else(self, published, copy_file):
+        published.publish(public_jwk(EC_KEY, "ec-1", somethingElse="x"),
+                          public_jwk(RSA_KEY, "rsa-1"))
+        verify(signed(EC_KEY, "ec-1"))
+        ec_key, rsa_key = json.loads(copy_file.read_text())["keys"]
+        assert set(ec_key) == {"kid", "alg", "kty", "crv", "x", "y"}
+        assert set(rsa_key) == {"kid", "alg", "kty", "n", "e"}
+        assert (ec_key["alg"], rsa_key["alg"]) == ("ES256", "RS256")
+
+    def test_it_is_not_rewritten_by_every_fetch(self, published, clock, copy_file, monkeypatch):
+        wall = Clock()
+        wall.now = time.time()
+        monkeypatch.setattr(signing_keys, "_wall_clock", wall)
+        verify(signed(EC_KEY, "ec-1"))
+        first = copy_file.read_text()
+
+        for _ in range(3):  # the same keys, a few minutes apart
+            clock.advance(signing_keys.REFRESH_AFTER_SECONDS)
+            wall.advance(signing_keys.REFRESH_AFTER_SECONDS)
+            assert asyncio.run(signing_keys.refresh()) is True
+        assert copy_file.read_text() == first
+
+        wall.advance(signing_keys.SAVED_COPY_RESTAMP_SECONDS)
+        clock.advance(signing_keys.REFRESH_AFTER_SECONDS)
+        assert asyncio.run(signing_keys.refresh()) is True
+        again = json.loads(copy_file.read_text())
+        assert again["savedAt"] > json.loads(first)["savedAt"]
+        assert self.kids(copy_file) == ["ec-1"]
+
+    def test_a_changed_set_is_written_at_once(self, published, clock, copy_file):
+        verify(signed(EC_KEY, "ec-1"))
+        published.publish(public_jwk(EC_KEY, "ec-1"), public_jwk(OTHER_EC_KEY, "ec-2"))
+        clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+        assert asyncio.run(signing_keys.refresh()) is True
+        assert self.kids(copy_file) == ["ec-1", "ec-2"]
+
+    def test_a_project_that_stops_publishing_keys_empties_it(self, published, clock, copy_file):
+        verify(signed(EC_KEY, "ec-1"))
+        published.publish()
+        clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+        assert asyncio.run(signing_keys.refresh()) is True
+        assert self.kids(copy_file) == []
+
+        self.restart()
+        self.down(published)
+        assert rejected(signed(EC_KEY, "ec-1")).status_code == 503
+
+    def test_a_copy_that_cannot_be_written_does_not_undo_the_load(
+        self, published, tmp_path, monkeypatch, caplog
+    ):
+        in_the_way = tmp_path / "a-file"
+        in_the_way.write_text("not a directory")
+        monkeypatch.setattr(signing_keys, "_saved_file", lambda: in_the_way / "signing-keys.json")
+        caplog.set_level(logging.WARNING)
+
+        assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
+        assert any("copy of the signing keys" in r.getMessage() for r in caplog.records)
+
+    def test_no_place_for_a_copy_means_no_copy(self, published, monkeypatch):
+        """The whole suite runs like this (conftest.py)."""
+        monkeypatch.setattr(signing_keys, "_saved_file", lambda: None)
+        verify(signed(EC_KEY, "ec-1"))
+        self.restart()
+        self.down(published)
+        assert rejected(signed(EC_KEY, "ec-1")).status_code == 503
+
+    def test_its_place_is_the_data_directory(self, monkeypatch, tmp_path):
+        import config
+        monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+        assert REAL_SAVED_FILE() == tmp_path / "signing-keys.json"
+
+    # ---- using it ----------------------------------------------------------
+
+    def test_a_restart_while_the_key_address_is_down(self, published, copy_file):
+        verify(signed(EC_KEY, "ec-1"))
+        self.restart()
+        self.down(published)
+        assert verify(signed(EC_KEY, "ec-1", user_id="still-in"))["id"] == "still-in"
+
+    def test_without_a_copy_that_restart_is_a_503(self, published, copy_file):
+        verify(signed(EC_KEY, "ec-1"))
+        copy_file.unlink()
+        self.restart()
+        self.down(published)
+        assert rejected(signed(EC_KEY, "ec-1")).status_code == 503
+
+    def test_the_keeper_alone_brings_it_back(self, published, copy_file, clock, monkeypatch):
+        """No request has to arrive first: the fetch at startup fails, and the
+        copy is in memory when the first token comes."""
+        verify(signed(EC_KEY, "ec-1"))
+        self.restart()
+        self.down(published)
+        naps = Naps(clock)
+        monkeypatch.setattr(signing_keys, "_sleep", naps)
+
+        async def run():
+            signing_keys.start()
+            await naps.napping(1)
+            before = published.fetches
+            user = await jwt_validation.verify_supabase_token(signed(EC_KEY, "ec-1"))
+            fetched_for_it = published.fetches - before
+            await signing_keys.shutdown()
+            return user, fetched_for_it
+
+        user, fetched_for_it = asyncio.run(run())
+        assert user["id"] == "keys-user-1"
+        assert fetched_for_it == 0
+
+    def test_a_key_the_copy_does_not_hold_is_cannot_tell(self, published, copy_file):
+        verify(signed(EC_KEY, "ec-1"))
+        self.restart()
+        self.down(published)
+        verify(signed(EC_KEY, "ec-1"))
+        error = rejected(signed(OTHER_EC_KEY, "ec-2"))
+        assert error.status_code == 503
+        assert "Retry-After" in error.headers
+
+    def test_a_forged_token_is_refused_on_the_copy_as_on_the_real_set(self, published, copy_file):
+        verify(signed(EC_KEY, "ec-1"))
+        self.restart()
+        self.down(published)
+        assert rejected(signed(OTHER_EC_KEY, "ec-1")).status_code == 401
+        assert rejected(signed(EC_KEY, "ec-1", expired=True)).status_code == 401
+
+    def test_the_fetched_set_takes_over_as_soon_as_it_arrives(self, published, clock, copy_file):
+        """A key revoked while the server was down: it comes back from the
+        copy, and goes with the first answer from the key address."""
+        verify(signed(EC_KEY, "ec-1"))
+        self.restart()
+        self.down(published)
+        verify(signed(EC_KEY, "ec-1"))
+
+        published.error = None
+        published.publish(public_jwk(OTHER_EC_KEY, "ec-2"))
+        clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+        assert asyncio.run(signing_keys.refresh()) is True
+
+        assert rejected(signed(EC_KEY, "ec-1")).status_code == 401
+        assert verify(signed(OTHER_EC_KEY, "ec-2"))["id"] == "keys-user-1"
+        assert self.kids(copy_file) == ["ec-2"]
+
+    def test_the_server_keeps_asking_while_it_runs_on_the_copy(self, published, clock, copy_file):
+        verify(signed(EC_KEY, "ec-1"))
+        self.restart()
+        self.down(published)
+        verify(signed(EC_KEY, "ec-1"))
+        assert signing_keys._refresh_due_in() <= signing_keys.FIRST_RETRY_SECONDS
+        assert signing_keys.loaded_without_keys() is False
+        assert jwt_validation.verification_problem() is None
+
+    def test_the_log_says_where_the_keys_came_from(self, published, copy_file, caplog):
+        verify(signed(EC_KEY, "ec-1"))
+        self.restart()
+        self.down(published)
+        caplog.set_level(logging.WARNING)
+        verify(signed(EC_KEY, "ec-1"))
+        lines = [r.getMessage() for r in caplog.records if "saved" in r.getMessage()]
+        assert len(lines) == 1
+        assert "ec-1" in lines[0]
+
+    # ---- not using it ------------------------------------------------------
+
+    def test_it_is_never_used_while_the_key_address_answers(self, published, copy_file):
+        """Whatever the file holds: a set that can be fetched is the only one
+        trusted, and it replaces the file."""
+        self.write(copy_file, public_jwk(OTHER_EC_KEY, "from-the-file"))
+        assert rejected(signed(OTHER_EC_KEY, "from-the-file")).status_code == 401
+        assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
+        assert self.kids(copy_file) == ["ec-1"]
+
+    def test_it_is_not_used_once_a_set_has_loaded(self, published, clock, copy_file):
+        """A server that has fetched its keys and then loses the key address
+        keeps the set in memory. The file adds nothing to it."""
+        verify(signed(EC_KEY, "ec-1"))
+        self.write(copy_file, public_jwk(EC_KEY, "ec-1"), public_jwk(OTHER_EC_KEY, "from-the-file"))
+        self.down(published)
+        clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+        assert rejected(signed(OTHER_EC_KEY, "from-the-file")).status_code == 503
+        assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
+
+    def test_an_old_copy_is_not_used(self, published, copy_file, monkeypatch):
+        verify(signed(EC_KEY, "ec-1"))
+        self.restart()
+        self.down(published)
+        later = time.time() + signing_keys.SAVED_COPY_MAX_AGE_SECONDS + 60
+        monkeypatch.setattr(signing_keys, "_wall_clock", lambda: later)
+        assert rejected(signed(EC_KEY, "ec-1")).status_code == 503
+
+    def test_a_copy_dated_ahead_of_the_clock_is_not_used(self, published, copy_file):
+        self.write(copy_file, public_jwk(EC_KEY, "ec-1"), savedAt=time.time() + 3600)
+        self.down(published)
+        assert rejected(signed(EC_KEY, "ec-1")).status_code == 503
+
+    def test_a_copy_from_another_project_is_not_used(self, published, copy_file, monkeypatch):
+        verify(signed(EC_KEY, "ec-1"))
+        self.restart()
+        monkeypatch.setenv("SUPABASE_URL", "https://another-project.example.test")
+        self.down(published)
+        assert rejected(signed(EC_KEY, "ec-1")).status_code == 503
+
+    @pytest.mark.parametrize("content", [
+        b"",
+        b"not json",
+        b"[]",
+        b"null",
+        b'{"version": 1}',
+        json.dumps({"version": 2, "source": KEYS_ADDRESS, "savedAt": 1.0, "keys": []}).encode(),
+        json.dumps({"version": 1, "source": KEYS_ADDRESS, "savedAt": "today", "keys": []}).encode(),
+        json.dumps({"version": 1, "source": KEYS_ADDRESS, "savedAt": True, "keys": []}).encode(),
+        json.dumps({"version": 1, "source": KEYS_ADDRESS, "savedAt": 1e400, "keys": []}).encode(),
+        json.dumps({"version": 1, "source": 7, "savedAt": 1.0, "keys": []}).encode(),
+        b"\xff\xfe\x00binary",
+    ])
+    def test_a_file_that_makes_no_sense_is_ignored(self, published, copy_file, content):
+        copy_file.write_bytes(content)
+        self.down(published)
+        assert rejected(signed(EC_KEY, "ec-1")).status_code == 503
+
+    def test_keys_that_are_not_a_list_are_ignored(self, published, copy_file):
+        self.write(copy_file, keys={"ec-1": public_jwk(EC_KEY, "ec-1")})
+        self.down(published)
+        assert rejected(signed(EC_KEY, "ec-1")).status_code == 503
+
+    def test_an_oversized_file_is_not_read(self, published, copy_file):
+        self.write(copy_file, public_jwk(EC_KEY, "ec-1"),
+                   padding="x" * (signing_keys.MAX_DOCUMENT_BYTES * 2))
+        self.down(published)
+        assert rejected(signed(EC_KEY, "ec-1")).status_code == 503
+
+    def test_only_public_verification_keys_come_back_from_it(self, published, copy_file):
+        """The file goes through the same reader as the published document."""
+        private = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(OTHER_EC_KEY))
+        private.update({"kid": "private", "alg": "ES256"})
+        symmetric = {"kty": "oct", "kid": "shared", "alg": "HS256",
+                     "k": _b64(b"k" * 32).decode()}
+        self.write(copy_file, private, symmetric, public_jwk(EC_KEY, "ec-1"))
+        self.down(published)
+
+        assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
+        assert list(signing_keys._keys) == ["ec-1"]
+        assert rejected(mac_token(b"k" * 32, kid="shared")).status_code == 401
+
+
 class TestAgainstARealConnection:
     """The limits on time and size against a real connection to a listener on
     this machine: what a stand-in transport cannot show."""
@@ -1456,8 +1949,35 @@ class TestTheSwitchThroughTheApi:
         response = client.get("/api/teams", headers=bearer(signed(EC_KEY, "ec-1")))
         assert response.status_code == 503
 
-    def test_an_invalid_token_on_an_optional_endpoint_is_still_anonymous(self, client):
-        response = client.get("/api/teams", headers=bearer(signed(OTHER_EC_KEY, "ec-1")))
+    @pytest.mark.parametrize("path", [
+        "/api/teams", "/api/games", "/api/players", "/api/invites/ABCD2345/info",
+    ])
+    def test_a_rejected_token_is_a_401_where_signing_in_is_optional(self, client, path):
+        """These answer a signed-out caller too. A caller who does present a
+        token is told when it does not verify: answered as signed out, a
+        signed-in app would show an empty account, and it only renews its
+        session on a 401."""
+        for token in (
+            signed(OTHER_EC_KEY, "ec-1"),            # signed by somebody else
+            signed(EC_KEY, "ec-1", expired=True),    # run out
+            "not-a-token",
+        ):
+            response = client.get(path, headers=bearer(token))
+            assert response.status_code == 401, (path, token[:12], response.text)
+            assert response.headers["www-authenticate"] == "Bearer"
+
+    def test_a_good_token_is_signed_in_there(self, client):
+        response = client.get("/api/teams", headers=bearer(signed(EC_KEY, "ec-1")))
+        assert response.status_code == 200
+
+    def test_no_token_is_still_signed_out_there(self, client):
+        response = client.get("/api/teams")
+        assert response.status_code == 200
+        assert response.json()["teams"] == []
+
+    @pytest.mark.parametrize("header", ["Basic dXNlcjpwYXNz", "Bearer", "Bearer ", "Token abc"])
+    def test_a_header_that_carries_no_bearer_token_is_signed_out(self, client, header):
+        response = client.get("/api/teams", headers={"Authorization": header})
         assert response.status_code == 200
         assert response.json()["teams"] == []
 

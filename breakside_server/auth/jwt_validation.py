@@ -24,6 +24,9 @@ A token's header selects which of the configured checks applies. It never gets
 to pick the key or the algorithm: a shared-secret token is only ever checked
 against the secret, a public-key token only against the published key it
 names and only with the one algorithm that key's type implies.
+
+Both kinds must carry an expiry, and both get the same small allowance for
+two clocks that do not agree to the second (``CLOCK_LEEWAY_SECONDS``).
 """
 
 import jwt
@@ -80,6 +83,14 @@ def get_jwt_secret() -> str:
 
 # Signature algorithms of the tokens checked against the published key set.
 ASYMMETRIC_ALGORITHMS = ("ES256", "RS256")
+
+# Two machines never agree to the second. Without an allowance a token that
+# Supabase stamped a moment ahead of this server's clock is refused until the
+# clock catches up, which a client sees as a sign-in that fails and then
+# works. The same allowance applies at the other end: a token is accepted for
+# this long after its expiry. Seconds, not minutes: both ends keep their
+# clocks by NTP, and the allowance is also time added to every token's life.
+CLOCK_LEEWAY_SECONDS = 30
 
 
 def assert_auth_configured() -> None:
@@ -186,15 +197,20 @@ def _unauthorized(detail: str) -> HTTPException:
     )
 
 
-def _decode(token: str, key: Any, algorithm: str, *, require_exp: bool = False) -> dict:
-    """Verify signature, expiry and audience with exactly one algorithm."""
+def _decode(token: str, key: Any, algorithm: str) -> dict:
+    """Verify signature, expiry and audience with exactly one algorithm.
+
+    A token without an expiry is refused, whichever kind it is: it would be
+    good for as long as its key is, whatever became of the session.
+    """
     try:
         return jwt.decode(
             token,
             key,
             algorithms=[algorithm],
             audience="authenticated",  # Supabase sets this for authenticated users
-            options={"require": ["exp"]} if require_exp else None,
+            leeway=CLOCK_LEEWAY_SECONDS,
+            options={"require": ["exp"]},
         )
     except jwt.ExpiredSignatureError:
         raise _unauthorized("Token has expired")
@@ -274,7 +290,7 @@ async def verify_supabase_token(token: str) -> dict:
             )
         if signing_key.algorithm != algorithm:
             raise _unauthorized("Invalid token: algorithm does not match the signing key")
-        payload = _decode(token, signing_key.key, signing_key.algorithm, require_exp=True)
+        payload = _decode(token, signing_key.key, signing_key.algorithm)
         kind = f"public key {signing_keys.printable(kid)} ({signing_key.algorithm})"
 
     else:
@@ -426,11 +442,14 @@ async def get_optional_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)
 ) -> Optional[dict]:
     """
-    FastAPI dependency that extracts user info if a valid token is provided,
-    but allows anonymous access.
+    FastAPI dependency for endpoints that also answer a caller who is not
+    signed in: the user when a token is presented, None when none is.
 
-    Use this for endpoints that work for both authenticated and anonymous users,
-    but may provide enhanced functionality for authenticated users.
+    A token that is presented and does not verify is a 401 here as well, not
+    "nobody is signed in". Answered as signed out, a signed-in app would show
+    an empty account (the team list of nobody), and it renews its session
+    only when it sees a 401. A request without a bearer token, or with
+    another kind of ``Authorization`` header, is simply not signed in.
 
     When auth is disabled (local dev / agent servers), mirrors
     ``get_current_user``'s synthetic test user (``X-Test-User-Id`` or
@@ -440,7 +459,12 @@ async def get_optional_user(
     required, so this can never widen production access.
 
     Returns:
-        Dict with user info if authenticated, None otherwise
+        Dict with user info if a token was presented, None if none was
+
+    Raises:
+        HTTPException 401: a token was presented and is invalid or expired
+        HTTPException 503: a token was presented and cannot be checked right
+            now (see ``get_current_user``)
     """
     if not auth_required():
         test_user_id = request.headers.get("x-test-user-id", "test-user")
@@ -452,18 +476,8 @@ async def get_optional_user(
 
     if credentials is None:
         return None
-    
-    try:
-        payload = await verify_supabase_token(credentials.credentials)
-    except HTTPException as exc:
-        if exc.status_code >= 500:
-            # Not "this token is bad" but "it cannot be checked right now".
-            # Answering as if nobody were signed in would show a signed-in
-            # client an empty account; let it see the error and retry.
-            raise
-        # Token was provided but invalid - for optional auth, treat as anonymous
-        return None
 
+    payload = await verify_supabase_token(credentials.credentials)
     _mirror_user_record(payload)
     return payload
 

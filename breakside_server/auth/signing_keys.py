@@ -25,13 +25,23 @@ What it guarantees (ARCHITECTURE.md § Token verification has the reasoning):
 - **A failed fetch never discards keys.** The last set fetched successfully
   stays in use until a newer one arrives, so an outage of the discovery
   endpoint signs nobody out. The price: while that endpoint cannot be reached,
-  a revoked key stays trusted. Restarting the server drops every key at once.
+  a revoked key stays trusted.
+- **A restart during such an outage signs nobody out either.** Memory is
+  empty after a restart, so every set that loads is also written to a small
+  file in the data directory (``SAVED_FILE_NAME``). It is read in one case
+  only: no set has loaded since the start and a fetch has just failed. A copy
+  older than ``SAVED_COPY_MAX_AGE_SECONDS``, or one saved for another key
+  address, is not used, and the first fetch that works replaces what came
+  from it. To drop every key at once while the endpoint is down, delete that
+  file and restart.
 - **"Cannot tell" is not "invalid".** A token naming an unknown key while the
   set could not be fetched raises ``KeySetUnavailable`` (the caller answers
   503), not ``UnknownSigningKey`` (401): the client should retry, not conclude
   that its session is dead.
 - **The fetch is bounded** in time (``FETCH_DEADLINE_SECONDS`` as a whole) and
   in size (``MAX_DOCUMENT_BYTES``, counted while reading, compressed or not).
+- **One HTTP client serves every fetch.** Building one sets up TLS, on the
+  event loop; it is built once and keeps no connection open in between.
 """
 
 import asyncio
@@ -41,7 +51,8 @@ import math
 import os
 import time
 import zlib
-from typing import Any, Callable, Dict, NamedTuple, Optional
+from pathlib import Path
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
 import jwt
@@ -65,6 +76,14 @@ FETCH_DEADLINE_SECONDS = 10.0        # the fetch as a whole
 MAX_DOCUMENT_BYTES = 64 * 1024
 MAX_KEYS = 16                        # usable keys kept from one document
 MIN_RSA_KEY_BITS = 2048
+
+# The copy of the key set on disk (module docstring, "A restart during such
+# an outage").
+SAVED_FILE_NAME = "signing-keys.json"
+SAVED_COPY_MAX_AGE_SECONDS = 24 * 60 * 60    # an older copy is not used
+SAVED_COPY_RESTAMP_SECONDS = 60 * 60         # an unchanged set is written again this often, for its date
+SAVED_COPY_CLOCK_SLACK_SECONDS = 300         # a copy dated further ahead of the clock than this is not used
+_SAVED_COPY_VERSION = 1
 
 # Log thinning. An endpoint that stays down is retried once a minute; its
 # first failures are each logged, after that every thirtieth. One odd document
@@ -100,6 +119,14 @@ _background_loop: Optional[asyncio.AbstractEventLoop] = None
 _keeper: Optional["asyncio.Task[None]"] = None
 _keeper_loop: Optional[asyncio.AbstractEventLoop] = None
 _rejected_url: Optional[str] = None
+_client: Any = None                       # the HTTP client every fetch uses
+_client_loop: Optional[asyncio.AbstractEventLoop] = None
+_client_transport: Any = None
+_closing: "Set[asyncio.Task[None]]" = set()   # clients being closed after a broken fetch
+_copy_tried = False                       # the copy on disk has been looked at since the start
+_from_copy = False                        # the keys in memory came from it; no fetch has worked yet
+_written: Optional[Tuple[str, List[Dict[str, Any]], float]] = None   # what the copy holds: address, keys, date
+_write_failed = False                     # the last attempt to write the copy failed
 
 # Called, without arguments, after every fetch that worked. ``jwt_validation``
 # hangs its "can anything verify a token at all?" check here; this module
@@ -115,6 +142,20 @@ def _now() -> float:
 async def _sleep(seconds: float) -> None:
     """A seam: tests replace it so that the keeper does not really wait."""
     await asyncio.sleep(seconds)
+
+
+def _wall_clock() -> float:
+    """Seconds since the epoch. A seam, like ``_now``. The copy on disk is
+    dated with this clock: its date has to mean something after a restart,
+    which a monotonic clock's does not."""
+    return time.time()
+
+
+def _saved_file() -> Optional[Path]:
+    """Where the copy of the key set is kept: the data directory, beside the
+    other small files the server keeps there. A seam: None means no copy at
+    all, which is how the test suite runs unless a test names a file."""
+    return Path(config.DATA_DIR) / SAVED_FILE_NAME
 
 
 def supabase_url() -> str:
@@ -254,7 +295,10 @@ _transport: Any = None
 
 
 def _http_client():
-    """The HTTP client of one fetch: no redirects, every operation timed."""
+    """A new HTTP client: no redirects, every operation timed, and no
+    connection kept once its answer has been read. Ten minutes pass between
+    two fetches, and a connection kept that long is one the other end has
+    closed; what is worth keeping is the client's TLS setup."""
     import httpx
 
     return httpx.AsyncClient(
@@ -264,7 +308,55 @@ def _http_client():
         # A stand-in transport answers everything itself; a proxy named in
         # the environment must not route around it.
         trust_env=_transport is None,
+        limits=httpx.Limits(max_keepalive_connections=0),
     )
+
+
+def _shared_client():
+    """The one client that every fetch on this event loop uses.
+
+    Building a client costs several milliseconds of the event loop (it reads
+    the certificate store), so it is built once and not per fetch. One per
+    event loop, like the lock: production has a single loop, the test client
+    a new one per request, and a client must not cross from one to the next.
+    """
+    global _client, _client_loop, _client_transport
+    loop = asyncio.get_running_loop()
+    stale = (
+        _client is None
+        or _client_loop is not loop
+        or _client_transport is not _transport
+        or _client.is_closed
+    )
+    if stale:
+        _client, _client_loop, _client_transport = _http_client(), loop, _transport
+    return _client
+
+
+def _forget_client() -> None:
+    """Stop using the shared client, and close it if this is its event loop.
+    The next fetch builds another."""
+    global _client, _client_loop, _client_transport
+    client, loop = _client, _client_loop
+    _client = _client_loop = _client_transport = None
+    if client is None or client.is_closed:
+        return
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if running is not loop:
+        return
+    closing = running.create_task(_close(client))
+    _closing.add(closing)
+    closing.add_done_callback(_closing.discard)
+
+
+async def _close(client: Any) -> None:
+    try:
+        await client.aclose()
+    except Exception as exc:  # closing is housekeeping; it must not surface
+        logger.debug("Closing the key fetch client hit %s", type(exc).__name__)
 
 
 def _decoded(raw: bytes, content_encoding: str) -> bytes:
@@ -295,7 +387,8 @@ async def _fetch() -> Dict[str, SigningKey]:
         raise ValueError("no usable SUPABASE_URL")
 
     headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
-    async with _http_client() as client:
+    client = _shared_client()
+    try:
         async with client.stream("GET", url, headers=headers) as response:
             if response.status_code != 200:
                 raise ValueError(f"HTTP {response.status_code}")
@@ -308,7 +401,131 @@ async def _fetch() -> Dict[str, SigningKey]:
                 if len(raw) > MAX_DOCUMENT_BYTES:
                     raise ValueError("document too large")
             content_encoding = response.headers.get("content-encoding", "")
+    except ValueError:
+        raise  # an answer this server does not accept; the client is fine
+    except BaseException:
+        # The connection failed, timed out, or the fetch was cancelled part
+        # way. Whatever state that left the client in, the next fetch does
+        # not inherit it.
+        if client is _client:
+            _forget_client()
+        raise
     return parse_key_set(json.loads(_decoded(bytes(raw), content_encoding)))
+
+
+def _public_jwk(kid: str, key: SigningKey) -> Dict[str, Any]:
+    """A key as the copy on disk holds it. Rebuilt from the public key that
+    was loaded, so nothing of the published entry is passed through."""
+    if key.algorithm == "ES256":
+        jwk = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(key.key))
+        fields = ("kty", "crv", "x", "y")
+    else:
+        jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.key))
+        fields = ("kty", "n", "e")
+    return {"kid": kid, "alg": key.algorithm, **{name: jwk[name] for name in fields}}
+
+
+def _write_json(path: Path, document: Dict[str, Any]) -> None:
+    # Imported here: the storage package imports this one's sibling modules.
+    try:
+        from storage.file_utils import atomic_write_json
+    except ImportError:  # pragma: no cover - exercised by the package import mode
+        from breakside_server.storage.file_utils import atomic_write_json
+    atomic_write_json(path, document)
+
+
+def _save_copy() -> None:
+    """Write the set in memory to the copy on disk: when it differs from what
+    the copy holds, and otherwise once in ``SAVED_COPY_RESTAMP_SECONDS`` so
+    that its date stays recent. Never raises; a copy that cannot be written
+    costs nothing until a restart meets an outage."""
+    global _written, _write_failed
+    path, source = _saved_file(), jwks_url()
+    if path is None or source is None:
+        return
+    try:
+        entries = [_public_jwk(kid, key) for kid, key in _keys.items()]
+        now = _wall_clock()
+        if (
+            _written is not None
+            and _written[0] == source
+            and _written[1] == entries
+            and 0 <= now - _written[2] < SAVED_COPY_RESTAMP_SECONDS
+        ):
+            return
+        _write_json(path, {
+            "version": _SAVED_COPY_VERSION,
+            "source": source,
+            "savedAt": now,
+            "keys": entries,
+        })
+        _written, _write_failed = (source, entries, now), False
+    except Exception as exc:
+        if not _write_failed:  # once, not every ten minutes
+            _write_failed = True
+            logger.warning(
+                "The copy of the signing keys could not be written to the data directory "
+                "(%s). Sign-ins are not affected; a restart while the key address cannot be "
+                "reached would start without keys.", type(exc).__name__,
+            )
+
+
+def _read_copy(path: Path, source: str) -> Tuple[Dict[str, SigningKey], float]:
+    """The keys of the copy and its age in seconds. Raises ValueError, with
+    the reason, for a copy that must not be used."""
+    if path.stat().st_size > MAX_DOCUMENT_BYTES:
+        raise ValueError("the file is too large")
+    try:
+        document = json.loads(path.read_bytes())
+    except ValueError:
+        raise ValueError("the file is not JSON") from None
+    if not isinstance(document, dict) or document.get("version") != _SAVED_COPY_VERSION:
+        raise ValueError("the file is not a saved key set")
+    if document.get("source") != source:
+        raise ValueError("it was saved for another key address")
+    saved_at = document.get("savedAt")
+    if isinstance(saved_at, bool) or not isinstance(saved_at, (int, float)) or not math.isfinite(saved_at):
+        raise ValueError("it has no date")
+    age = _wall_clock() - saved_at
+    if age > SAVED_COPY_MAX_AGE_SECONDS:
+        raise ValueError(f"it is {int(age // 3600)} hours old")
+    if age < -SAVED_COPY_CLOCK_SLACK_SECONDS:
+        raise ValueError("it is dated ahead of the clock")
+    # The same reader as for the published document: only public ES256 and
+    # RS256 verification keys come out of it.
+    return parse_key_set({"keys": document.get("keys")}), max(age, 0.0)
+
+
+def _restore_copy() -> None:
+    """Put the keys of the copy on disk in memory.
+
+    Called at most once per start, and only when no set has loaded and a
+    fetch has just failed: with the key address answering, the copy is never
+    read. ``_loaded_at`` stays unset, so the server goes on asking as if it
+    had no keys, a key the copy does not hold is "cannot tell" (503) and not
+    "unknown" (401), and the first fetch that works replaces these keys.
+    """
+    global _keys, _copy_tried, _from_copy
+    _copy_tried = True
+    path, source = _saved_file(), jwks_url()
+    if path is None or source is None:
+        return
+    try:
+        if not path.is_file():
+            return
+        keys, age = _read_copy(path, source)
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, ValueError) and str(exc) else type(exc).__name__
+        logger.warning("The saved copy of the signing keys is not used: %s.", reason)
+        return
+    if not keys:
+        return
+    _keys, _from_copy = keys, True
+    logger.warning(
+        "No key set has loaded since the start and the key address cannot be reached. "
+        "Using the signing keys saved %d min ago until it answers: %s",
+        int(age // 60), describe(),
+    )
 
 
 def _refresh_lock() -> asyncio.Lock:
@@ -339,7 +556,7 @@ async def refresh() -> bool:
     particular key looks in memory afterwards either way: another request may
     have fetched while this one waited for the lock.
     """
-    global _keys, _loaded_at, _next_fetch_at, _failures_in_a_row
+    global _keys, _loaded_at, _next_fetch_at, _failures_in_a_row, _from_copy
     if not configured():
         return False
 
@@ -365,12 +582,17 @@ async def refresh() -> bool:
             if (_failures_in_a_row <= FAILURES_LOGGED_ONE_BY_ONE
                     or _failures_in_a_row % THEN_EVERY_NTH_FAILURE == 0):
                 reason = type(exc).__name__ + (f": {exc}" if str(exc) else "")
-                age = "never loaded" if _loaded_at is None else f"loaded {int(finished - _loaded_at)}s ago"
+                if _loaded_at is not None:
+                    age = f"loaded {int(finished - _loaded_at)}s ago"
+                else:
+                    age = "from the copy on disk" if _from_copy else "never loaded"
                 logger.warning(
                     "Could not fetch the Supabase signing keys (%s). Keys in memory: %d (%s). "
                     "Next attempt in %ds at the earliest. Failed attempts in a row: %d.",
                     reason, len(_keys), age, delay, _failures_in_a_row,
                 )
+            if _loaded_at is None and not _keys and not _copy_tried:
+                _restore_copy()
             return False
 
         failures, _failures_in_a_row = _failures_in_a_row, 0
@@ -379,6 +601,8 @@ async def refresh() -> bool:
         new = [kid for kid in keys if kid not in _keys]
         _keys, _loaded_at = keys, _now()
         _next_fetch_at = _loaded_at + MIN_SECONDS_BETWEEN_FETCHES
+        _from_copy = False
+        _save_copy()
 
         no_longer = ", ".join(printable(kid) for kid in gone)
         if gone and not keys:
@@ -537,7 +761,9 @@ def stop() -> None:
 
 
 async def shutdown() -> None:
-    """``stop``, then wait until the cancelled tasks have ended (app shutdown)."""
+    """``stop``, then wait until the cancelled tasks have ended and the HTTP
+    client is closed (app shutdown)."""
+    global _client, _client_loop, _client_transport
     loop = asyncio.get_running_loop()
     mine = [
         task
@@ -547,6 +773,12 @@ async def shutdown() -> None:
     stop()
     if mine:
         await asyncio.gather(*mine, return_exceptions=True)
+    if _closing:
+        await asyncio.gather(*list(_closing), return_exceptions=True)
+    client, client_loop = _client, _client_loop
+    _client = _client_loop = _client_transport = None
+    if client is not None and client_loop is loop:
+        await _close(client)
 
 
 def describe() -> str:
@@ -560,9 +792,14 @@ def reset() -> None:
     """Forget everything. For tests; nothing in the server calls it."""
     global _keys, _loaded_at, _next_fetch_at, _failures_in_a_row
     global _lock, _lock_loop, _rejected_url
+    global _client, _client_loop, _client_transport
+    global _copy_tried, _from_copy, _written, _write_failed
     stop()
     _keys = {}
     _loaded_at = _next_fetch_at = None
     _failures_in_a_row = 0
     _lock = _lock_loop = None
     _rejected_url = None
+    _client = _client_loop = _client_transport = None
+    _copy_tried = _from_copy = _write_failed = False
+    _written = None
