@@ -65,6 +65,8 @@ require_player_erase_access = auth.require_player_erase_access
 require_team_erase_access = auth.require_team_erase_access
 assert_player_edit_access = auth.assert_player_edit_access
 assert_team_edit_access = auth.assert_team_edit_access
+admit_roster_entries = auth.admit_roster_entries
+release_roster_entries = auth.release_roster_entries
 
 # Validation + config helpers
 validate_id = validation.validate_id

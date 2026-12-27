@@ -34,9 +34,11 @@ try:
     )
     from storage.game_storage import game_exists, get_game_current
     from storage.event_storage import event_exists, get_event
-    from storage.index_storage import get_player_teams_verified
+    from storage.index_storage import (
+        get_player_teams_verified, get_teams_listing_player, set_player_teams,
+    )
     from storage.player_storage import get_player, player_exists
-    from storage.team_storage import team_exists
+    from storage.team_storage import remove_player_from_roster, team_exists
 except ImportError:
     from breakside_server.storage.user_storage import get_user, user_exists
     from breakside_server.storage.membership_storage import (
@@ -44,9 +46,13 @@ except ImportError:
     )
     from breakside_server.storage.game_storage import game_exists, get_game_current
     from breakside_server.storage.event_storage import event_exists, get_event
-    from breakside_server.storage.index_storage import get_player_teams_verified
+    from breakside_server.storage.index_storage import (
+        get_player_teams_verified, get_teams_listing_player, set_player_teams,
+    )
     from breakside_server.storage.player_storage import get_player, player_exists
-    from breakside_server.storage.team_storage import team_exists
+    from breakside_server.storage.team_storage import (
+        remove_player_from_roster, team_exists,
+    )
 
 
 async def get_json_body(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
@@ -824,6 +830,101 @@ def assert_player_edit_access(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You must be a Coach of a team with this player"
         )
+
+
+def can_edit_player(user: dict, player_id: str) -> bool:
+    """Whether ``user`` may edit the EXISTING record ``player_id``.
+
+    The yes-or-no form of ``assert_player_edit_access`` for a caller that has
+    to decide something about each of many players and must not raise.
+    """
+    if not player_exists(player_id):
+        return False
+    try:
+        assert_player_edit_access(
+            user, player_id, created_by=get_player(player_id).get("createdBy")
+        )
+    except HTTPException:
+        return False
+    return True
+
+
+def admit_roster_entries(user: dict, team_data: dict, stored_roster=()) -> int:
+    """Drop from an inbound team document the roster entries ``user`` may not add.
+
+    A roster entry is a grant: the members of a team that lists a player may
+    read that player's record and its coaches may change it. So ``playerIds``
+    is not stored as sent. An entry is kept when
+
+    - the team's stored roster already has it (``stored_roster``; a coach
+      re-sending the roster adds nothing), or
+    - the player has a record and the caller may already edit it: they coach
+      a team that lists the player, or the player is on no roster and they
+      created the record, or
+    - the player has no record yet. The app's queue can deliver the team
+      before the player, so such an entry has to be accepted; it grants
+      nothing while there is no record, and ``release_roster_entries`` takes
+      it away again when someone who does not coach this team creates one.
+
+    Anything else is removed from ``team_data`` in place and the rest of the
+    write goes ahead, the way erased players are stripped: failing the whole
+    request would lose a coach's legitimate changes over one stale entry.
+
+    Admins, and a server running with sign-in switched off, store what was
+    sent. Returns how many entries were dropped.
+    """
+    if not auth_required() or is_admin(user["id"]):
+        return 0
+
+    incoming = team_data.get("playerIds")
+    if not isinstance(incoming, list):
+        return 0
+
+    already = {entry for entry in stored_roster if isinstance(entry, str)}
+    decided: Dict[str, bool] = {}
+    kept = []
+    for entry in incoming:
+        if isinstance(entry, str) and entry not in already:
+            if entry not in decided:
+                decided[entry] = (
+                    not player_exists(entry) or can_edit_player(user, entry)
+                )
+            if not decided[entry]:
+                continue
+        kept.append(entry)
+
+    dropped = len(incoming) - len(kept)
+    if dropped:
+        team_data["playerIds"] = kept
+    return dropped
+
+
+def release_roster_entries(user: dict, player_id: str) -> int:
+    """End the roster entries a new player's creator has no say over.
+
+    Called when ``user`` is about to create the record ``player_id``. A team
+    may have listed that ID while it had no record (``admit_roster_entries``
+    accepts that). Once the record exists every listing team's members can
+    read it, so the entries on teams the creator does not coach are removed
+    first, and the index is reset to the entries that remain: a row left under
+    this ID by an earlier record must not carry over either.
+
+    Reads the rosters from disk; the index alone does not decide this.
+    Returns how many rosters were changed.
+    """
+    if not auth_required() or is_admin(user["id"]):
+        return 0
+
+    mine = coach_team_ids(user["id"])
+    kept = []
+    released = 0
+    for team_id in get_teams_listing_player(player_id):
+        if team_id in mine:
+            kept.append(team_id)
+        elif remove_player_from_roster(team_id, player_id):
+            released += 1
+    set_player_teams(player_id, kept)
+    return released
 
 
 async def require_player_edit_access(

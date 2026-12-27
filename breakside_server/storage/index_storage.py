@@ -305,6 +305,16 @@ def _scan_rosters_for_player(player_id: str) -> List[str]:
     return found
 
 
+def get_teams_listing_player(player_id: str) -> List[str]:
+    """Team IDs whose stored roster lists ``player_id``, read from disk.
+
+    The rosters are the authority and the index is a cache of them. Use this
+    where the answer decides something that cannot be taken back, and the
+    index (``get_player_teams``) where it is only displayed.
+    """
+    return _scan_rosters_for_player(player_id)
+
+
 def get_player_teams_verified(player_id: str) -> List[str]:
     """A player's team IDs, confirming an empty index answer against disk.
 
@@ -346,6 +356,29 @@ def link_player_to_team(player_id: str, team_id: str) -> None:
         if team_id not in teams:
             teams.append(team_id)
             _save_index(index)
+
+
+def set_player_teams(player_id: str, team_ids: List[str]) -> None:
+    """Make the index say exactly which teams ``player_id`` belongs to.
+
+    For the moment a player record is created: whatever the index held under
+    that ID before (a row left by an earlier record of the same ID, or by a
+    roster since rewritten) is replaced by what the rosters say now.
+    """
+    with entity_lock(_INDEX_LOCK_KEY):
+        index = _load_index()
+        if index.get("lastRebuilt") is None:
+            rebuild_index()
+            index = _load_index()
+        player_teams = index.setdefault("playerTeams", {})
+        wanted = list(dict.fromkeys(team_ids))
+        if wanted:
+            if player_teams.get(player_id) == wanted:
+                return
+            player_teams[player_id] = wanted
+        elif player_teams.pop(player_id, None) is None:
+            return
+        _save_index(index)
 
 
 def replace_player_in_index(player_id: str, tombstone_id: str) -> bool:

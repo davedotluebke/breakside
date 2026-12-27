@@ -87,6 +87,24 @@ def update_team(team_id: str, team_data: dict) -> str:
     return result
 
 
+def remove_player_from_roster(team_id: str, player_id: str) -> bool:
+    """Take ``player_id`` off the stored roster of ``team_id``.
+
+    The rest of the team document is left as it is. Returns True if the
+    roster listed the player.
+    """
+    if not team_exists(team_id):
+        return False
+    team = get_team(team_id)
+    roster = team.get('playerIds') or []
+    kept = [entry for entry in roster if entry != player_id]
+    if len(kept) == len(roster):
+        return False
+    team['playerIds'] = kept
+    update_team(team_id, team)
+    return True
+
+
 def delete_team(team_id: str) -> bool:
     """Delete a team. Returns True if deleted, False if didn't exist."""
     return _store.delete(team_id)

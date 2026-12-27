@@ -9,6 +9,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException
 from fastapi.concurrency import run_in_threadpool
 
 from ._shared import (
+    admit_roster_entries,
     assert_team_edit_access,
     erase_team,
     create_membership,
@@ -139,6 +140,24 @@ async def remove_team_member(
 # Team endpoints
 # =============================================================================
 
+def _admit_roster(user: dict, team_id: Optional[str], team_data: Dict[str, Any]) -> None:
+    """Apply the roster rule to an inbound team document, in place.
+
+    ``team_id`` is the stored team being overwritten, or None for a new team.
+    See ``admit_roster_entries``: a roster entry lets the team's members read
+    the player, so the caller may add only players they could already edit,
+    or ones that have no record yet.
+    """
+    stored = (get_team(team_id).get("playerIds") or []) if team_id else []
+    dropped = admit_roster_entries(user, team_data, stored)
+    if dropped:
+        logger.warning(
+            "ROSTER: a write to team %s listed %d player(s) the caller may "
+            "not add; they were left off and the rest was stored.",
+            team_id or "(new)", dropped,
+        )
+
+
 @router.post("/api/teams")
 async def create_team(
     team_data: Dict[str, Any] = Body(...),
@@ -189,10 +208,12 @@ async def create_team(
     # If ID was provided and already exists, this is an update/sync
     if provided_id and team_exists(provided_id):
         assert_team_edit_access(user, provided_id)
+        _admit_roster(user, provided_id, team_data)
         update_team(provided_id, team_data)
         return {"status": "updated", "team_id": provided_id, "team": get_team(provided_id)}
 
     # Create new team
+    _admit_roster(user, None, team_data)
     team_id = save_team(team_data, provided_id)
 
     # Make the creator a Coach
@@ -261,6 +282,7 @@ async def update_team_endpoint(
         raise HTTPException(status_code=404, detail=f"Team {team_id} not found")
 
     strip_erased_from_team(team_data)
+    _admit_roster(user, team_id, team_data)
     update_team(team_id, team_data)
     return {"status": "updated", "team_id": team_id, "team": get_team(team_id)}
 

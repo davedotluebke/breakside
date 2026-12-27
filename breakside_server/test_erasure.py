@@ -1121,8 +1121,11 @@ class TestSharedDisplayName:
     def _namesake(self, env):
         from storage import player_storage
         alice = env["alice"]
+        # Created by the other team's coach, as the app would: a roster only
+        # takes a player its coach may already edit.
         namesake_id = player_storage.save_player(
-            {"name": alice["name"], "nickname": env["nickname"], "number": "0"})
+            {"name": alice["name"], "nickname": env["nickname"], "number": "0",
+             "createdBy": OTHER_COACH["id"]})
         assert namesake_id != alice["id"]
         return {"id": namesake_id, "name": alice["name"], "nickname": env["nickname"]}
 

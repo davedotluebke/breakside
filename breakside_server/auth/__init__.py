@@ -47,6 +47,8 @@ from .dependencies import (
     require_team_erase_access,
     assert_player_edit_access,
     assert_team_edit_access,
+    admit_roster_entries,
+    release_roster_entries,
 )
 
 __all__ = [
@@ -75,5 +77,7 @@ __all__ = [
     "require_team_erase_access",
     "assert_player_edit_access",
     "assert_team_edit_access",
+    "admit_roster_entries",
+    "release_roster_entries",
 ]
 

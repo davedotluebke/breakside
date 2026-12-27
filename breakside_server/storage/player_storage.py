@@ -21,6 +21,10 @@ _store = JsonEntityStore(
     # teamId is a create-time hint for authorization/indexing, not part
     # of the player document — roster membership lives on the team.
     strip_fields=('_localOnly', 'teamId'),
+    # Who created the record decides who may reach it while it is on no
+    # roster, so an update never changes it: the stored value is kept, and a
+    # record that has none does not gain one.
+    server_fields=('createdBy',),
 )
 
 

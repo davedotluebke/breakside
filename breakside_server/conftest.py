@@ -41,6 +41,91 @@ def no_supabase_network(monkeypatch):
     signing_keys.reset()
 
 
+@pytest.fixture
+def isolated_data(tmp_path, monkeypatch):
+    """An empty data directory that every storage module writes to.
+
+    Storage modules copy their directory constants at import time (see
+    ``storage/_config.py``), so patching ``config`` alone would let writes
+    land in the repository's real ``data/``. This patches ``config`` and every
+    module-level copy: the entity directories, the three ``_index.json``
+    files, the cross-entity index, the erasure deny-list and the mail
+    directory. Nothing is seeded; the test builds what it needs.
+
+    Returns the directory.
+    """
+    import config
+    from storage import (
+        event_storage, game_storage, index_storage, invite_storage,
+        mail_storage, membership_storage, player_storage, share_storage,
+        team_storage, tombstones, user_storage,
+    )
+
+    directories = {
+        "GAMES_DIR": tmp_path / "games",
+        "TEAMS_DIR": tmp_path / "teams",
+        "PLAYERS_DIR": tmp_path / "players",
+        "USERS_DIR": tmp_path / "users",
+        "MEMBERSHIPS_DIR": tmp_path / "memberships",
+        "INVITES_DIR": tmp_path / "invites",
+        "SHARES_DIR": tmp_path / "shares",
+        "SESSIONS_DIR": tmp_path / "sessions",
+        "EVENTS_DIR": tmp_path / "events",
+        "MAIL_DIR": tmp_path / "mail",
+    }
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "INDEX_FILE", tmp_path / "index.json")
+    for name, path in directories.items():
+        path.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(config, name, path)
+
+    for module, name, key in [
+        (game_storage, "GAMES_DIR", "GAMES_DIR"),
+        (team_storage, "TEAMS_DIR", "TEAMS_DIR"),
+        (player_storage, "PLAYERS_DIR", "PLAYERS_DIR"),
+        (user_storage, "USERS_DIR", "USERS_DIR"),
+        (membership_storage, "MEMBERSHIPS_DIR", "MEMBERSHIPS_DIR"),
+        (invite_storage, "INVITES_DIR", "INVITES_DIR"),
+        (share_storage, "SHARES_DIR", "SHARES_DIR"),
+        (event_storage, "EVENTS_DIR", "EVENTS_DIR"),
+        (mail_storage, "MAIL_DIR", "MAIL_DIR"),
+        (index_storage, "GAMES_DIR", "GAMES_DIR"),
+        (index_storage, "TEAMS_DIR", "TEAMS_DIR"),
+        (index_storage, "PLAYERS_DIR", "PLAYERS_DIR"),
+    ]:
+        monkeypatch.setattr(module, name, directories[key])
+
+    monkeypatch.setattr(membership_storage, "INDEX_FILE",
+                        directories["MEMBERSHIPS_DIR"] / "_index.json")
+    monkeypatch.setattr(invite_storage, "INDEX_FILE",
+                        directories["INVITES_DIR"] / "_index.json")
+    monkeypatch.setattr(share_storage, "INDEX_FILE",
+                        directories["SHARES_DIR"] / "_index.json")
+    monkeypatch.setattr(index_storage, "INDEX_FILE", tmp_path / "index.json")
+    monkeypatch.setattr(tombstones, "ERASED_FILE", tmp_path / "erased.json")
+
+    yield tmp_path
+
+    from main import app
+    app.dependency_overrides.clear()
+
+
+def act_as(user):
+    """Make every request of the test come from ``user`` (None: signed out)."""
+    from main import app
+    from auth.jwt_validation import get_current_user, get_optional_user
+    from fastapi import HTTPException
+
+    if user is None:
+        def _refuse():
+            raise HTTPException(status_code=401, detail="Not authenticated")
+        app.dependency_overrides[get_current_user] = _refuse
+        app.dependency_overrides[get_optional_user] = lambda: None
+        return
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.dependency_overrides[get_optional_user] = lambda: user
+
+
 # Users the narration authorization tests act as. Only NARRATION_COACH holds
 # coach membership on the team that owns NARRATION_GAME_ID.
 NARRATION_COACH = {"id": "narr-coach", "email": "narr-coach@test", "role": "authenticated"}

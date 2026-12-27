@@ -13,6 +13,8 @@ from fastapi.concurrency import run_in_threadpool
 from ._shared import (
     ErasureBlocked,
     assert_player_edit_access,
+    assert_team_edit_access,
+    auth_required,
     erase_player,
     get_current_user,
     get_optional_user,
@@ -27,6 +29,7 @@ from ._shared import (
     link_player_to_team,
     list_players,
     player_exists,
+    release_roster_entries,
     require_player_edit_access,
     require_player_erase_access,
     require_player_read_access,
@@ -61,7 +64,13 @@ async def create_player(
     immediately — otherwise the record sits with no team until the separate
     team sync lands, and anything teamless reads as an orphan to the
     authorization layer. Older clients omit it and still work; they fall back
-    to `createdBy` scoping.
+    to `createdBy` scoping. The same holds when the `id` already exists: the
+    link is made only to a team the caller coaches.
+
+    Creating a record ends any roster entry for its `id` on a team the creator
+    does not coach (see `release_roster_entries`): a roster may list a player
+    before the record exists, and that must not turn into access to a record
+    someone else then creates.
     """
     if "name" not in player_data:
         raise HTTPException(status_code=400, detail="Player name is required")
@@ -102,19 +111,26 @@ async def create_player(
     )
 
     if is_update:
-        # createdBy is server-owned: never let a body rewrite who created a
-        # record, since that is what grants access to a teamless one.
-        if existing.get("createdBy"):
-            player_data["createdBy"] = existing["createdBy"]
-        else:
-            player_data.pop("createdBy", None)
+        # Being allowed to edit the player says nothing about the team named
+        # in the body: the link below is what lets that team's members read
+        # the record, so the caller has to coach it.
+        if claimed_team_id:
+            assert_team_edit_access(user, claimed_team_id)
+        # createdBy is server-owned (player_storage keeps the stored value on
+        # every update): it is what grants access to a teamless record.
         update_player(provided_id, player_data)
         if claimed_team_id:
             link_player_to_team(provided_id, claimed_team_id)
         return {"status": "updated", "player_id": provided_id, "player": get_player(provided_id)}
 
     player_data["createdBy"] = user["id"]
+    if provided_id:
+        # Before the record exists, so there is no moment at which it can be
+        # read through a roster entry its creator never agreed to.
+        release_roster_entries(user, provided_id)
     player_id = save_player(player_data, provided_id)
+    if not provided_id:
+        release_roster_entries(user, player_id)
     if claimed_team_id:
         link_player_to_team(player_id, claimed_team_id)
     return {"status": "created", "player_id": player_id, "player": get_player(player_id)}
@@ -212,14 +228,21 @@ async def get_player_games_endpoint(player_id: str, user: dict = Depends(require
 @router.get("/api/players/{player_id}/teams")
 async def get_player_teams_endpoint(player_id: str, user: dict = Depends(require_player_read_access)):
     """
-    Get all teams a player belongs to.
+    Get the teams a player belongs to, as far as the caller may see them.
 
-    Requires: membership (coach or viewer) of a team the player is on.
+    Requires: membership (coach or viewer) of a team the player is on. A
+    player can be on several teams and the caller need only belong to one, so
+    the answer is limited to the caller's own teams: the others' documents
+    (their rosters, lines and settings) are not the caller's to read. Admins
+    see every team.
     """
     if not player_exists(player_id):
         raise HTTPException(status_code=404, detail=f"Player {player_id} not found")
 
     team_ids = get_player_teams(player_id)
+    if auth_required() and not is_admin(user["id"]):
+        visible = set(get_user_teams(user["id"]))
+        team_ids = [team_id for team_id in team_ids if team_id in visible]
 
     # Resolve team IDs to team data
     teams_data = []
