@@ -2,12 +2,14 @@
 Miscellaneous endpoints: API info, health check, image proxy, index admin.
 """
 from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi.responses import JSONResponse
 
 from ._shared import (
     get_current_user,
     get_index_status,
     rebuild_index,
     require_admin,
+    verification_problem,
 )
 
 router = APIRouter()
@@ -26,7 +28,20 @@ async def api_info():
 # Health check
 @router.get("/health")
 async def health():
-    """Health check endpoint."""
+    """Health check endpoint.
+
+    200 while the process is up, with one exception: 503 when no sign-in
+    token at all can be verified because of how the server is configured
+    (``auth.verification_problem``). That fault only shows once the project's
+    key set has been fetched, so the startup check cannot refuse it; this is
+    what makes the deploy script's health check fail on it. The log has the
+    reason in full; the answer here stays short because anyone can read it.
+    """
+    if verification_problem():
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unhealthy", "detail": "sign-in tokens cannot be verified"},
+        )
     return {"status": "healthy"}
 
 

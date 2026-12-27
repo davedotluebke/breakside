@@ -285,8 +285,17 @@ class TestAuthConfigFailFast:
     def test_assert_ok_with_secret(self, monkeypatch):
         from auth import jwt_validation
         monkeypatch.delenv("BREAKSIDE_AUTH_REQUIRED", raising=False)
-        monkeypatch.setenv("SUPABASE_JWT_SECRET", "s3cret")
+        monkeypatch.setenv("SUPABASE_JWT_SECRET", "a-test-secret-of-" + "x" * 32)
         jwt_validation.assert_auth_configured()
+
+    def test_assert_raises_with_a_secret_too_short_to_be_one(self, monkeypatch):
+        """A placeholder would be an HMAC key that anyone can guess."""
+        from auth import jwt_validation
+        monkeypatch.delenv("BREAKSIDE_AUTH_REQUIRED", raising=False)
+        monkeypatch.setenv("SUPABASE_JWT_SECRET", "s3cret")
+        with pytest.raises(RuntimeError, match="SUPABASE_JWT_SECRET") as caught:
+            jwt_validation.assert_auth_configured()
+        assert "s3cret" not in str(caught.value)
 
     def test_assert_ok_when_auth_disabled(self, monkeypatch):
         from auth import jwt_validation

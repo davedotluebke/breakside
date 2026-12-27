@@ -2,21 +2,24 @@
 Tests for token verification against the Supabase project's published signing
 keys (auth/signing_keys.py and the public-key half of auth/jwt_validation.py).
 
-Nothing here touches the network: the discovery document is served by a fake
-that the tests can change, fail, slow down and count. Keys are generated per
-run.
+Nothing here leaves this machine. The discovery document is served by a fake
+that the tests can change, fail, slow down and count; the tests of the fetch
+itself answer it from a stand-in transport, and a last few from a listener on
+127.0.0.1. Keys are generated per run.
 
 Run with: pytest breakside_server/test_signing_keys.py -v
 """
 
 import asyncio
 import base64
+import gzip
 import hashlib
 import hmac
 import json
 import logging
 import os
 import time
+import zlib
 from datetime import datetime, timedelta, timezone
 
 import jwt
@@ -30,6 +33,8 @@ from main import app
 from auth import jwt_validation, signing_keys
 
 PROJECT_URL = "https://project.example.test"
+KEYS_ADDRESS = PROJECT_URL + "/auth/v1/.well-known/jwks.json"
+REAL_FETCH = signing_keys._fetch  # the ``published`` fixture puts a fake in its place
 SHARED_SECRET = "shared-secret-for-tests-" + "0123456789abcdef"  # 40 bytes, not a real one
 
 EC_KEY = ec.generate_private_key(ec.SECP256R1())
@@ -95,6 +100,21 @@ def hand_made(header: dict, payload: dict, mac_key: bytes = b"") -> str:
     return (signing_input + b"." + _b64(signature)).decode()
 
 
+def mac_token(key: bytes, **header) -> str:
+    """An HS256 token whose MAC was made with exactly ``key``, the empty key
+    included (which ``hand_made`` cannot express)."""
+    head = {"alg": "HS256", "typ": "JWT", **header}
+    signing_input = _b64(json.dumps(head).encode()) + b"." + _b64(json.dumps(claims()).encode())
+    signature = hmac.new(key, signing_input, hashlib.sha256).digest()
+    return (signing_input + b"." + _b64(signature)).decode()
+
+
+async def body(*chunks):
+    """A response body that arrives in pieces, as one from the network does."""
+    for chunk in chunks:
+        yield chunk
+
+
 def verify(token):
     return asyncio.run(jwt_validation.verify_supabase_token(token))
 
@@ -135,6 +155,34 @@ class Clock:
 
     def advance(self, seconds):
         self.now += seconds
+
+
+class Naps:
+    """Stands in for the keeper's sleep. The keeper stops at every nap until
+    the test lets that time pass, so a test walks its schedule step by step."""
+
+    def __init__(self, clock):
+        self.clock = clock
+        self.asked = []
+        self._woken = None
+
+    async def __call__(self, seconds):
+        self.asked.append(seconds)
+        self._woken = asyncio.Event()
+        await self._woken.wait()
+
+    async def napping(self, count):
+        """Wait until the keeper is in its ``count``-th nap; how long it asked for."""
+        for _ in range(10_000):
+            if len(self.asked) == count and self._woken is not None and not self._woken.is_set():
+                return self.asked[-1]
+            await asyncio.sleep(0)
+        raise AssertionError(f"the keeper never reached nap {count} (naps so far: {self.asked})")
+
+    def wake(self, after=None):
+        """Let time pass (the nap's own length, unless told otherwise) and end the nap."""
+        self.clock.advance(self.asked[-1] if after is None else after)
+        self._woken.set()
 
 
 # =============================================================================
@@ -219,6 +267,15 @@ def client():
     return TestClient(app)
 
 
+@pytest.fixture
+def startup_side_effects_stay_here(monkeypatch):
+    """Running the app lifespan installs the real team eraser into
+    account_deletion for the rest of the process; other test modules count on
+    the fallback. Put back whatever was there."""
+    import account_deletion
+    monkeypatch.setattr(account_deletion, "_team_eraser", account_deletion._team_eraser)
+
+
 def bearer(token):
     return {"Authorization": f"Bearer {token}"}
 
@@ -261,6 +318,44 @@ class TestKeySetParsing:
     def test_anything_else_is_skipped_and_the_good_key_survives(self, entry):
         keys = signing_keys.parse_key_set({"keys": [entry, public_jwk(EC_KEY, "ec-1")]})
         assert list(keys) == ["ec-1"]
+
+    def test_a_real_private_key_is_never_loaded(self):
+        """Published by mistake, a private key would verify exactly like its
+        public half, so nothing would look wrong. It is refused for what it is."""
+        private_ec = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(EC_KEY))
+        private_ec.update({"kid": "ec-private", "alg": "ES256", "use": "sig"})
+        private_rsa = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(RSA_KEY))
+        private_rsa.update({"kid": "rsa-private", "alg": "RS256", "use": "sig"})
+        assert "d" in private_ec and "d" in private_rsa
+
+        keys = signing_keys.parse_key_set(
+            {"keys": [private_ec, private_rsa, public_jwk(EC_KEY, "ec-1")]})
+        assert list(keys) == ["ec-1"]
+
+    def test_entries_that_are_skipped_do_not_use_up_the_key_limit(self):
+        skipped = [public_jwk(EC_KEY, f"for-encryption-{n}", use="enc")
+                   for n in range(signing_keys.MAX_KEYS + 4)]
+        keys = signing_keys.parse_key_set({"keys": skipped + [public_jwk(EC_KEY, "ec-1")]})
+        assert list(keys) == ["ec-1"]
+
+    def test_no_more_usable_keys_than_the_limit_are_kept(self, caplog):
+        many = [public_jwk(EC_KEY, f"ec-{n}") for n in range(signing_keys.MAX_KEYS + 3)]
+        keys = signing_keys.parse_key_set({"keys": many})
+        assert list(keys) == [f"ec-{n}" for n in range(signing_keys.MAX_KEYS)]
+        assert any("3 after those were left out" in r.getMessage() for r in caplog.records)
+
+    def test_a_document_full_of_odd_entries_does_not_flood_the_log(self, caplog):
+        odd = [public_jwk(EC_KEY, f"for-encryption-{n}", use="enc") for n in range(200)]
+        assert signing_keys.parse_key_set({"keys": odd}) == {}
+        one_by_one = [r for r in caplog.records if "Ignoring published key" in r.getMessage()]
+        assert len(one_by_one) == signing_keys.IGNORED_ENTRIES_LOGGED_ONE_BY_ONE
+        assert any(r.getMessage().startswith("195 more entries") for r in caplog.records)
+
+    def test_a_key_that_cannot_be_loaded_leaves_no_traceback(self, caplog):
+        broken = {"kty": "EC", "crv": "P-256", "kid": "broken", "x": "!!", "y": "!!"}
+        signing_keys.parse_key_set({"keys": [broken]})
+        lines = [r for r in caplog.records if "broken" in r.getMessage()]
+        assert len(lines) == 1 and not lines[0].exc_info
 
     def test_the_first_key_wins_when_an_id_repeats(self):
         keys = signing_keys.parse_key_set(
@@ -376,12 +471,36 @@ class TestPublicKeyTokens:
             assert rejected(junk).status_code == 401
         assert published.fetches == 0
 
-    def test_an_unexpected_error_while_reading_the_header_is_a_401(self, monkeypatch):
+    def test_an_unexpected_error_while_reading_the_header_is_a_401(self, monkeypatch, caplog):
         def explode(token):
             raise RuntimeError("not something PyJWT is known to raise")
 
         monkeypatch.setattr(jwt_validation.jwt, "get_unverified_header", explode)
         assert rejected(signed(EC_KEY, "ec-1")).status_code == 401
+
+        # One line naming the kind of error. A caller can repeat this at will,
+        # so no traceback and nothing of the token.
+        lines = [r for r in caplog.records if "reading a token header" in r.getMessage()]
+        assert len(lines) == 1
+        assert "RuntimeError" in lines[0].getMessage()
+        assert not lines[0].exc_info
+
+    def test_a_header_nested_too_deep_to_parse_is_a_401(self, caplog):
+        nested = "[" * 100_000 + "]" * 100_000
+        token = _b64(('{"alg": "ES256", "kid": ' + nested + "}").encode()).decode() + ".e30.AAAA"
+        assert rejected(token).status_code == 401
+        assert not any(r.exc_info for r in caplog.records)
+
+    def test_an_unexpected_error_while_verifying_is_a_401_without_a_traceback(
+        self, monkeypatch, caplog
+    ):
+        def explode(*args, **kwargs):
+            raise RuntimeError("not something PyJWT is known to raise")
+
+        monkeypatch.setattr(jwt_validation.jwt, "decode", explode)
+        assert rejected(signed(EC_KEY, "ec-1")).status_code == 401
+        lines = [r for r in caplog.records if "verifying a token" in r.getMessage()]
+        assert len(lines) == 1 and not lines[0].exc_info
 
     def test_public_key_tokens_are_refused_when_no_project_url_is_set(self, monkeypatch, published):
         import config
@@ -400,6 +519,19 @@ class TestATokenCannotChooseItsCheck:
     def both_key_types_published(self, published):
         published.publish(public_jwk(EC_KEY, "ec-1"), public_jwk(RSA_KEY, "rsa-1"))
 
+    @pytest.fixture
+    def signature_checks(self, monkeypatch):
+        """The algorithm of every signature check the server attempts."""
+        attempted = []
+        real_decode = jwt_validation._decode
+
+        def watched(token, key, algorithm, **kwargs):
+            attempted.append(algorithm)
+            return real_decode(token, key, algorithm, **kwargs)
+
+        monkeypatch.setattr(jwt_validation, "_decode", watched)
+        return attempted
+
     def _public_pem(self, private_key) -> bytes:
         return private_key.public_key().public_bytes(
             serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
@@ -414,12 +546,25 @@ class TestATokenCannotChooseItsCheck:
                 {"alg": "HS256", "typ": "JWT", "kid": kid}, claims(), self._public_pem(private_key))
             assert rejected(token).status_code == 401
 
-    def test_rs256_token_naming_the_elliptic_curve_key(self):
+    def test_rs256_token_naming_the_elliptic_curve_key(self, signature_checks):
         error = rejected(signed(RSA_KEY, "ec-1"))
         assert error.status_code == 401
+        # Refused by this server's own comparison of the two. No signature
+        # check is attempted, so the refusal does not rest on what the JWT
+        # library makes of a key of the wrong type.
+        assert error.detail == "Invalid token: algorithm does not match the signing key"
+        assert signature_checks == []
 
-    def test_es256_token_naming_the_rsa_key(self):
-        assert rejected(signed(EC_KEY, "rsa-1")).status_code == 401
+    def test_es256_token_naming_the_rsa_key(self, signature_checks):
+        error = rejected(signed(EC_KEY, "rsa-1"))
+        assert error.status_code == 401
+        assert error.detail == "Invalid token: algorithm does not match the signing key"
+        assert signature_checks == []
+
+    def test_a_public_key_token_is_checked_once_with_its_keys_algorithm(self, signature_checks):
+        assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
+        assert verify(signed(RSA_KEY, "rsa-1"))["id"] == "keys-user-1"
+        assert signature_checks == ["ES256", "RS256"]
 
     @pytest.mark.parametrize("algorithm", ["none", "None", "NONE", "HS384", "HS512", "ES384", "PS256", "EdDSA", "", None, ["ES256"], 256])
     def test_other_algorithms_are_refused(self, published, algorithm):
@@ -430,6 +575,46 @@ class TestATokenCannotChooseItsCheck:
     def test_shared_secret_tokens_are_refused_once_the_secret_is_unset(self):
         error = rejected(shared_secret_token())
         assert error.status_code == 401
+
+    def test_with_no_secret_set_the_empty_key_is_not_a_key(self, published, signature_checks):
+        """No secret configured must mean "no HS256 at all", never "HS256
+        with nothing as the key", which anyone could produce. The refusal is
+        this server's own: no signature check is even attempted, so it does
+        not rest on what the JWT library makes of an empty key."""
+        assert rejected(mac_token(b"")).status_code == 401
+        assert rejected(mac_token(b"", kid="ec-1")).status_code == 401
+        assert signature_checks == []
+        assert published.fetches == 0
+
+    @pytest.mark.parametrize("configured", ["", " ", "\t\n", '""', "''", "changeme", "x" * 31])
+    def test_a_blank_or_short_secret_is_not_a_key(self, monkeypatch, configured):
+        """What is left in a config file once the real secret is taken out:
+        nothing, a blank, a pair of quotes, a placeholder. Each would be a key
+        that anyone can guess."""
+        monkeypatch.setenv("SUPABASE_JWT_SECRET", configured)
+        assert jwt_validation.get_jwt_secret() == ""
+        for guess in {configured, configured.strip(), ""}:
+            assert rejected(mac_token(guess.encode())).status_code == 401
+
+    def test_a_secret_of_the_minimum_length_is_one(self, monkeypatch):
+        secret = "x" * jwt_validation.MIN_SHARED_SECRET_BYTES
+        monkeypatch.setenv("SUPABASE_JWT_SECRET", secret)
+        assert verify(mac_token(secret.encode()))["id"] == "keys-user-1"
+
+    def test_a_key_the_token_brings_along_is_ignored(self, published):
+        """jwk, jku, x5u, x5c: a token may say where its key is to be found.
+        The only key that counts is the published one with its kid."""
+        own_key = public_jwk(OTHER_EC_KEY, "ec-1")
+        for extra in (
+            {"jwk": own_key},
+            {"jku": "https://attacker.example.test/jwks.json"},
+            {"x5u": "https://attacker.example.test/cert.pem"},
+            {"x5c": ["AAAA"]},
+        ):
+            token = jwt.encode(
+                claims(), OTHER_EC_KEY, algorithm="ES256", headers={"kid": "ec-1", **extra})
+            assert rejected(token).status_code == 401, extra
+        assert published.fetches == 1
 
     def test_a_shared_secret_token_signed_with_the_wrong_secret(self, monkeypatch):
         monkeypatch.setenv("SUPABASE_JWT_SECRET", SHARED_SECRET)
@@ -461,6 +646,32 @@ class TestKeySetLifecycle:
         for _ in range(5):
             rejected(signed(OTHER_EC_KEY, "made-up"))
         assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
+
+    def test_retry_after_says_when_the_next_attempt_can_be(self, published, clock):
+        published.error = OSError("network is unreachable")
+        token = signed(EC_KEY, "ec-1")
+        assert rejected(token).headers["Retry-After"] == "5"     # first failure
+        clock.advance(2)
+        assert rejected(token).headers["Retry-After"] == "3"     # same attempt, 2s later
+        clock.advance(3)
+        assert rejected(token).headers["Retry-After"] == "10"    # second failure
+        for _ in range(6):
+            clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES)
+            last = rejected(token).headers["Retry-After"]
+        assert last == str(signing_keys.MIN_SECONDS_BETWEEN_FETCHES)   # never more than a minute
+
+    @pytest.mark.parametrize("next_attempt_in, expected", [
+        (None, 1), (-30, 1), (0, 1), (0.2, 1), (4.1, 5), (60, 60), (3600, 60),
+    ])
+    def test_retry_after_stays_between_a_second_and_a_minute(
+        self, monkeypatch, clock, next_attempt_in, expected
+    ):
+        """Whatever the schedule holds: never "retry at once", never a wait
+        longer than the server itself would leave the endpoint alone."""
+        monkeypatch.setattr(
+            signing_keys, "_next_fetch_at",
+            None if next_attempt_in is None else clock.now + next_attempt_in)
+        assert signing_keys.retry_after_seconds() == expected
 
     def test_unreachable_at_first_is_a_503_not_a_401(self, published, clock):
         published.error = OSError("network is unreachable")
@@ -516,16 +727,75 @@ class TestKeySetLifecycle:
         assert took < 2.0
 
     def test_an_outage_does_not_discard_the_keys_in_memory(self, published, clock):
-        verify(signed(EC_KEY, "ec-1"))
-        published.error = OSError("network is unreachable")
-        clock.advance(24 * 3600)
-        assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
+        """Not just "the token that starts the failing refresh still passes":
+        the keys must still be there after fetches have failed."""
+        token = signed(EC_KEY, "ec-1")
+
+        async def scenario():
+            await jwt_validation.verify_supabase_token(token)
+            published.error = OSError("network is unreachable")
+            for _ in range(7):  # more than a day of failed refreshes
+                clock.advance(4 * 3600)
+                # Served from memory; this check starts a refresh, which fails.
+                await jwt_validation.verify_supabase_token(token)
+                await signing_keys._background
+            return await jwt_validation.verify_supabase_token(token)
+
+        assert asyncio.run(scenario())["id"] == "keys-user-1"
+        assert published.fetches == 8
+        assert signing_keys._failures_in_a_row == 7
 
     def test_during_an_outage_a_new_key_is_a_503(self, published, clock):
         verify(signed(EC_KEY, "ec-1"))
         published.error = OSError("network is unreachable")
         clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
         assert rejected(signed(OTHER_EC_KEY, "ec-2")).status_code == 503
+        # ...and the key that was known before the outage still verifies.
+        assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
+
+    def test_shared_secret_tokens_do_not_depend_on_the_key_endpoint(
+        self, monkeypatch, published, clock
+    ):
+        monkeypatch.setenv("SUPABASE_JWT_SECRET", SHARED_SECRET)
+        published.error = OSError("network is unreachable")
+        for _ in range(3):
+            assert verify(shared_secret_token(user_id="on-the-secret"))["id"] == "on-the-secret"
+            clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES)
+
+    def test_a_long_outage_is_not_logged_once_a_minute(self, published, clock, caplog):
+        published.error = OSError("network is unreachable")
+        token = signed(EC_KEY, "ec-1")
+        for _ in range(65):
+            rejected(token)
+            clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES)
+        assert published.fetches == 65
+
+        lines = [r.getMessage() for r in caplog.records if "Could not fetch" in r.getMessage()]
+        # The first five, then the 30th and the 60th.
+        assert len(lines) == signing_keys.FAILURES_LOGGED_ONE_BY_ONE + 2
+        assert "OSError: network is unreachable" in lines[0]
+        assert lines[-1].endswith("Failed attempts in a row: 60.")
+
+    def test_the_log_says_when_the_endpoint_is_back(self, published, clock, caplog):
+        """Also when the keys are the same as before the outage: without this
+        line the log would end on "could not fetch"."""
+        caplog.set_level(logging.INFO)
+        assert asyncio.run(signing_keys.refresh()) is True
+        published.error = OSError("network is unreachable")
+        for wait in (signing_keys.MIN_SECONDS_BETWEEN_FETCHES, 5):
+            clock.advance(wait)
+            assert asyncio.run(signing_keys.refresh()) is False
+        published.error = None
+        clock.advance(10)
+        assert asyncio.run(signing_keys.refresh()) is True
+        assert any(
+            r.getMessage() == "Supabase signing keys loaded again after 2 failed attempts: ec-1 (ES256)"
+            for r in caplog.records)
+
+    def test_a_failure_without_a_message_is_still_named(self, published, caplog):
+        published.error = TimeoutError()
+        rejected(signed(EC_KEY, "ec-1"))
+        assert any("(TimeoutError)" in r.getMessage() for r in caplog.records)
 
     def test_rotation_a_token_naming_a_new_key_triggers_one_fetch(self, published, clock):
         verify(signed(EC_KEY, "ec-1"))
@@ -555,6 +825,32 @@ class TestKeySetLifecycle:
         error = asyncio.run(scenario())
         assert error.status_code == 401
         assert published.fetches == 2
+
+    def test_the_log_names_a_key_that_is_no_longer_published(self, published, clock, caplog):
+        caplog.set_level(logging.INFO)
+        published.publish(public_jwk(EC_KEY, "ec-1"), public_jwk(OTHER_EC_KEY, "ec-2"))
+        asyncio.run(signing_keys.refresh())
+
+        published.publish(public_jwk(OTHER_EC_KEY, "ec-2"))
+        clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES)
+        asyncio.run(signing_keys.refresh())
+        assert any(
+            r.getMessage() == "Supabase signing keys loaded: ec-2 (ES256). No longer published: ec-1"
+            for r in caplog.records)
+
+        published.publish()
+        clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES)
+        asyncio.run(signing_keys.refresh())
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("no longer publishes any signing key (it published: ec-2)" in line for line in warnings)
+
+    def test_an_unchanged_set_is_loaded_quietly(self, published, clock, caplog):
+        caplog.set_level(logging.INFO)
+        for _ in range(4):
+            asyncio.run(signing_keys.refresh())
+            clock.advance(signing_keys.REFRESH_AFTER_SECONDS)
+        assert published.fetches == 4
+        assert len([r for r in caplog.records if "signing keys loaded" in r.getMessage()]) == 1
 
     def test_a_fresh_set_is_not_refetched(self, published, clock):
         async def scenario():
@@ -599,6 +895,27 @@ class TestKeySetLifecycle:
         assert asyncio.run(scenario())["id"] == "keys-user-1"
         assert published.fetches == 2
 
+    def test_a_waiting_request_takes_over_a_cancelled_fetch(self, published):
+        token = signed(EC_KEY, "ec-1")
+
+        async def scenario():
+            published.gate = asyncio.Event()
+            first = asyncio.create_task(jwt_validation.verify_supabase_token(token))
+            await asyncio.sleep(0.05)   # the first is fetching
+            second = asyncio.create_task(jwt_validation.verify_supabase_token(token))
+            await asyncio.sleep(0.05)   # the second waits for it
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            await asyncio.sleep(0.05)   # the second has started a fetch of its own
+            in_flight = published.fetches
+            published.gate.set()
+            return in_flight, await second
+
+        in_flight, user = asyncio.run(scenario())
+        assert in_flight == 2
+        assert user["id"] == "keys-user-1"
+
     def test_shared_secret_traffic_keeps_the_key_set_loaded(self, monkeypatch, published):
         """While every session is still on the shared secret, the server
         already learns the public key the project will rotate to."""
@@ -613,75 +930,490 @@ class TestKeySetLifecycle:
         assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
         assert published.fetches == 1
 
+    def test_an_accepted_token_starts_nothing_while_a_fetch_is_in_flight(
+        self, monkeypatch, published
+    ):
+        monkeypatch.setenv("SUPABASE_JWT_SECRET", SHARED_SECRET)
+
+        async def scenario():
+            published.gate = asyncio.Event()
+            waiting = asyncio.create_task(
+                jwt_validation.verify_supabase_token(signed(EC_KEY, "ec-1")))
+            await asyncio.sleep(0.05)  # that request is fetching the key set
+            await jwt_validation.verify_supabase_token(shared_secret_token())
+            started = signing_keys._background
+            published.gate.set()
+            await waiting
+            return started
+
+        assert asyncio.run(scenario()) is None
+        assert published.fetches == 1
+
+    def test_an_accepted_token_starts_nothing_while_the_rate_limit_holds(
+        self, monkeypatch, published
+    ):
+        """With the key endpoint down, signed-in requests must not each start
+        a task that can only find out it is too soon to fetch."""
+        monkeypatch.setenv("SUPABASE_JWT_SECRET", SHARED_SECRET)
+        published.error = OSError("network is unreachable")
+
+        async def scenario():
+            await jwt_validation.verify_supabase_token(shared_secret_token())
+            the_attempt = signing_keys._background
+            await the_attempt  # it fails; the next may start in five seconds
+            await jwt_validation.verify_supabase_token(shared_secret_token())
+            return signing_keys._background is the_attempt
+
+        assert asyncio.run(scenario()) is True
+        assert published.fetches == 1
+
+
+class TestKeptCurrentWithoutTraffic:
+    """The keeper (``signing_keys.start``): the key set follows the project on
+    a schedule, whether or not a single request arrives."""
+
+    @pytest.fixture
+    def naps(self, monkeypatch, clock):
+        stand_in = Naps(clock)
+        monkeypatch.setattr(signing_keys, "_sleep", stand_in)
+        return stand_in
+
+    def _run(self, scenario):
+        async def with_shutdown():
+            try:
+                return await scenario()
+            finally:
+                await signing_keys.shutdown()
+
+        return asyncio.run(with_shutdown())
+
+    def test_it_fetches_at_once_and_again_ten_minutes_later(self, published, naps):
+        async def scenario():
+            signing_keys.start()
+            first_nap = await naps.napping(1)
+            fetched_by_then = published.fetches
+            naps.wake()
+            return first_nap, fetched_by_then, await naps.napping(2)
+
+        first_nap, fetched_by_then, second_nap = self._run(scenario)
+        assert fetched_by_then == 1
+        assert first_nap == second_nap == signing_keys.REFRESH_AFTER_SECONDS
+        assert published.fetches == 2
+
+    def test_a_revoked_key_stops_verifying_on_an_idle_server(self, published, naps):
+        """Nobody is signed in between the revocation and the token that tries
+        its luck: no accepted token ever triggers a refresh."""
+        token = signed(EC_KEY, "ec-1")
+
+        async def scenario():
+            signing_keys.start()
+            await naps.napping(1)
+            published.publish()  # revoked at Supabase
+            naps.wake()
+            await naps.napping(2)
+            with pytest.raises(HTTPException) as caught:
+                await jwt_validation.verify_supabase_token(token)
+            return caught.value
+
+        assert self._run(scenario).status_code == 401
+        assert published.fetches == 2
+
+    def test_a_new_key_becomes_known_on_an_idle_server(self, published, naps):
+        async def scenario():
+            signing_keys.start()
+            await naps.napping(1)
+            published.publish(public_jwk(EC_KEY, "ec-1"), public_jwk(OTHER_EC_KEY, "ec-2"))
+            naps.wake()
+            await naps.napping(2)
+            return await jwt_validation.verify_supabase_token(
+                signed(OTHER_EC_KEY, "ec-2", user_id="on-the-standby-key"))
+
+        assert self._run(scenario)["id"] == "on-the-standby-key"
+        assert published.fetches == 2  # the keeper's two; the token itself caused none
+
+    def test_a_failed_fetch_is_retried_on_the_back_off_schedule(self, published, naps):
+        published.error = OSError("network is unreachable")
+
+        async def scenario():
+            signing_keys.start()
+            for nap in range(1, 7):
+                await naps.napping(nap)
+                naps.wake()
+            await naps.napping(7)
+            published.error = None
+            naps.wake()
+            return await naps.napping(8)
+
+        assert self._run(scenario) == signing_keys.REFRESH_AFTER_SECONDS
+        assert naps.asked[:7] == [5, 10, 20, 40, 60, 60, 60]
+        assert published.fetches == 8
+
+    def test_a_fetch_made_for_a_token_moves_the_schedule(self, published, clock, naps):
+        async def scenario():
+            signing_keys.start()
+            await naps.napping(1)
+            clock.advance(300)
+            with pytest.raises(HTTPException):  # an unknown key: fetched on the spot
+                await jwt_validation.verify_supabase_token(signed(OTHER_EC_KEY, "made-up"))
+            naps.wake(after=300)  # ten minutes after the keeper's own fetch
+            return await naps.napping(2)
+
+        assert self._run(scenario) == 300  # it waits out the rest, and fetches nothing
+        assert published.fetches == 2
+
+    def test_it_outlives_an_unexpected_failure(self, published, naps, monkeypatch, caplog):
+        real_refresh = signing_keys.refresh
+
+        async def broken():
+            raise RuntimeError("a bug, not a failed fetch")
+
+        async def scenario():
+            monkeypatch.setattr(signing_keys, "refresh", broken)
+            signing_keys.start()
+            first_nap = await naps.napping(1)
+            monkeypatch.setattr(signing_keys, "refresh", real_refresh)
+            naps.wake()
+            await naps.napping(2)
+            return first_nap
+
+        assert self._run(scenario) == signing_keys.MIN_SECONDS_BETWEEN_FETCHES
+        assert published.fetches == 1
+        assert any("carries on" in r.getMessage() for r in caplog.records)
+
+    def test_it_never_spins(self, published, naps, monkeypatch):
+        """Whatever the schedule works out to, the keeper sleeps a second at least."""
+        monkeypatch.setattr(signing_keys, "_refresh_due_in", lambda: -1.0)
+
+        async def scenario():
+            signing_keys.start()
+            return await naps.napping(1)
+
+        assert self._run(scenario) == 1.0
+
+    def test_starting_twice_runs_one_keeper_and_shutdown_ends_it(self, published, naps):
+        async def scenario():
+            signing_keys.start()
+            keeper = signing_keys._keeper
+            signing_keys.start()
+            the_same = signing_keys._keeper is keeper
+            await naps.napping(1)
+            await signing_keys.shutdown()
+            return the_same, keeper.cancelled(), signing_keys._keeper
+
+        assert self._run(scenario) == (True, True, None)
+        assert published.fetches == 1
+
+    def test_shutdown_ends_a_fetch_that_is_in_flight(self, published):
+        async def scenario():
+            published.gate = asyncio.Event()  # never set: the endpoint does not answer
+            signing_keys.start()
+            keeper = signing_keys._keeper
+            while published.fetches == 0:
+                await asyncio.sleep(0)
+            await signing_keys.shutdown()
+            return keeper.cancelled()
+
+        assert asyncio.run(scenario()) is True
+        assert signing_keys._next_fetch_at is None  # a cancelled fetch did not happen
+
+    def test_nothing_starts_without_a_usable_project_url(self, monkeypatch, published, naps):
+        monkeypatch.setenv("SUPABASE_URL", "http://project.example.test")
+
+        async def scenario():
+            signing_keys.start()
+            return signing_keys._keeper
+
+        assert self._run(scenario) is None
+        assert published.fetches == 0
+
 
 class TestFetchingTheDocument:
-    """The real fetch, with only the HTTP client replaced."""
+    """The real fetch, with a transport that answers in place of the network."""
 
     @pytest.fixture(autouse=True)
-    def real_fetch(self, monkeypatch):
-        monkeypatch.undo()  # drop the fake _fetch; restore the environment below
-        monkeypatch.setenv("BREAKSIDE_AUTH_REQUIRED", "true")
-        monkeypatch.setenv("SUPABASE_URL", PROJECT_URL)
-        monkeypatch.delenv("SUPABASE_JWT_SECRET", raising=False)
-        monkeypatch.setattr(jwt_validation, "SUPABASE_JWT_SECRET", "")
-        signing_keys.reset()
+    def real_fetch(self, monkeypatch, published):
+        monkeypatch.setattr(signing_keys, "_fetch", REAL_FETCH)
 
-    def _serve(self, monkeypatch, status=200, document=None, content=None):
+    def _answer(self, monkeypatch, handler):
+        """Answer every request with ``handler(request)``; returns the requests seen."""
         import httpx
 
         seen = []
 
-        async def fake_get(client, url, **kwargs):
-            seen.append({"url": url, "follow_redirects": client.follow_redirects, **kwargs})
-            if content is not None:
-                return httpx.Response(status, content=content)
-            return httpx.Response(status, json=document)
+        def answering(request):
+            seen.append(request)
+            return handler(request)
 
-        monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+        monkeypatch.setattr(signing_keys, "_transport", httpx.MockTransport(answering))
         return seen
 
-    def test_fetches_the_well_known_address_without_following_redirects(self, monkeypatch):
-        seen = self._serve(monkeypatch, document={"keys": [public_jwk(EC_KEY, "ec-1")]})
+    def _serve(self, monkeypatch, content, status=200, **headers):
+        import httpx
+
+        if isinstance(content, (dict, list)):
+            content = json.dumps(content).encode()
+        return self._answer(
+            monkeypatch, lambda request: httpx.Response(status, headers=headers, content=body(content)))
+
+    def test_fetches_the_well_known_address_and_asks_for_no_compression(self, monkeypatch):
+        seen = self._serve(monkeypatch, {"keys": [public_jwk(EC_KEY, "ec-1")]})
         assert asyncio.run(signing_keys.refresh()) is True
-        assert seen[0]["url"] == PROJECT_URL + "/auth/v1/.well-known/jwks.json"
-        assert seen[0]["follow_redirects"] is False
+        assert str(seen[0].url) == KEYS_ADDRESS
+        assert seen[0].method == "GET"
+        assert seen[0].headers["accept-encoding"] == "identity"
         assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
         assert len(seen) == 1
 
+    def test_a_redirect_is_not_followed(self, monkeypatch):
+        import httpx
+
+        elsewhere = "https://elsewhere.example.test/jwks.json"
+
+        def handler(request):
+            if str(request.url) == elsewhere:
+                keys = json.dumps({"keys": [public_jwk(EC_KEY, "ec-1")]}).encode()
+                return httpx.Response(200, content=body(keys))
+            return httpx.Response(302, headers={"location": elsewhere})
+
+        seen = self._answer(monkeypatch, handler)
+        assert asyncio.run(signing_keys.refresh()) is False
+        assert [str(request.url) for request in seen] == [KEYS_ADDRESS]
+
+    def test_the_client_follows_no_redirect_and_times_every_operation(self):
+        import httpx
+
+        async def settings():
+            async with signing_keys._http_client() as client:
+                return client.follow_redirects, client.timeout
+
+        follows, timeout = asyncio.run(settings())
+        assert follows is False
+        assert timeout == httpx.Timeout(signing_keys.FETCH_TIMEOUT_SECONDS)
+
     @pytest.mark.parametrize("status", [301, 302, 401, 404, 500, 503])
     def test_any_status_but_200_is_a_failed_fetch(self, monkeypatch, status):
-        self._serve(monkeypatch, status=status, document={"keys": [public_jwk(EC_KEY, "ec-1")]})
+        self._serve(monkeypatch, {"keys": [public_jwk(EC_KEY, "ec-1")]}, status=status)
         assert asyncio.run(signing_keys.refresh()) is False
         assert rejected(signed(EC_KEY, "ec-1")).status_code == 503
 
     def test_a_body_that_is_not_json_is_a_failed_fetch(self, monkeypatch):
-        self._serve(monkeypatch, content=b"<html>maintenance</html>")
+        self._serve(monkeypatch, b"<html>maintenance</html>")
         assert asyncio.run(signing_keys.refresh()) is False
 
     def test_a_body_that_is_not_a_key_set_is_a_failed_fetch(self, monkeypatch):
-        self._serve(monkeypatch, document={"error": "nope"})
+        self._serve(monkeypatch, {"error": "nope"})
         assert asyncio.run(signing_keys.refresh()) is False
 
-    def test_an_oversized_body_is_a_failed_fetch(self, monkeypatch):
-        padding = json.dumps({"keys": [], "padding": "x" * signing_keys.MAX_DOCUMENT_BYTES})
-        self._serve(monkeypatch, content=padding.encode())
+    def _padded_to(self, size) -> bytes:
+        """A valid key set of exactly ``size`` bytes."""
+        document = json.dumps({"keys": [public_jwk(EC_KEY, "ec-1")], "padding": ""})
+        padded = document[:-2] + "x" * (size - len(document)) + '"}'
+        assert len(padded) == size
+        return padded.encode()
+
+    def test_a_document_of_exactly_the_size_limit_is_read(self, monkeypatch):
+        self._serve(monkeypatch, self._padded_to(signing_keys.MAX_DOCUMENT_BYTES))
+        assert asyncio.run(signing_keys.refresh()) is True
+
+    def test_one_byte_more_is_a_failed_fetch(self, monkeypatch, caplog):
+        self._serve(monkeypatch, self._padded_to(signing_keys.MAX_DOCUMENT_BYTES + 1))
+        assert asyncio.run(signing_keys.refresh()) is False
+        assert any("document too large" in r.getMessage() for r in caplog.records)
+
+    def test_a_declared_oversize_is_refused_before_the_body_is_read(self, monkeypatch):
+        import httpx
+
+        pulled = []
+
+        async def never_wanted():
+            pulled.append(1)
+            yield b'{"keys": []}'
+
+        self._answer(monkeypatch, lambda request: httpx.Response(
+            200,
+            headers={"content-length": str(signing_keys.MAX_DOCUMENT_BYTES + 1)},
+            content=never_wanted(),
+        ))
+        assert asyncio.run(signing_keys.refresh()) is False
+        assert pulled == []
+
+    def test_an_endless_body_is_dropped_at_the_limit_not_collected(self, monkeypatch):
+        import httpx
+
+        pulled = []
+
+        async def endless():
+            while True:
+                pulled.append(1)
+                yield b"x" * 16384
+
+        self._answer(monkeypatch, lambda request: httpx.Response(200, content=endless()))
+        assert asyncio.run(signing_keys.refresh()) is False
+        assert len(pulled) == signing_keys.MAX_DOCUMENT_BYTES // 16384 + 1
+
+    @pytest.mark.parametrize("encoding, pack", [("gzip", gzip.compress), ("deflate", zlib.compress)])
+    def test_an_answer_that_is_compressed_anyway_is_still_read(self, monkeypatch, encoding, pack):
+        packed = pack(json.dumps({"keys": [public_jwk(EC_KEY, "ec-1")]}).encode())
+        self._serve(monkeypatch, packed, **{"content-encoding": encoding})
+        assert asyncio.run(signing_keys.refresh()) is True
+        assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
+
+    def test_a_small_compressed_body_cannot_unfold_into_a_large_one(self, monkeypatch, caplog):
+        """Twenty megabytes that travel as twenty kilobytes. Read in full they
+        would be a valid, empty key set; they are refused at the size limit."""
+        import tracemalloc
+
+        unfolded = b'{"keys": []}' + b" " * (20 * 1024 * 1024)
+        packed = gzip.compress(unfolded)
+        del unfolded
+        assert len(packed) < signing_keys.MAX_DOCUMENT_BYTES
+
+        self._serve(monkeypatch, packed, **{"content-encoding": "gzip"})
+        tracemalloc.start()
+        try:
+            fetched = asyncio.run(signing_keys.refresh())
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert fetched is False
+        assert any("document too large" in r.getMessage() for r in caplog.records)
+        # Refused while unfolding, not after: the twenty megabytes never existed here.
+        assert peak < 4 * 1024 * 1024
+
+    def test_a_compression_nobody_asked_for_or_knows_is_a_failed_fetch(self, monkeypatch):
+        self._serve(monkeypatch, b'{"keys": []}', **{"content-encoding": "br"})
         assert asyncio.run(signing_keys.refresh()) is False
 
     def test_a_transport_error_is_a_failed_fetch(self, monkeypatch):
         import httpx
 
-        async def unreachable(client, url, **kwargs):
+        def unreachable(request):
             raise httpx.ConnectError("no route to host")
 
-        monkeypatch.setattr(httpx.AsyncClient, "get", unreachable)
+        self._answer(monkeypatch, unreachable)
         assert asyncio.run(signing_keys.refresh()) is False
         assert rejected(signed(EC_KEY, "ec-1")).status_code == 503
 
     def test_nothing_is_fetched_from_a_refused_address(self, monkeypatch):
-        seen = self._serve(monkeypatch, document={"keys": [public_jwk(EC_KEY, "ec-1")]})
+        seen = self._serve(monkeypatch, {"keys": [public_jwk(EC_KEY, "ec-1")]})
         monkeypatch.setenv("SUPABASE_URL", "http://project.example.test")
         assert asyncio.run(signing_keys.refresh()) is False
         assert seen == []
+
+    def test_a_token_cannot_send_the_server_elsewhere_for_its_key(self, monkeypatch):
+        seen = self._serve(monkeypatch, {"keys": [public_jwk(EC_KEY, "ec-1")]})
+        token = jwt.encode(claims(), OTHER_EC_KEY, algorithm="ES256", headers={
+            "kid": "the-attackers-key",
+            "jku": "https://attacker.example.test/jwks.json",
+            "x5u": "https://attacker.example.test/cert.pem",
+        })
+        assert rejected(token).status_code == 401
+        assert [str(request.url) for request in seen] == [KEYS_ADDRESS]
+
+    def test_without_a_stand_in_a_test_reaches_nothing(self):
+        """The suite's default (conftest.py): the transport refuses, so a test
+        that forgets its fake endpoint gets a failed fetch, not the network."""
+        assert asyncio.run(signing_keys.refresh()) is False
+
+
+class TestAgainstARealConnection:
+    """The limits on time and size against a real connection to a listener on
+    this machine: what a stand-in transport cannot show."""
+
+    @pytest.fixture(autouse=True)
+    def the_real_client(self, monkeypatch, published):
+        monkeypatch.setattr(signing_keys, "_fetch", REAL_FETCH)
+        monkeypatch.setattr(signing_keys, "_transport", None)
+
+    def _against(self, monkeypatch, respond, check):
+        """Run ``check()`` with SUPABASE_URL naming a listener that answers
+        every request with ``respond(writer)``."""
+        async def scenario():
+            async def handle(reader, writer):
+                try:
+                    await reader.readuntil(b"\r\n\r\n")
+                    await respond(writer)
+                except (ConnectionError, asyncio.IncompleteReadError, asyncio.CancelledError):
+                    pass
+                finally:
+                    writer.close()
+
+            server = await asyncio.start_server(handle, "127.0.0.1", 0)
+            port = server.sockets[0].getsockname()[1]
+            monkeypatch.setenv("SUPABASE_URL", f"http://127.0.0.1:{port}")
+            try:
+                return await check()
+            finally:
+                server.close()
+
+        return asyncio.run(scenario())
+
+    @staticmethod
+    async def _timed_refresh():
+        started = time.monotonic()
+        fetched = await signing_keys.refresh()
+        return fetched, time.monotonic() - started
+
+    def test_a_normal_answer(self, monkeypatch):
+        document = json.dumps({"keys": [public_jwk(EC_KEY, "ec-1")]}).encode()
+
+        async def respond(writer):
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(document) + document)
+            await writer.drain()
+
+        async def check():
+            fetched = await signing_keys.refresh()
+            user = await jwt_validation.verify_supabase_token(signed(EC_KEY, "ec-1"))
+            return fetched, user["id"]
+
+        assert self._against(monkeypatch, respond, check) == (True, "keys-user-1")
+
+    def test_a_listener_that_never_answers_is_given_up_on(self, monkeypatch, caplog):
+        monkeypatch.setattr(signing_keys, "FETCH_DEADLINE_SECONDS", 0.2)
+
+        async def respond(writer):
+            await asyncio.sleep(3600)
+
+        fetched, took = self._against(monkeypatch, respond, self._timed_refresh)
+        assert fetched is False
+        assert took < 5.0
+        assert any("TimeoutError" in r.getMessage() for r in caplog.records)
+
+    def test_a_body_that_drips_past_the_deadline_is_given_up_on(self, monkeypatch, caplog):
+        """Every single read succeeds in time; only the fetch as a whole is late."""
+        monkeypatch.setattr(signing_keys, "FETCH_DEADLINE_SECONDS", 0.3)
+
+        async def respond(writer):
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n")
+            while True:
+                writer.write(b"1\r\n \r\n")
+                await writer.drain()
+                await asyncio.sleep(0.02)
+
+        fetched, took = self._against(monkeypatch, respond, self._timed_refresh)
+        assert fetched is False
+        assert took < 5.0
+        assert any("TimeoutError" in r.getMessage() for r in caplog.records)
+
+    def test_an_endless_body_is_cut_at_the_size_limit(self, monkeypatch, caplog):
+        async def respond(writer):
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n")
+            block = b"4000\r\n" + b"x" * 16384 + b"\r\n"
+            while True:
+                writer.write(block)
+                await writer.drain()
+
+        fetched, took = self._against(monkeypatch, respond, self._timed_refresh)
+        assert fetched is False
+        assert took < 5.0  # well inside the deadline: the size limit ended it, not the clock
+        assert any("document too large" in r.getMessage() for r in caplog.records)
 
 
 # =============================================================================
@@ -761,6 +1493,17 @@ class TestWhatTheLogShows:
         verify(signed(EC_KEY, "ec-1"))
         assert any("ec-1 (ES256)" in r.getMessage() for r in caplog.records)
 
+    def test_a_key_id_cannot_break_a_log_line(self, published, caplog):
+        """Key ids come from outside. One with a line break in it must not be
+        able to write a second, made-up line into the log."""
+        caplog.set_level(logging.INFO)
+        odd = "one\nERROR a line that was never logged"
+        published.publish(public_jwk(EC_KEY, odd))
+        assert verify(signed(EC_KEY, odd))["id"] == "keys-user-1"
+        messages = [r.getMessage() for r in caplog.records]
+        assert any("one?ERROR" in message for message in messages)
+        assert not any("\n" in message for message in messages)
+
     def test_no_token_or_claim_reaches_the_log(self, caplog):
         caplog.set_level(logging.DEBUG)
         token = signed(EC_KEY, "ec-1", user_id="private-user-id", email="private@example.test")
@@ -779,12 +1522,8 @@ class TestWhatTheLogShows:
 
 class TestStartupCheck:
     @pytest.fixture(autouse=True)
-    def startup_side_effects_stay_here(self, monkeypatch):
-        """Running the app lifespan installs the real team eraser into
-        account_deletion for the rest of the process; other test modules
-        count on the fallback. Put back whatever was there."""
-        import account_deletion
-        monkeypatch.setattr(account_deletion, "_team_eraser", account_deletion._team_eraser)
+    def the_lifespan_may_run(self, startup_side_effects_stay_here):
+        pass
 
     def test_a_project_url_alone_is_enough(self):
         jwt_validation.assert_auth_configured()
@@ -817,12 +1556,48 @@ class TestStartupCheck:
         monkeypatch.setattr(config, "SUPABASE_URL", "")
         jwt_validation.assert_auth_configured()
 
-    def test_startup_begins_loading_the_keys_and_does_not_wait_for_them(self, published):
-        with TestClient(app):  # the context manager runs the lifespan
+    @pytest.mark.parametrize("too_short", ['""', "changeme", "x" * 31])
+    def test_a_secret_too_short_to_be_one_refuses_to_start(self, monkeypatch, too_short):
+        """Even with a usable project URL: such a value is a mistake, and as a
+        key it would be one that anyone can guess."""
+        monkeypatch.setenv("SUPABASE_JWT_SECRET", too_short)
+        with pytest.raises(RuntimeError) as caught:
+            jwt_validation.assert_auth_configured()
+        assert "SUPABASE_JWT_SECRET" in str(caught.value)
+        assert too_short not in str(caught.value)
+
+    @pytest.mark.parametrize("blank", ["", " ", "\t"])
+    def test_a_blank_secret_counts_as_not_set(self, monkeypatch, caplog, blank):
+        caplog.set_level(logging.INFO)
+        monkeypatch.setenv("SUPABASE_JWT_SECRET", blank)
+        jwt_validation.assert_auth_configured()  # the project URL alone is enough
+        assert any(
+            "shared secret (HS256) off (SUPABASE_JWT_SECRET is not set)" in r.getMessage()
+            for r in caplog.records)
+
+    def test_a_short_secret_is_no_obstacle_when_auth_is_off(self, monkeypatch):
+        monkeypatch.setenv("BREAKSIDE_AUTH_REQUIRED", "false")
+        monkeypatch.setenv("SUPABASE_JWT_SECRET", "changeme")
+        jwt_validation.assert_auth_configured()
+
+    def test_the_start_line_says_which_checks_are_on(self, monkeypatch, caplog):
+        caplog.set_level(logging.INFO)
+        monkeypatch.setenv("SUPABASE_JWT_SECRET", SHARED_SECRET)
+        jwt_validation.assert_auth_configured()
+        assert any(
+            r.getMessage() == "Token verification: public signing keys on, shared secret (HS256) on"
+            for r in caplog.records)
+
+    def test_startup_does_not_wait_for_the_keys_and_shutdown_ends_the_keeper(self, published):
+        published.gate = asyncio.Event()  # never set: the key endpoint does not answer
+        with TestClient(app) as started:  # the context manager runs the lifespan
+            assert started.get("/health").status_code == 200
             deadline = time.monotonic() + 2.0
             while published.fetches == 0 and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert published.fetches == 1
+            assert signing_keys._keeper is not None and not signing_keys._keeper.done()
+        assert signing_keys._keeper is None
 
     def test_startup_succeeds_while_the_endpoint_is_down(self, published):
         published.error = OSError("network is unreachable")
@@ -834,4 +1609,87 @@ class TestStartupCheck:
         with TestClient(app) as started:
             assert started.get("/health").status_code == 200
             time.sleep(0.05)
+            assert signing_keys._keeper is None
         assert published.fetches == 0
+
+
+class TestWhenNothingCanVerifyAToken:
+    """No shared secret, and a project that publishes no signing key: the one
+    broken configuration that only shows once the key set has been fetched.
+    A project still on its legacy secret and a server that lost
+    ``SUPABASE_JWT_SECRET`` is exactly this. Startup cannot refuse it, so the
+    health check and the log have to say it."""
+
+    @pytest.fixture(autouse=True)
+    def a_project_without_signing_keys(self, published):
+        published.publish()
+
+    def test_health_fails_and_the_log_says_why(self, client, caplog):
+        assert client.get("/health").status_code == 200  # nothing fetched yet: not known
+
+        refused = client.get("/api/auth/me", headers=bearer(signed(EC_KEY, "ec-1")))
+        assert refused.status_code == 401
+
+        health = client.get("/health")
+        assert health.status_code == 503
+        assert health.json() == {"status": "unhealthy", "detail": "sign-in tokens cannot be verified"}
+
+        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(errors) == 1
+        assert "SUPABASE_JWT_SECRET is not set" in errors[0]
+        assert "publishes no signing key" in errors[0]
+
+    def test_a_restart_into_this_state_fails_the_health_check(self, startup_side_effects_stay_here):
+        """What the deploy script looks at a few seconds after a restart."""
+        with TestClient(app) as started:
+            deadline = time.monotonic() + 2.0
+            while started.get("/health").status_code != 503 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert started.get("/health").status_code == 503
+
+    def test_with_the_shared_secret_set_an_empty_key_set_is_the_normal_state(
+        self, client, monkeypatch, caplog
+    ):
+        monkeypatch.setenv("SUPABASE_JWT_SECRET", SHARED_SECRET)
+        asyncio.run(signing_keys.refresh())
+        assert client.get("/health").status_code == 200
+        assert jwt_validation.verification_problem() is None
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+    def test_a_secret_too_short_to_use_does_not_count(self, client, monkeypatch):
+        monkeypatch.setenv("SUPABASE_JWT_SECRET", "changeme")
+        asyncio.run(signing_keys.refresh())
+        assert client.get("/health").status_code == 503
+
+    def test_it_heals_when_the_project_gets_a_key(self, client, published, clock):
+        asyncio.run(signing_keys.refresh())
+        assert client.get("/health").status_code == 503
+
+        published.publish(public_jwk(EC_KEY, "ec-1"))
+        clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES)
+        asyncio.run(signing_keys.refresh())
+        assert client.get("/health").status_code == 200
+
+    def test_a_key_endpoint_that_cannot_be_reached_is_not_this_fault(self, client, published, caplog):
+        """That is an outage, which may heal; tokens get a 503 meanwhile."""
+        published.error = OSError("network is unreachable")
+        asyncio.run(signing_keys.refresh())
+        assert client.get("/health").status_code == 200
+        assert jwt_validation.verification_problem() is None
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+    def test_a_server_without_auth_is_healthy_whatever_the_project_publishes(
+        self, client, monkeypatch
+    ):
+        asyncio.run(signing_keys.refresh())
+        monkeypatch.setenv("BREAKSIDE_AUTH_REQUIRED", "false")
+        assert client.get("/health").status_code == 200
+
+    def test_a_failing_check_does_not_undo_the_load(self, monkeypatch, published, caplog):
+        def broken():
+            raise RuntimeError("a bug in the check")
+
+        monkeypatch.setattr(signing_keys, "on_load", broken)
+        published.publish(public_jwk(EC_KEY, "ec-1"))
+        assert asyncio.run(signing_keys.refresh()) is True
+        assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"

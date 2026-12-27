@@ -14,9 +14,11 @@ for it (ARCHITECTURE.md § Token verification):
 - **Public key (ES256 or RS256)**, checked against the key set the project
   publishes. Needs ``SUPABASE_URL``; see ``signing_keys.py``.
 - **Shared secret (HS256)**, the project's legacy JWT secret. Accepted only
-  while ``SUPABASE_JWT_SECRET`` is set. Once a project signs with a public key
-  and its last shared-secret token has expired, unset the variable and this
-  kind of token stops being accepted at all.
+  while ``SUPABASE_JWT_SECRET`` is set, and a value under
+  ``MIN_SHARED_SECRET_BYTES`` never counts as set: a blank, a pair of quotes
+  or a placeholder would be a key anyone can guess. Once a project signs with
+  a public key and its last shared-secret token has expired, remove the
+  variable and this kind of token stops being accepted at all.
 
 A token's header selects which of the configured checks applies. It never gets
 to pick the key or the algorithm: a shared-secret token is only ever checked
@@ -47,11 +49,33 @@ except ImportError:
 security = HTTPBearer(auto_error=False)
 
 
-def get_jwt_secret() -> str:
-    """Get the JWT secret, re-reading from environment if needed."""
+# HS256 wants a key of at least 256 bits (RFC 7518, section 3.2), and Supabase's
+# own JWT secrets are longer than that. Anything shorter is not a secret this
+# server will use.
+MIN_SHARED_SECRET_BYTES = 32
+
+
+def _configured_secret() -> str:
+    """``SUPABASE_JWT_SECRET`` exactly as configured, usable or not."""
     # Re-read from environment to support testing/runtime changes
     import os
-    return os.getenv("SUPABASE_JWT_SECRET", SUPABASE_JWT_SECRET)
+    return os.getenv("SUPABASE_JWT_SECRET", SUPABASE_JWT_SECRET) or ""
+
+
+def get_jwt_secret() -> str:
+    """The shared secret that HS256 tokens are checked against, or ``""`` when
+    there is none this server will use: not set, blank, or shorter than
+    ``MIN_SHARED_SECRET_BYTES``.
+
+    The length rule matters most on the day the variable is meant to be
+    removed. A line left behind as ``SUPABASE_JWT_SECRET=""`` reaches some
+    launchers as the two quote characters, and those two characters would be
+    a working HMAC key that anyone can guess.
+    """
+    secret = _configured_secret()
+    if len(secret.strip().encode("utf-8")) < MIN_SHARED_SECRET_BYTES:
+        return ""
+    return secret
 
 
 # Signature algorithms of the tokens checked against the published key set.
@@ -68,11 +92,24 @@ def assert_auth_configured() -> None:
     lifespan in main.py, so uvicorn refuses to start, and systemd marks the
     unit failed, instead of serving a broken API.
 
+    One broken configuration cannot be seen from here: no shared secret, and
+    a project that turns out to publish no signing key. That shows only once
+    the key set has been fetched; see ``verification_problem``.
+
     Raises:
-        RuntimeError: If auth_required() and neither setting is usable.
+        RuntimeError: If auth_required() and neither setting is usable, or
+            ``SUPABASE_JWT_SECRET`` holds something too short to be a secret.
     """
     if not auth_required():
         return
+    if _configured_secret().strip() and not get_jwt_secret():
+        raise RuntimeError(
+            "SUPABASE_JWT_SECRET is set but is shorter than "
+            f"{MIN_SHARED_SECRET_BYTES} bytes, so it cannot be the project's "
+            "JWT secret: a placeholder or a pair of quotes would be a key that "
+            "anyone can guess. Set the real secret, or remove the variable "
+            "altogether if the project signs with its signing keys."
+        )
     with_secret = bool(get_jwt_secret())
     with_public_keys = signing_keys.configured()
     if not (with_secret or with_public_keys):
@@ -92,14 +129,53 @@ def assert_auth_configured() -> None:
 
 
 def start_loading_signing_keys() -> None:
-    """Begin fetching the project's public signing keys (app startup).
+    """Begin fetching the project's public signing keys, and keep them
+    current for as long as the app runs (app startup).
 
     Not awaited and never fatal: an unreachable Supabase must not keep the
     API from starting, and the keys are fetched on demand anyway. Nothing to
     do for a server that runs without auth.
     """
     if auth_required():
-        signing_keys.refresh_in_background_if_stale()
+        signing_keys.start()
+
+
+def verification_problem() -> Optional[str]:
+    """Why no token at all can be verified, or None.
+
+    ``assert_auth_configured`` refuses to start a server with neither setting.
+    This is the one fault it cannot see at startup: no usable shared secret,
+    and a project whose key set has been fetched and holds no key. A project
+    that still signs with its legacy secret and a server that lost
+    ``SUPABASE_JWT_SECRET`` looks exactly like that, and without this check it
+    would start cleanly, answer ``/health`` with 200, and refuse every
+    signed-in request. ``/health`` reports the state as a 503 and the log
+    carries the line below, so a deploy that causes it does not pass quietly.
+
+    A key set that could not be fetched yet is not this fault: that is an
+    outage that may heal, and tokens get a 503 meanwhile.
+    """
+    if not auth_required() or get_jwt_secret():
+        return None
+    if signing_keys.configured() and signing_keys.loaded_without_keys():
+        return (
+            "No sign-in token can be verified: SUPABASE_JWT_SECRET is not set "
+            "and the Supabase project publishes no signing key. Every "
+            "signed-in request is refused until the secret is set (a project "
+            "that still signs with its legacy JWT secret) or the project has "
+            "a signing key."
+        )
+    return None
+
+
+def _report_if_nothing_verifies() -> None:
+    """Runs after every key set that loads (``signing_keys.on_load``)."""
+    problem = verification_problem()
+    if problem:
+        logger.error(problem)
+
+
+signing_keys.on_load = _report_if_nothing_verifies
 
 
 def _unauthorized(detail: str) -> HTTPException:
@@ -126,9 +202,10 @@ def _decode(token: str, key: Any, algorithm: str, *, require_exp: bool = False) 
         raise _unauthorized("Invalid token audience")
     except jwt.InvalidTokenError as e:
         raise _unauthorized(f"Invalid token: {str(e)}")
-    except Exception:
-        # Nothing a caller sends as a token may turn into a 500.
-        logger.warning("Unexpected error while verifying a token", exc_info=True)
+    except Exception as exc:
+        # Nothing a caller sends as a token may turn into a 500, or into a
+        # traceback in the log for every request that repeats it.
+        logger.warning("Unexpected %s while verifying a token", type(exc).__name__)
         raise _unauthorized("Invalid token")
 
 
@@ -165,9 +242,10 @@ async def verify_supabase_token(token: str) -> dict:
         header = jwt.get_unverified_header(token)
     except jwt.InvalidTokenError as e:
         raise _unauthorized(f"Invalid token: {str(e)}")
-    except Exception:
-        # Nothing a caller sends as a token may turn into a 500.
-        logger.warning("Unexpected error while reading a token header", exc_info=True)
+    except Exception as exc:
+        # Nothing a caller sends as a token may turn into a 500, or into a
+        # traceback in the log for every request that repeats it.
+        logger.warning("Unexpected %s while reading a token header", type(exc).__name__)
         raise _unauthorized("Invalid token")
     algorithm = header.get("alg")
 
@@ -192,12 +270,12 @@ async def verify_supabase_token(token: str) -> dict:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Sign-in keys are temporarily unavailable. Try again shortly.",
-                headers={"Retry-After": "5"},
+                headers={"Retry-After": str(signing_keys.retry_after_seconds())},
             )
         if signing_key.algorithm != algorithm:
             raise _unauthorized("Invalid token: algorithm does not match the signing key")
         payload = _decode(token, signing_key.key, signing_key.algorithm, require_exp=True)
-        kind = f"public key {kid} ({signing_key.algorithm})"
+        kind = f"public key {signing_keys.printable(kid)} ({signing_key.algorithm})"
 
     else:
         raise _unauthorized("Invalid token: unsupported signing algorithm")
@@ -295,6 +373,8 @@ async def get_current_user(
 
     Raises:
         HTTPException 401: If no token provided or token is invalid
+        HTTPException 503: If the token names a signing key that is not in
+            memory while the project's key set cannot be fetched
     """
     if not auth_required():
         # Auth disabled (local dev only): use X-Test-User-Id header or a

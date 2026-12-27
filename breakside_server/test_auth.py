@@ -16,8 +16,9 @@ from main import app
 
 client = TestClient(app)
 
-# Test secret for JWT signing
-TEST_SECRET = "test-secret-key-for-testing"
+# Test secret for JWT signing. At least 32 bytes: the server uses nothing
+# shorter as a shared secret (jwt_validation.MIN_SHARED_SECRET_BYTES).
+TEST_SECRET = "test-secret-key-for-testing-" + "0123456789abcdef"
 
 
 @pytest.fixture(scope="module", autouse=True)

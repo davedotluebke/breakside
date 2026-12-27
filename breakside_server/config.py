@@ -55,6 +55,8 @@ SUPABASE_SECRET_KEY = os.getenv("SUPABASE_SECRET_KEY", "")
 SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "")
 # Legacy shared secret for token verification. Leave unset on a project whose
 # tokens are signed with a public key: SUPABASE_URL is then all that is needed.
+# The real secret is long; a value under 32 bytes (a placeholder, a pair of
+# quotes) refuses the start, and a blank one counts as not set.
 SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET", "")
 
 # Legacy auth settings (kept for potential future use)

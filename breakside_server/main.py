@@ -68,8 +68,10 @@ async def lifespan(app: FastAPI):
     # could be verified with) instead of rejecting every request after a
     # seemingly clean boot.
     assert_auth_configured()
-    # Start loading the Supabase project's public signing keys. Not awaited
-    # and never fatal: an unreachable Supabase must not keep the API from
+    # Start loading the Supabase project's public signing keys, and keep
+    # them current for as long as the app runs (a task of its own, so a key
+    # the project revokes drops out on an idle server too). Not awaited and
+    # never fatal: an unreachable Supabase must not keep the API from
     # starting, and the keys are fetched on demand anyway.
     start_loading_signing_keys()
     # Fail fast if the data dir isn't writable (and log any unwritable
@@ -92,13 +94,15 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        signing_keys.stop()
-        if poller_task:
-            stop_polling.set()
-            try:
-                await asyncio.wait_for(poller_task, timeout=RECEIVE_SHUTDOWN_SECONDS)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                poller_task.cancel()
+        try:
+            await signing_keys.shutdown()
+        finally:
+            if poller_task:
+                stop_polling.set()
+                try:
+                    await asyncio.wait_for(poller_task, timeout=RECEIVE_SHUTDOWN_SECONDS)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    poller_task.cancel()
 
 
 # Create FastAPI app.

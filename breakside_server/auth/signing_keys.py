@@ -12,6 +12,11 @@ What it guarantees (ARCHITECTURE.md § Token verification has the reasoning):
 - **A key verifies with one algorithm only**, the one its type implies
   (P-256 gives ES256, RSA gives RS256). A token never chooses how it is
   checked, and nothing in the published set can serve as an HMAC secret.
+- **The set is kept current whether or not anyone is signed in.** While the
+  app runs, a task of its own (``start``) fetches the set at startup and again
+  every ``REFRESH_AFTER_SECONDS``. A key that the project revokes therefore
+  stops being trusted within that time plus Supabase's own cache, on a server
+  nobody is using as well as on a busy one.
 - **Fetching is rate limited.** A token naming a key that is not in memory
   causes at most one fetch per ``MIN_SECONDS_BETWEEN_FETCHES``, shared by every
   request waiting on it, so junk tokens cannot make the server hammer Supabase.
@@ -19,21 +24,24 @@ What it guarantees (ARCHITECTURE.md § Token verification has the reasoning):
   to the same limit), so one network blip does not cost a minute of sign-ins.
 - **A failed fetch never discards keys.** The last set fetched successfully
   stays in use until a newer one arrives, so an outage of the discovery
-  endpoint signs nobody out. The price: a revoked key stays trusted until the
-  next successful fetch, at most ``REFRESH_AFTER_SECONDS`` plus Supabase's own
-  cache while the endpoint is reachable. Restarting the server drops every key
-  at once.
+  endpoint signs nobody out. The price: while that endpoint cannot be reached,
+  a revoked key stays trusted. Restarting the server drops every key at once.
 - **"Cannot tell" is not "invalid".** A token naming an unknown key while the
   set could not be fetched raises ``KeySetUnavailable`` (the caller answers
   503), not ``UnknownSigningKey`` (401): the client should retry, not conclude
   that its session is dead.
+- **The fetch is bounded** in time (``FETCH_DEADLINE_SECONDS`` as a whole) and
+  in size (``MAX_DOCUMENT_BYTES``, counted while reading, compressed or not).
 """
 
 import asyncio
+import json
 import logging
+import math
 import os
 import time
-from typing import Any, Dict, NamedTuple, Optional
+import zlib
+from typing import Any, Callable, Dict, NamedTuple, Optional
 from urllib.parse import urlsplit
 
 import jwt
@@ -55,8 +63,15 @@ FIRST_RETRY_SECONDS = 5              # after one that failed; doubles per failur
 FETCH_TIMEOUT_SECONDS = 5.0          # each network operation
 FETCH_DEADLINE_SECONDS = 10.0        # the fetch as a whole
 MAX_DOCUMENT_BYTES = 64 * 1024
-MAX_KEYS = 16
+MAX_KEYS = 16                        # usable keys kept from one document
 MIN_RSA_KEY_BITS = 2048
+
+# Log thinning. An endpoint that stays down is retried once a minute; its
+# first failures are each logged, after that every thirtieth. One odd document
+# may hold many entries; the first few that are ignored are each logged.
+FAILURES_LOGGED_ONE_BY_ONE = 5
+THEN_EVERY_NTH_FAILURE = 30
+IGNORED_ENTRIES_LOGGED_ONE_BY_ONE = 5
 
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
@@ -82,12 +97,24 @@ _lock: Optional[asyncio.Lock] = None
 _lock_loop: Optional[asyncio.AbstractEventLoop] = None
 _background: Optional["asyncio.Task[bool]"] = None
 _background_loop: Optional[asyncio.AbstractEventLoop] = None
+_keeper: Optional["asyncio.Task[None]"] = None
+_keeper_loop: Optional[asyncio.AbstractEventLoop] = None
 _rejected_url: Optional[str] = None
+
+# Called, without arguments, after every fetch that worked. ``jwt_validation``
+# hangs its "can anything verify a token at all?" check here; this module
+# knows nothing about the shared secret. Wiring, not state: ``reset`` keeps it.
+on_load: Optional[Callable[[], None]] = None
 
 
 def _now() -> float:
     """Monotonic seconds. A seam: tests move this clock, not the real one."""
     return time.monotonic()
+
+
+async def _sleep(seconds: float) -> None:
+    """A seam: tests replace it so that the keeper does not really wait."""
+    await asyncio.sleep(seconds)
 
 
 def supabase_url() -> str:
@@ -154,12 +181,19 @@ def _algorithm_for(jwk: Dict[str, Any]) -> Optional[str]:
     return algorithm
 
 
+def printable(kid: str) -> str:
+    """A key id as it may appear in a log line: one line, bounded."""
+    return "".join(ch if ch.isprintable() else "?" for ch in kid)[:64]
+
+
 def parse_key_set(document: Any) -> Dict[str, SigningKey]:
     """Turn a JWKS document into ``{kid: SigningKey}``.
 
     Anything that is not a public ES256 or RS256 verification key (or is an
     RSA key under ``MIN_RSA_KEY_BITS``) is skipped with a log line, so one odd
-    entry cannot take the good keys down with it.
+    entry cannot take the good keys down with it. The first ``MAX_KEYS``
+    usable keys are kept, wherever in the document they stand: entries that
+    are skipped do not count against that limit.
 
     Raises:
         ValueError: if the document is not a key set at all.
@@ -168,7 +202,16 @@ def parse_key_set(document: Any) -> Dict[str, SigningKey]:
         raise ValueError("not a JSON Web Key Set")
 
     keys: Dict[str, SigningKey] = {}
-    for jwk in document["keys"][:MAX_KEYS]:
+    ignored = 0
+    left_out = 0
+
+    def ignore(kid: str, why: str) -> None:
+        nonlocal ignored
+        ignored += 1
+        if ignored <= IGNORED_ENTRIES_LOGGED_ONE_BY_ONE:
+            logger.warning("Ignoring published key %s: %s", printable(kid), why)
+
+    for jwk in document["keys"]:
         if not isinstance(jwk, dict):
             continue
         kid = jwk.get("kid")
@@ -176,39 +219,96 @@ def parse_key_set(document: Any) -> Dict[str, SigningKey]:
             continue
         algorithm = _algorithm_for(jwk)
         if algorithm is None:
-            logger.warning(
-                "Ignoring published key %.64r: not an ES256 or RS256 verification key", kid
-            )
+            ignore(kid, "not an ES256 or RS256 verification key")
+            continue
+        if len(keys) >= MAX_KEYS:
+            left_out += 1
             continue
         try:
             public_key = jwt.PyJWK(jwk, algorithm=algorithm).key
-        except Exception:
-            logger.warning("Ignoring published key %.64r: it could not be loaded", kid, exc_info=True)
+        except Exception as exc:
+            ignore(kid, f"it could not be loaded ({type(exc).__name__})")
             continue
         if algorithm == "RS256" and getattr(public_key, "key_size", 0) < MIN_RSA_KEY_BITS:
-            logger.warning(
-                "Ignoring published key %.64r: an RSA key under %d bits", kid, MIN_RSA_KEY_BITS
-            )
+            ignore(kid, f"an RSA key under {MIN_RSA_KEY_BITS} bits")
             continue
         keys[kid] = SigningKey(public_key, algorithm)
+
+    if ignored > IGNORED_ENTRIES_LOGGED_ONE_BY_ONE:
+        logger.warning(
+            "%d more entries of the published key set were ignored the same way",
+            ignored - IGNORED_ENTRIES_LOGGED_ONE_BY_ONE,
+        )
+    if left_out:
+        logger.warning(
+            "The published key set holds more than %d usable keys; the %d after "
+            "those were left out", MAX_KEYS, left_out,
+        )
     return keys
 
 
+# A seam. None is the real network. Tests put a transport here that answers
+# in its place, and the suite's conftest one that refuses every request, so
+# no test reaches a real Supabase project.
+_transport: Any = None
+
+
+def _http_client():
+    """The HTTP client of one fetch: no redirects, every operation timed."""
+    import httpx
+
+    return httpx.AsyncClient(
+        timeout=FETCH_TIMEOUT_SECONDS,
+        follow_redirects=False,
+        transport=_transport,
+        # A stand-in transport answers everything itself; a proxy named in
+        # the environment must not route around it.
+        trust_env=_transport is None,
+    )
+
+
+def _decoded(raw: bytes, content_encoding: str) -> bytes:
+    """The document as sent, or inflated under the same size limit.
+
+    The request asks for no compression. A server that compresses anyway is
+    still read, but never past ``MAX_DOCUMENT_BYTES`` of output, so a small
+    compressed body cannot unfold into a large one in memory.
+    """
+    encoding = content_encoding.strip().lower()
+    if encoding in ("", "identity"):
+        return raw
+    if encoding in ("gzip", "x-gzip", "deflate"):
+        inflater = zlib.decompressobj(wbits=zlib.MAX_WBITS | 32)  # gzip or zlib header
+        data = inflater.decompress(raw, MAX_DOCUMENT_BYTES + 1)
+        if len(data) > MAX_DOCUMENT_BYTES:
+            raise ValueError("document too large")
+        return data
+    raise ValueError("unsupported content encoding")
+
+
 async def _fetch() -> Dict[str, SigningKey]:
-    """One GET of the discovery document. Raises on anything but a well-formed 200."""
+    """One GET of the discovery document. Raises on anything but a well-formed
+    200 of at most ``MAX_DOCUMENT_BYTES``; the body is counted while it
+    arrives, so an endless or oversized one is dropped, not collected."""
     url = jwks_url()
     if url is None:
         raise ValueError("no usable SUPABASE_URL")
 
-    import httpx
-
-    async with httpx.AsyncClient(timeout=FETCH_TIMEOUT_SECONDS, follow_redirects=False) as client:
-        response = await client.get(url, headers={"Accept": "application/json"})
-    if response.status_code != 200:
-        raise ValueError(f"HTTP {response.status_code}")
-    if len(response.content) > MAX_DOCUMENT_BYTES:
-        raise ValueError("document too large")
-    return parse_key_set(response.json())
+    headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
+    async with _http_client() as client:
+        async with client.stream("GET", url, headers=headers) as response:
+            if response.status_code != 200:
+                raise ValueError(f"HTTP {response.status_code}")
+            declared = response.headers.get("content-length", "")
+            if declared.isdigit() and int(declared) > MAX_DOCUMENT_BYTES:
+                raise ValueError("document too large")
+            raw = bytearray()
+            async for chunk in response.aiter_raw():
+                raw += chunk
+                if len(raw) > MAX_DOCUMENT_BYTES:
+                    raise ValueError("document too large")
+            content_encoding = response.headers.get("content-encoding", "")
+    return parse_key_set(json.loads(_decoded(bytes(raw), content_encoding)))
 
 
 def _refresh_lock() -> asyncio.Lock:
@@ -262,20 +362,43 @@ async def refresh() -> bool:
             delay = _retry_delay()
             finished = _now()
             _next_fetch_at = finished + delay
-            age = "never loaded" if _loaded_at is None else f"loaded {int(finished - _loaded_at)}s ago"
-            logger.warning(
-                "Could not fetch the Supabase signing keys (%s: %s). Keys in memory: %d (%s). "
-                "Next attempt in %ds at the earliest.",
-                type(exc).__name__, exc, len(_keys), age, delay,
-            )
+            if (_failures_in_a_row <= FAILURES_LOGGED_ONE_BY_ONE
+                    or _failures_in_a_row % THEN_EVERY_NTH_FAILURE == 0):
+                reason = type(exc).__name__ + (f": {exc}" if str(exc) else "")
+                age = "never loaded" if _loaded_at is None else f"loaded {int(finished - _loaded_at)}s ago"
+                logger.warning(
+                    "Could not fetch the Supabase signing keys (%s). Keys in memory: %d (%s). "
+                    "Next attempt in %ds at the earliest. Failed attempts in a row: %d.",
+                    reason, len(_keys), age, delay, _failures_in_a_row,
+                )
             return False
 
-        _failures_in_a_row = 0
-        changed = _loaded_at is None or set(keys) != set(_keys)
+        failures, _failures_in_a_row = _failures_in_a_row, 0
+        first_load = _loaded_at is None
+        gone = [kid for kid in _keys if kid not in keys]
+        new = [kid for kid in keys if kid not in _keys]
         _keys, _loaded_at = keys, _now()
         _next_fetch_at = _loaded_at + MIN_SECONDS_BETWEEN_FETCHES
-        if changed:
-            logger.info("Supabase signing keys loaded: %s", describe())
+
+        no_longer = ", ".join(printable(kid) for kid in gone)
+        if gone and not keys:
+            logger.warning(
+                "The Supabase project no longer publishes any signing key (it published: %s). "
+                "Tokens signed with a public key are refused from now on.", no_longer,
+            )
+        elif first_load or gone or new or failures:
+            again = ""
+            if failures:
+                again = f" again after {failures} failed attempt{'' if failures == 1 else 's'}"
+            logger.info(
+                "Supabase signing keys loaded%s: %s%s",
+                again, describe(), f". No longer published: {no_longer}" if gone else "",
+            )
+        if on_load is not None:
+            try:
+                on_load()
+            except Exception as exc:  # a check hung on the load must not undo it
+                logger.warning("The check that runs after a key load failed (%s)", type(exc).__name__)
         return True
 
 
@@ -304,14 +427,28 @@ async def find(kid: str) -> SigningKey:
     raise KeySetUnavailable(kid)
 
 
+def loaded_without_keys() -> bool:
+    """True when the endpoint's latest answer held no usable key at all."""
+    return _loaded_at is not None and not _keys
+
+
+def retry_after_seconds() -> int:
+    """Whole seconds until the next fetch may start: what a caller that just
+    got ``KeySetUnavailable`` should wait before it tries again."""
+    if _next_fetch_at is None:
+        return 1
+    wait = math.ceil(_next_fetch_at - _now())
+    return int(min(MIN_SECONDS_BETWEEN_FETCHES, max(1, wait)))
+
+
 def refresh_in_background_if_stale() -> None:
     """Start a refresh, without waiting for it, when the set in memory is older
     than ``REFRESH_AFTER_SECONDS`` or was never loaded.
 
     ``jwt_validation`` calls this after every token it accepts, whichever kind
-    the token is. That is how a server whose users still hold shared-secret
-    tokens learns a new public key before the first token signed with it
-    arrives, and how a revoked key drops out without a restart.
+    the token is. With the keeper running (``start``) the set is normally
+    fresh and this does nothing; it is the second line, for a process whose
+    keeper is not running.
     """
     global _background, _background_loop
     now = _now()
@@ -331,19 +468,92 @@ def refresh_in_background_if_stale() -> None:
     _background_loop = loop
 
 
+def _refresh_due_in() -> float:
+    """Seconds until the keeper should fetch again; zero or less means now."""
+    now = _now()
+    if _loaded_at is None or _failures_in_a_row:
+        # Never loaded, or the last attempt failed: as soon as the rate limit allows.
+        return 0.0 if _next_fetch_at is None else _next_fetch_at - now
+    return _loaded_at + REFRESH_AFTER_SECONDS - now
+
+
+async def _keep_current() -> None:
+    """Fetch the key set now, and again whenever it is ``REFRESH_AFTER_SECONDS``
+    old, for as long as the app runs.
+
+    This is what makes the server's view of the keys independent of traffic: a
+    key created at Supabase becomes known, and a revoked one stops being
+    trusted, on an idle server as well. A fetch that fails is retried on the
+    schedule of ``_retry_delay``.
+    """
+    while True:
+        delay = float(MIN_SECONDS_BETWEEN_FETCHES)
+        try:
+            if configured():
+                if _refresh_due_in() <= 0:
+                    await refresh()
+                delay = _refresh_due_in()
+        except Exception as exc:  # the keeper outlives anything unexpected
+            logger.warning(
+                "Keeping the Supabase signing keys current hit %s; it carries on",
+                type(exc).__name__,
+            )
+        # Never spin, never sleep past one refresh interval.
+        await _sleep(min(max(delay, 1.0), float(REFRESH_AFTER_SECONDS)))
+
+
+def start() -> None:
+    """Begin keeping the key set current (app startup). Returns at once: the
+    first fetch happens in the background, so an unreachable Supabase does
+    not hold up the start. Does nothing without a usable ``SUPABASE_URL``."""
+    global _keeper, _keeper_loop
+    if not configured():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if _keeper is not None and _keeper_loop is loop and not _keeper.done():
+        return
+    _keeper = loop.create_task(_keep_current())
+    _keeper_loop = loop
+
+
+def _cancel(task: "Optional[asyncio.Task[Any]]") -> None:
+    if task is not None and not task.done():
+        try:
+            task.cancel()
+        except RuntimeError:  # its event loop is already closed
+            pass
+
+
 def stop() -> None:
-    """Cancel a background refresh that is still running (app shutdown)."""
-    global _background, _background_loop
-    if _background is not None and not _background.done():
-        _background.cancel()
+    """Cancel the keeper and a background refresh, if they are running."""
+    global _background, _background_loop, _keeper, _keeper_loop
+    _cancel(_keeper)
+    _cancel(_background)
     _background = _background_loop = None
+    _keeper = _keeper_loop = None
+
+
+async def shutdown() -> None:
+    """``stop``, then wait until the cancelled tasks have ended (app shutdown)."""
+    loop = asyncio.get_running_loop()
+    mine = [
+        task
+        for task, task_loop in ((_keeper, _keeper_loop), (_background, _background_loop))
+        if task is not None and task_loop is loop and not task.done()
+    ]
+    stop()
+    if mine:
+        await asyncio.gather(*mine, return_exceptions=True)
 
 
 def describe() -> str:
     """The keys in memory, for a log line. Key ids are public."""
     if not _keys:
         return "no public keys published (the project signs with a shared secret only)"
-    return ", ".join(f"{kid} ({key.algorithm})" for kid, key in _keys.items())
+    return ", ".join(f"{printable(kid)} ({key.algorithm})" for kid, key in _keys.items())
 
 
 def reset() -> None:

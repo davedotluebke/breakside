@@ -11,6 +11,36 @@ def pytest_configure(config):
     )
 
 
+@pytest.fixture(autouse=True)
+def no_supabase_network(monkeypatch):
+    """No test reaches a real Supabase project.
+
+    With ``SUPABASE_URL`` set the server fetches the project's public signing
+    keys from it (``auth/signing_keys.py``), and a developer's shell may well
+    export the real one. So every test starts with no project URL, with
+    nothing in the key module's memory, and with a transport that refuses to
+    open a connection. Tests of the key set put a fake endpoint in its place
+    (``test_signing_keys.py``).
+    """
+    import httpx
+
+    import config
+    from auth import signing_keys
+
+    class NoNetwork(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            raise RuntimeError(
+                "tests do not contact Supabase: give this test a fake key endpoint"
+            )
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.setattr(config, "SUPABASE_URL", "")
+    monkeypatch.setattr(signing_keys, "_transport", NoNetwork())
+    signing_keys.reset()
+    yield
+    signing_keys.reset()
+
+
 # Users the narration authorization tests act as. Only NARRATION_COACH holds
 # coach membership on the team that owns NARRATION_GAME_ID.
 NARRATION_COACH = {"id": "narr-coach", "email": "narr-coach@test", "role": "authenticated"}

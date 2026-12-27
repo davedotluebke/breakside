@@ -144,8 +144,9 @@ def _admin_headers(admin_key: str) -> Dict[str, str]:
     """Request headers that carry a Supabase admin key.
 
     The legacy ``service_role`` key is a JWT and goes on both headers, as it
-    always has. A secret API key (``sb_secret_...``) is not a JWT: Supabase
-    wants it on ``apikey`` alone and rejects it as a bearer token.
+    always has. A secret API key (``sb_secret_...``) is not a JWT, and
+    Supabase's documentation says to send it on ``apikey``, not as a bearer
+    token.
     """
     headers = {"apikey": admin_key}
     if admin_key.startswith("eyJ") and admin_key.count(".") == 2:
@@ -170,12 +171,14 @@ async def delete_supabase_auth_user(user_id: str) -> None:
             non-2xx/404 response. The caller must abort without touching disk.
     """
     # Read through the module so a test (or a runtime env change) can patch it.
-    base_url = (getattr(config, "SUPABASE_URL", "") or "").rstrip("/")
+    # Each value is trimmed on its own: a blank SUPABASE_SECRET_KEY must not
+    # hide a legacy key that is set, and a stray space must not end up in the
+    # address (a 404 from a wrong address would read as "already gone").
+    base_url = (getattr(config, "SUPABASE_URL", "") or "").strip().rstrip("/")
     admin_key = (
-        getattr(config, "SUPABASE_SECRET_KEY", "")
-        or getattr(config, "SUPABASE_SERVICE_KEY", "")
-        or ""
-    ).strip()
+        (getattr(config, "SUPABASE_SECRET_KEY", "") or "").strip()
+        or (getattr(config, "SUPABASE_SERVICE_KEY", "") or "").strip()
+    )
 
     if not base_url or not admin_key:
         raise AuthIdentityDeletionFailed(

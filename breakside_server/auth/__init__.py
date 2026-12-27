@@ -21,6 +21,7 @@ Usage:
 from .jwt_validation import (
     get_current_user,
     get_optional_user,
+    verification_problem,
     verify_supabase_token,
 )
 
@@ -51,6 +52,7 @@ from .dependencies import (
 __all__ = [
     "get_current_user",
     "get_optional_user",
+    "verification_problem",
     "verify_supabase_token",
     "get_json_body",
     "is_admin",

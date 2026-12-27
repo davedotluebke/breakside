@@ -420,7 +420,8 @@ LEGACY_SERVICE_KEY = ".".join(
 
 
 class TestAdminKey:
-    def _delete(self, monkeypatch, *, secret_key, service_key, status=200):
+    def _delete(self, monkeypatch, *, secret_key, service_key, status=200,
+                project_url="https://project.example.test/"):
         """Run the Supabase call against a stubbed HTTP client; return what it sent."""
         import asyncio
 
@@ -437,14 +438,14 @@ class TestAdminKey:
             return httpx.Response(status, json={})
 
         monkeypatch.setattr(httpx.AsyncClient, "delete", _fake_delete)
-        monkeypatch.setattr(config, "SUPABASE_URL", "https://project.example.test/")
+        monkeypatch.setattr(config, "SUPABASE_URL", project_url)
         monkeypatch.setattr(config, "SUPABASE_SECRET_KEY", secret_key)
         monkeypatch.setattr(config, "SUPABASE_SERVICE_KEY", service_key)
         asyncio.run(account_deletion.delete_supabase_auth_user("user-123"))
         return sent
 
     def test_a_secret_api_key_goes_on_the_apikey_header_only(self, monkeypatch):
-        """It is not a JWT; Supabase rejects it as a bearer token."""
+        """It is not a JWT; Supabase says to send it on apikey, not as a bearer token."""
         sent = self._delete(monkeypatch, secret_key=SECRET_API_KEY, service_key="")
         assert sent["url"] == "https://project.example.test/auth/v1/admin/users/user-123"
         assert sent["headers"] == {"apikey": SECRET_API_KEY}
@@ -464,6 +465,19 @@ class TestAdminKey:
     def test_surrounding_whitespace_in_the_setting_is_not_sent(self, monkeypatch):
         sent = self._delete(monkeypatch, secret_key=f"  {SECRET_API_KEY}\n", service_key="")
         assert sent["headers"] == {"apikey": SECRET_API_KEY}
+
+    def test_a_blank_secret_api_key_does_not_hide_the_legacy_key(self, monkeypatch):
+        """A line left as ``SUPABASE_SECRET_KEY= `` must not turn deletion off
+        on a server whose legacy key is still set."""
+        sent = self._delete(monkeypatch, secret_key="  \n", service_key=LEGACY_SERVICE_KEY)
+        assert sent["headers"]["apikey"] == LEGACY_SERVICE_KEY
+
+    def test_whitespace_around_the_project_url_does_not_reach_the_address(self, monkeypatch):
+        """A wrong address answers 404, and a 404 reads as "already gone"."""
+        sent = self._delete(
+            monkeypatch, secret_key=SECRET_API_KEY, service_key="",
+            project_url=" https://project.example.test/ \n")
+        assert sent["url"] == "https://project.example.test/auth/v1/admin/users/user-123"
 
     def test_a_refusal_is_still_a_failure_with_the_new_key(self, monkeypatch):
         import account_deletion
