@@ -59,6 +59,7 @@ Staging uses the same production API. For development the API endpoint can be ov
 - The production API is honoured from any page.
 - A loopback or LAN address (a dev backend on `localhost`, a laptop on the same wifi) is honoured only on a **development page**: one served from a loopback or LAN host itself, or the staging site. A page on any other host accepts the production API or nothing.
 - Anything else is refused.
+- These rules decide what the app will *try*. Where the content security policy is enforced, the browser also refuses a connection to any host the policy does not name (§ Content security policy), so on such a host only the production API can be reached, whatever was saved.
 
 The saved value goes through the same rules on every load (`resolveApiOverride`, called by `store/sync.js getApiBaseUrl()`), so one saved by an older version is reduced to its origin, or dropped, the next time the app starts. Tests: `tests/unit/apiOrigin.test.mjs` (every rule, for both copies) and `tests/scenarios/32-api-override.spec.ts`.
 
@@ -155,9 +156,27 @@ The frontend is native ES modules — still no build step, no bundler; every fil
 ships to S3 as-is and runs directly in the browser.
 
 - `index.html` loads exactly one app script: `<script type="module" src="main.js">`.
-  The only other script tags are the Supabase CDN client, `vendor/xlsx.mini.min.js`
-  (both classic scripts providing the `supabase`/`XLSX` globals), and three tiny
-  inline bootstrap snippets (staging flag, icons, manifest).
+  The only other script tags are the vendored Supabase client and
+  `vendor/xlsx.mini.min.js` (both classic scripts providing the
+  `supabase`/`XLSX` globals), and `/boot.js` (next bullet). The page has no
+  inline `<script>` block at all (§ Content security policy).
+- **`/boot.js` is what has to happen before the first paint**, and so cannot
+  wait for a deferred module: the short-link bounce (`/join/<code>`,
+  `/view/<hash>`), the staging flag (`window._isStaging`), the theme
+  (`data-theme` on `<html>`, § Theming), the icon, manifest and
+  wordmark-preload links, and, as the body is parsed, the `staging` class on
+  `<body>` and the dark wordmark on the splash. It is a classic script in
+  `<head>`, ahead of every stylesheet, named by its **absolute** path:
+  `index.html` is also what a static origin answers `/view/<hash>` and
+  `/join/<code>` with, and a relative path would be looked up under those.
+  The head runs before `<body>` exists, so the two body changes are made from
+  a `MutationObserver`: its callback runs once the parser has added nodes and
+  before the browser next paints, which is when the inline scripts that used
+  to sit in the body ran. The observer is disconnected at `DOMContentLoaded`.
+  The file reaches everything through `window` and `document` and keeps no
+  globals of its own besides the two flags, so `tests/unit/boot.test.mjs` runs
+  the shipped file against a stand-in page. It is in the service worker's
+  precache like any other script (the list is built from the deployed files).
 - `main.js` is the entry point. Its top import block lists every module in the
   order the old `<script>` tags used, so top-level side effects (state init,
   DOM wiring) keep their historical relative order. Modules import what they
@@ -199,9 +218,10 @@ ships to S3 as-is and runs directly in the browser.
   are registered by name (§ Markup and text).
 - `landing/` pages are separate HTML entry points with their own self-contained
   classic scripts (they share no files with the app) and are exempt from all of
-  this. `service-worker.js` is a worker script — also classic, also exempt; it
-  caches module files at fetch time exactly like any other asset, so no SW
-  changes were needed for the migration.
+  this; so is `docs.js`, the docs page's one script. `service-worker.js` is a
+  worker script — also classic, also exempt; it caches module files at fetch
+  time exactly like any other asset, so no SW changes were needed for the
+  migration.
 
 ### Boot Splash
 
@@ -236,8 +256,9 @@ Two decisions worth knowing before changing it:
 The wordmark is `<link rel="preload" as="image">`ed in `<head>` (same file the
 header logo uses, so no extra bytes) and the module waits briefly for it, so the
 shade never flies up as an empty white panel on a cold load. In dark mode the
-panel is `--surface-page` (true black) and the preload is rewritten to the dark
-wordmark — see § Theming below.
+panel is `--surface-page` (true black), and `/boot.js`, which adds that preload
+link, names the dark wordmark instead and swaps the splash image to it before
+it is painted — see § Theming below.
 
 ### Theming (light / dark)
 
@@ -275,17 +296,20 @@ tokens).
 The default is **`dark`**, not `auto`: the app is used outdoors on a phone for
 hours at a stretch, so the battery argument wins even for a user whose device
 is set to light. That default is written in *three* places that must agree —
-`getPreference()` in theme.js, the pre-paint copy in `index.html`, and the
+`getPreference()` in theme.js, the pre-paint copy in `boot.js`, and the
 `DEFAULTS` map in [settings/advancedSettings.js](settings/advancedSettings.js).
 A user who has explicitly chosen a theme is unaffected; only "never touched it"
 resolves to the default. Resolving in JS rather than wrapping the dark block in
 a media query means the palette is defined once, and the `<meta name="theme-color">`
 / iOS status-bar style can be kept in agreement with whatever CSS decided.
 
-`index.html` carries a deliberately duplicated, minimal copy of the read-and-
-resolve step **inline in `<head>`**. Without it the app paints white and snaps
-to black. The duplicate and `theme.js` must agree on the storage key; if you
-move the setting, move both.
+`boot.js`, the classic script `index.html` loads from `<head>` (§ Module
+Loading), carries a deliberately duplicated, minimal copy of the read-and-
+resolve step. Without it the app paints white and snaps to black. The
+duplicate and `theme.js` must agree on the storage key; if you move the
+setting, move both. (`tests/unit/boot.test.mjs` runs the copy through the
+same cases: nothing stored, each stored choice, the guest toggle, storage
+that throws.)
 
 **Four rules for adding a color** (also stated at the top of tokens.css):
 
@@ -349,7 +373,9 @@ lettering on a baked white background, so on a dark surface the black half
 vanishes and the white block shows. `images/logo.wordmark.dark.png` is derived
 from it (un-composited off the white, neutral ink flipped, orange kept). An
 element opts in with `data-dark-src`; `theme.js` swaps `src` on every theme
-change. Markup **built at runtime** must call `refreshThemedImages(root)` after
+change, and `boot.js` does the first swap for images that are in the page as
+shipped (the splash), with the same `data-light-src` bookkeeping, so the two
+never undo each other. Markup **built at runtime** must call `refreshThemedImages(root)` after
 building — pass the subtree, since `document.querySelectorAll` cannot see a node
 that has not been inserted yet. `game/gameScreenPanels.js` is the live example.
 
@@ -422,6 +448,91 @@ Much of the UI is built as HTML strings (a template literal assigned to `innerHT
 Toasts have their own rule (next section): text by default, markup on request.
 
 Tests: `tests/unit/escapeHtml.test.mjs`, `tests/unit/actions.test.mjs`, `tests/unit/idKeyedTables.test.mjs`, `tests/unit/fieldRender.test.mjs` (chips and replay icons), and `tests/scenarios/31-shown-as-typed.spec.ts` (Field tab, replay field, game header, event share screen, pending-sync dialog, connections matrix).
+
+### Content security policy
+
+The static sites are served with a content security policy: a response header
+that tells the browser where a page may take script, frames, styles, fonts and
+images from, and which hosts its script may connect to. Whatever ends up in a
+page, the browser runs no script that is not one of the site's own files (or
+one of the two outside scripts named below), and sends nothing to a host that
+is not on the list.
+
+**Where it lives.** [scripts/cloudfront-csp-function.js](scripts/cloudfront-csp-function.js)
+is the policy: a CloudFront Function on the viewer-response event that adds
+the header to every response, pages and the service worker script alike. It is
+published by hand and is part of no deploy (steps in `breakside-ops`).
+`scripts/cloudfront-security-headers.json` carries the same value for a
+deployment that would rather use a response-headers policy; a unit test keeps
+the two identical. **A local server sends no policy at all**, so a page the
+policy would break looks fine on localhost. Two tests stand in for that:
+`tests/unit/contentSecurityPolicy.test.mjs` (what the pages and the shipped
+code may contain and name) and `tests/scenarios/35-content-security-policy.spec.ts`
+(the working tree served under the policy, enforced, and used).
+
+**What it allows.**
+
+| Directive | Sources | For |
+|-----------|---------|-----|
+| `script-src` | the site's own files, `https://challenges.cloudflare.com`, `https://accounts.google.com/gsi/client` | The app; the sign-in check's widget (§ Sign-in check); Google's sign-in script for the Sheets export. No `'unsafe-inline'`, no `'unsafe-eval'` |
+| `frame-src` | `https://challenges.cloudflare.com`, `https://accounts.google.com/gsi/` | The frames those two scripts open |
+| `connect-src` | the site itself, the API, the Supabase project, `wss://api.openai.com`, `https://sheets.googleapis.com`, `https://accounts.google.com/gsi/` | Sync, sign-in, the narration socket, the Sheets export. This is the list of hosts script can send anything to |
+| `style-src` | the site's own files, `'unsafe-inline'`, `https://fonts.googleapis.com`, `https://accounts.google.com/gsi/style` | `style="…"` attributes are used throughout the app, so inline styles stay allowed; Google Fonts is for the landing, docs and privacy pages only |
+| `font-src` | the site's own files, `https://fonts.gstatic.com` | |
+| `img-src` | the site's own files, `data:` | Team icons are stored inline (§ Markup and text) |
+| `media-src`, `worker-src`, `manifest-src`, `default-src` | the site's own files | Clips, the service worker, the manifest, and anything not named above |
+| `base-uri 'self'`, `object-src 'none'`, `form-action 'self'`, `frame-ancestors 'none'` | | No `<base>` pointing elsewhere, no plugins, no form posting elsewhere, nobody frames the site |
+
+**What that asks of the code.**
+
+- **No inline script, anywhere.** No page has a `<script>` block with code in
+  it, and no markup, written by hand or generated, has an `on…=` attribute
+  (§ Markup and text) or a `javascript:` address. Work that must happen before
+  the first paint is a classic script *file* loaded from `<head>`: `/boot.js`
+  for the app (§ Module Loading), `/docs.js` for the docs page. Nothing
+  evaluates a string as code (`eval`, `new Function`, a string handed to a
+  timer).
+- **A new outside host is added to the policy in the same change as the code
+  that uses it**: under the right directive in `POLICY`, and in the JSON copy.
+  The unit test fails if shipped code names a host the policy does not, and
+  also if the policy names one nothing uses, so the list cannot drift either
+  way. The function then has to be published again, and for a host the new
+  code depends on, before that code is deployed.
+- **Prefer the site's own copy.** The app page loads nothing from outside:
+  fonts, icons and the Supabase client are vendored. Each outside host is one
+  more thing the policy has to trust.
+- `mockups/` is not covered: those pages are sketches with inline script, and
+  they do not run under the policy once it is enforced.
+
+**The service worker answers only this origin's requests.** A request for
+another origin is left to the browser (no `respondWith`), as if no worker were
+installed. The reason is how a policy treats a worker: a request the worker
+re-issues with `fetch()` is checked against the *worker's* policy as a
+connection (`connect-src`), whatever the page wanted it for. A stylesheet from
+Google Fonts or the sign-in check's script, passed through the worker, would
+be refused unless that host were also on the list of hosts script may send
+data to, which is the list the policy most needs to keep short. Left to the
+browser, each is checked as what it is. The price is that such a request no
+longer gets the worker's five-second cap; the pages that make one (landing,
+docs, privacy, and the two on-demand scripts in the app) all need the network
+for what they are doing anyway. The scenario spec has a test that fails
+against a worker that passes them through.
+
+**Report-only, then enforced, host by host.** The function sends the policy as
+`Content-Security-Policy-Report-Only` (the browser logs what it would refuse
+in the console, and refuses nothing) except on the hosts listed in its
+`ENFORCE_ON`, where it sends `Content-Security-Policy`. The list is empty as
+committed. Three things to know before adding a host to it:
+
+- The policy allows no inline script, so it can be published only **after**
+  the frontend without inline script is live on that host; a page from before
+  that change breaks under it.
+- Once enforced on a host, a page there can reach only the API the policy
+  names. The `?api=` override to a backend on `localhost` (§ Live URLs) then
+  works only from a locally served page, which has no policy.
+- What the local tests cannot show: Google's real consent window, the real
+  narration socket, and iOS Safari. Those are checked on staging, in the
+  console, while the policy is still report-only there.
 
 ### Toasts (`showControllerToast`)
 
@@ -2420,9 +2531,11 @@ from Cloudflare Turnstile, and to ship before that switch is turned on.
   without a token, which a project with the switch on refuses.
   `?testMode=true` signs nobody in and is not affected. To try the flow
   locally, Cloudflare publishes test site keys that work on every host.
-- **Content security policy.** With a key set, the policy has to allow
+- **Content security policy.** The policy allows
   `https://challenges.cloudflare.com` as a script source and a frame source
-  (`scripts/cloudfront-csp-function.js`).
+  (§ Content security policy). The policy that is *published* has to be that
+  one before a key is set, or the widget is refused wherever the policy is
+  enforced.
 
 ### User Roles
 
@@ -2579,7 +2692,7 @@ with 30-day expiry (both revocable). The share URL minted by the API is
 
 | Origin | Mechanism |
 |--------|-----------|
-| www/staging (CloudFront→S3) | No `/join/*` route exists, so the S3 404 fallback serves `index.html` — an inline `<head>` shim there redirects `/join/<code>` to the canonical page before the app boots |
+| www/staging (CloudFront→S3) | A CloudFront Function answers `/join/<code>` with a redirect at the edge (`scripts/cloudfront-short-links-function.js`). Fallback for an origin without it: no `/join/*` route exists, so the S3 404 fallback serves `index.html`, whose head script (`/boot.js`) redirects `/join/<code>` to the canonical page before the app boots |
 | api.breakside.pro (FastAPI) | `routers/static_files.py` 302-redirects to the canonical page |
 
 Do NOT serve join.html directly at `/join/{code}`: the page's relative asset
@@ -2699,7 +2812,7 @@ like it, a *same-origin* bounce):
 
 | Origin | Mechanism |
 |--------|-----------|
-| www/staging (CloudFront→S3) | A CloudFront Function on the viewer-request event (`scripts/cloudfront-short-links-function.js`, deploy notes in breakside-ops) 302s to **`/?share={hash}`** at the edge, keeping any other query. Fallback for an origin without it: the S3 404 fallback serves the PWA `index.html`, whose inline `<head>` shim performs the same redirect — but only after the browser's preload scanner has already requested every relative asset under `/view/`, which is why the edge function exists. `main.js initializeApp()` checks `matchShareRoute()` BEFORE auth and hands off to `startShareGuest()` |
+| www/staging (CloudFront→S3) | A CloudFront Function on the viewer-request event (`scripts/cloudfront-short-links-function.js`, deploy notes in breakside-ops) 302s to **`/?share={hash}`** at the edge, keeping any other query. Fallback for an origin without it: the S3 404 fallback serves the PWA `index.html`, whose head script (`/boot.js`, the "shim" below) performs the same redirect — but only after the browser's preload scanner has already requested every relative asset under `/view/`, which is why the edge function exists. `main.js initializeApp()` checks `matchShareRoute()` BEFORE auth and hands off to `startShareGuest()` |
 | api.breakside.pro (FastAPI) | `routers/static_files.py` 302-redirects to the canonical www URL (`routers/shares.py share_url`) — the API host serves no copy of the app at that path |
 | localhost (dev) | `scripts/dev-server.sh` serves `index.html` for `/join/*` and `/view/*` (production's S3 `ErrorDocument` equivalent), so the same shim runs; pair a dev backend with `?api=` |
 
@@ -2724,8 +2837,8 @@ on first load gets `#shareErrorScreen`. The LIVE badge requires a missing
 `gameEndTimestamp` AND recent activity (~30 min) — an abandoned game is not
 "live". Theme: a guest follows the device (`auto`) instead of the app's
 dark default, unless a preference is stored on that origin (a coach
-opening a link on their own phone) — the pre-paint boot in `index.html`
-and `startShareGuest()` make the same call.
+opening a link on their own phone) — the pre-paint boot (`boot.js`) and
+`startShareGuest()` make the same call.
 
 **What the public payload carries** (`routers/shares.py` `_PUBLIC_*_FIELDS`,
 pinned by `test_shares.py::TestPublicGameProjection`): names/ids of the

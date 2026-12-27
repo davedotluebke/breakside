@@ -1,6 +1,6 @@
 {
   "Name": "breakside-security-headers",
-  "Comment": "Breakside security headers + CSP (report-only). See breakside-ops runbooks/security-headers.md",
+  "Comment": "Breakside security headers + CSP (report-only). The CSP value is a copy of scripts/cloudfront-csp-function.js",
   "SecurityHeadersConfig": {
     "StrictTransportSecurity": {
       "Override": true,
@@ -26,7 +26,7 @@
       {
         "Header": "Content-Security-Policy-Report-Only",
         "Override": true,
-        "Value": "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; frame-src 'none'; form-action 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com; img-src 'self' data:; media-src 'self'; connect-src 'self' https://api.breakside.pro https://mfuziqztsfqaqnnxjcrr.supabase.co wss://api.openai.com; worker-src 'self'; manifest-src 'self'"
+        "Value": "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; script-src 'self' https://challenges.cloudflare.com https://accounts.google.com/gsi/client; frame-src https://challenges.cloudflare.com https://accounts.google.com/gsi/; connect-src 'self' https://api.breakside.pro https://mfuziqztsfqaqnnxjcrr.supabase.co wss://api.openai.com https://sheets.googleapis.com https://accounts.google.com/gsi/; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com/gsi/style; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; media-src 'self'; worker-src 'self'; manifest-src 'self'"
       }
     ]
   }
