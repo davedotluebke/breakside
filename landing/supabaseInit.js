@@ -18,6 +18,12 @@
 const SUPABASE_URL = 'https://mfuziqztsfqaqnnxjcrr.supabase.co';
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1mdXppcXp0c2ZxYXFubnhqY3JyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjU3NTkzMDYsImV4cCI6MjA4MTMzNTMwNn0.ofe60cGBIC82rCoynvngiNEnXIKOyhpF_utezC8KG0w';
 
+// The fewest characters a new password may have, for landing.js and join.js.
+// A hand-kept copy of MIN_PASSWORD_LENGTH in auth/passwordRules.js, which
+// these classic scripts cannot import; tests/unit/passwordRules.test.mjs
+// fails if the two differ. See that module for which forms it applies to.
+const MIN_PASSWORD_LENGTH = 8;
+
 const noOpLock = async (name, acquireTimeout, fn) => fn();
 const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
     auth: { lock: noOpLock }

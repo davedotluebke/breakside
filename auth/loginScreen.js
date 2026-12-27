@@ -6,6 +6,7 @@
 import { exitGameScreen } from '../game/gameScreenSync.js';
 import { showSelectTeamScreen } from '../teams/teamList.js';
 import { log } from '../utils/logger.js';
+import { MIN_PASSWORD_LENGTH } from './passwordRules.js';
 
 // Track current mode: 'login' | 'signup' | 'reset'
 let authMode = 'login';
@@ -208,9 +209,11 @@ async function handleSignup(e) {
         return;
     }
     
-    // Validate password strength
-    if (password.length < 6) {
-        showAuthError('Password must be at least 6 characters');
+    // The same minimum as every other form that sets a password
+    // (auth/passwordRules.js). The input's own minlength stops a typed value
+    // first; this covers a value the browser's check does not see.
+    if (password.length < MIN_PASSWORD_LENGTH) {
+        showAuthError(`Password must be at least ${MIN_PASSWORD_LENGTH} characters`);
         return;
     }
     

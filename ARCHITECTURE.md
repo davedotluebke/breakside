@@ -2337,6 +2337,20 @@ the testing recipe are in [docs/dev-notes/password-change.md](docs/dev-notes/pas
   check against the GoTrue grant, same `updateUser`, no extras. `landing/` is
   classic scripts and cannot import `auth/passwordRules.js`, so the rules are
   hand-kept there, like `landing/apiOrigin.js`.
+- **Minimum length.** A new password needs eight characters
+  (`MIN_PASSWORD_LENGTH` in `auth/passwordRules.js`). That covers every form
+  that sets one: sign-up in the app, on the landing page and on the join page,
+  the form a reset link opens, and both change-password forms. A form that
+  asks for a password that already exists (sign-in, *current password*) has no
+  minimum, so an account made under an older rule still signs in. The number
+  is repeated where a module cannot reach, in the `minlength` and placeholder
+  of the inputs and in `landing/supabaseInit.js` for the landing scripts;
+  `tests/unit/passwordRules.test.mjs` holds every copy to the module's, and
+  `tests/scenarios/33-password-minimum.spec.ts` drives each form. The floor
+  that counts is the Supabase project's own minimum (*Authentication → Sign
+  In / Providers → Email*): set it to the same number, since the forms are
+  only a courtesy in front of it. A stricter answer from Supabase comes back
+  as `weak_password` and is shown as it is.
 
 ### User Roles
 

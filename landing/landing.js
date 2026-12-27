@@ -279,6 +279,14 @@ signupForm?.addEventListener('submit', async (e) => {
         return;
     }
 
+    // The input's own minlength stops a typed value first; this covers a
+    // value the browser's check does not see. MIN_PASSWORD_LENGTH comes from
+    // supabaseInit.js.
+    if (password.length < MIN_PASSWORD_LENGTH) {
+        showAuthMessage(`Your password needs at least ${MIN_PASSWORD_LENGTH} characters.`);
+        return;
+    }
+
     userInitiatedAuth = true;
 
     const submitBtn = signupForm.querySelector('button[type="submit"]');
@@ -476,8 +484,8 @@ changePasswordForm?.addEventListener('submit', async (e) => {
         showAccountMessage('Enter your current password.');
         return;
     }
-    if (next.length < 6) {
-        showAccountMessage('Your new password needs at least 6 characters.');
+    if (next.length < MIN_PASSWORD_LENGTH) {
+        showAccountMessage(`Your new password needs at least ${MIN_PASSWORD_LENGTH} characters.`);
         return;
     }
     if (next !== confirm) {
@@ -592,8 +600,8 @@ newPasswordForm?.addEventListener('submit', async (e) => {
 
     const password = document.getElementById('newPassword').value;
     const confirm = document.getElementById('newPasswordConfirm').value;
-    if (password.length < 6) {
-        showAuthMessage('Your new password needs at least 6 characters.');
+    if (password.length < MIN_PASSWORD_LENGTH) {
+        showAuthMessage(`Your new password needs at least ${MIN_PASSWORD_LENGTH} characters.`);
         return;
     }
     if (password !== confirm) {

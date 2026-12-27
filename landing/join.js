@@ -389,6 +389,14 @@ signupForm?.addEventListener('submit', async (e) => {
         showAuthMessage('Passwords do not match');
         return;
     }
+
+    // The input's own minlength stops a typed value first; this covers a
+    // value the browser's check does not see. MIN_PASSWORD_LENGTH comes from
+    // supabaseInit.js.
+    if (password.length < MIN_PASSWORD_LENGTH) {
+        showAuthMessage(`Your password needs at least ${MIN_PASSWORD_LENGTH} characters.`);
+        return;
+    }
     
     const submitBtn = signupForm.querySelector('button[type="submit"]');
     const originalText = submitBtn.textContent;
