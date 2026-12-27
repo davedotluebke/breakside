@@ -89,25 +89,33 @@ self.addEventListener('fetch', e => {
         return;
     }
 
-    const isSameOrigin = requestUrl.origin === self.location.origin;
+    // Another origin's request is not ours to answer: leave it to the browser
+    // (no respondWith), exactly as if no worker were installed. Such a
+    // response was never cached here anyway, which is why the app shell
+    // vendors its fonts, icons and supabase-js instead of loading them from a
+    // CDN (the landing pages still use Google Fonts, and need the network to
+    // sign in anyway).
+    //
+    // It also has to be this way under the content security policy
+    // (ARCHITECTURE.md § Content security policy). A request this worker
+    // re-issues with fetch() is checked against the worker's own policy as a
+    // CONNECTION (connect-src), whatever the page wanted it for. Passing a
+    // page's outside stylesheet, font or script through here would therefore
+    // need every such host listed among the hosts script may send data to,
+    // or the load fails once the policy is enforced.
+    if (requestUrl.origin !== self.location.origin) {
+        return;
+    }
 
     // For our OWN (largely unversioned) assets, bypass the browser HTTP cache on
     // the network attempt so a redeploy is picked up immediately instead of the
-    // browser handing back a stale cached landing.css/logo/etc. Cross-origin
-    // requests keep their normal HTTP caching and are never put in this cache,
-    // which is why the app shell vendors its fonts, icons and supabase-js
-    // instead of loading them from a CDN (the landing pages still use Google
-    // Fonts, and need the network to sign in anyway).
-    const networkFetch = isSameOrigin
-        ? fetch(reloadRequest(e.request))
-        : fetch(e.request);
-
-    const networkFirst = withTimeout(networkFetch)
+    // browser handing back a stale cached landing.css/logo/etc.
+    const networkFirst = withTimeout(fetch(reloadRequest(e.request)))
         .then(networkResponse => {
-            // Only cache successful, same-origin GET responses. Caching
-            // error responses (404/500) or opaque cross-origin responses
-            // would let stale/invalid content be served offline as valid.
-            if (isSameOrigin && networkResponse && networkResponse.ok) {
+            // Only cache successful responses. Caching an error response
+            // (404/500) would let stale/invalid content be served offline
+            // as valid.
+            if (networkResponse && networkResponse.ok) {
                 const responseClone = networkResponse.clone();
                 caches.open(cacheName)
                     .then(cache => {
@@ -117,7 +125,7 @@ self.addEventListener('fetch', e => {
             return networkResponse;
         });
 
-    if (isSameOrigin && e.request.mode === 'navigate') {
+    if (e.request.mode === 'navigate') {
         // A NAVIGATION (address bar, a tapped link, a home-screen launch) is
         // always answered by the app shell: this is a single-page app, so
         // any in-scope path — including ones that exist only as an S3 404

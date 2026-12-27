@@ -182,3 +182,40 @@ test('API requests and non-GET requests are left to the browser', async () => {
     assert.equal(await dispatch(new FakeRequest('https://api.breakside.pro/api/games')), undefined);
     assert.equal(await dispatch(new FakeRequest(ORIGIN + '/', { method: 'POST', mode: 'navigate' })), undefined);
 });
+
+// A request the worker re-issues with fetch() is checked against the WORKER's
+// content security policy as a connection (connect-src), whatever the page
+// wanted it for. So a page's outside stylesheet, font, script or API call must
+// never pass through here: under an enforced policy it would be refused unless
+// its host were on the list of hosts script may send data to. See
+// ARCHITECTURE.md § Content security policy;
+// tests/scenarios/35-content-security-policy.spec.ts shows the same thing in a
+// real browser.
+test('another origin\'s request is left to the browser, whatever it is for', async () => {
+    const { dispatch, puts } = loadWorker({ fetch: async () => { throw new Error('should not be called'); } });
+    for (const url of [
+        'https://fonts.googleapis.com/css2?family=Space+Grotesk',          // a landing page's stylesheet
+        'https://fonts.gstatic.com/s/spacegrotesk/v16/font.woff2',         // and its font
+        'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit',   // the sign-in check
+        'https://accounts.google.com/gsi/client',                          // Google's sign-in, for the Sheets export
+        'https://sheets.googleapis.com/v4/spreadsheets/abc',
+        'https://mfuziqztsfqaqnnxjcrr.supabase.co/auth/v1/user',
+        'http://localhost:8000/health',
+        'https://staging.breakside.pro/main.js',                           // a sibling site is another origin too
+        'http://www.breakside.pro/main.js',                                // and so is another scheme
+    ]) {
+        assert.equal(await dispatch(new FakeRequest(url)), undefined, url);
+        assert.equal(await dispatch(new FakeRequest(url, { mode: 'no-cors' })), undefined, url);
+    }
+    assert.deepEqual(puts, []);
+});
+
+test('this origin\'s own files are still answered here, and cached when they load', async () => {
+    const js = new FakeResponse('js');
+    const seen = [];
+    const { dispatch, puts } = loadWorker({ fetch: async req => { seen.push([req.url, req.cache]); return js; } });
+    assert.equal(await dispatch(new FakeRequest(ORIGIN + '/boot.js')), js);
+    // Fetched past the browser's HTTP cache, so a redeploy shows at once.
+    assert.deepEqual(seen, [[ORIGIN + '/boot.js', 'reload']]);
+    assert.deepEqual(puts, [ORIGIN + '/boot.js']);
+});
