@@ -65,7 +65,7 @@
                 see it, and what you can do about it. It should take about two minutes to read.
             </p>
             <p>
-                <strong>Last updated: 3 Dec 2026.</strong> Breakside is beta software and
+                <strong>Last updated: 27 Dec 2026.</strong> Breakside is beta software and
                 changes often; this page describes it as of that date.
             </p>
         </div>
@@ -99,7 +99,7 @@
                         </li>
                         <li>
                             <strong>Optional share links are public.</strong> Anyone with the link
-                            can watch the game, with no sign-in.
+                            can follow the game, or the whole event, with no sign-in.
                         </li>
                         <li>
                             <strong>Deleting really deletes, and there is no undo.</strong> A coach can
@@ -212,12 +212,13 @@
                         <li>your <strong>email address</strong> and an account ID</li>
                         <li>
                             a <strong>display name</strong> — taken from your Google profile if you
-                            sign in with Google, otherwise the part of your email before the
-                            <code>@</code>, and editable
+                            sign in with Google, or from the name you type when you create an
+                            account; otherwise the part of your email before the <code>@</code>.
+                            You can change it
                         </li>
                         <li>
-                            which <strong>teams</strong> you belong to, your role on each (coach or
-                            viewer), who invited you, and when you joined
+                            which <strong>teams</strong> you belong to, your role on each (coach,
+                            stat keeper or viewer), who invited you, and when you joined
                         </li>
                         <li>
                             <strong>invite codes</strong> you create or redeem, including a record of
@@ -252,11 +253,27 @@
                         teams, rosters, and games. This lets you track a game on a field with
                         no signal.
                     </p>
+                    <p>
+                        The app's own <strong>Sign Out</strong> button removes that local copy
+                        from the device. If part of it had not reached the server yet, a backup
+                        of it stays in your browser's storage, so an accidental sign-out can't
+                        lose an unsynced game. That backup is discarded the next time the app is
+                        opened once it is a day old, or as soon as a different account signs in
+                        on the device.
+                    </p>
+                    <p>
+                        Only that button does this. Signing out from the home page or from an
+                        invite page, or a session that ends without you signing out, leaves the
+                        local copy on the device. A few things stay after any sign-out, because
+                        they belong to the device and not to the account: your settings, team
+                        icons the app had fetched (kept under the team's name), a feedback
+                        message you had started to type, and saved narration clips if you turned
+                        those on (see <a href="#narration">Voice narration</a>).
+                    </p>
                     <div class="docs-note">
-                        When you sign out, that local copy is moved into a backup entry in your
-                        browser's storage rather than erased, so an accidental sign-out can't lose an
-                        unsynced game. It stays there until the next sign-out overwrites it. Clearing
-                        the site's data in your browser settings removes it.
+                        <strong>On a device you share</strong>, sign out with the app's Sign Out
+                        button. Clearing the site's data in the browser's settings removes
+                        everything.
                     </div>
                 </div>
             </article>
@@ -284,8 +301,8 @@
                     <ul>
                         <li>
                             <strong>Supabase</strong> — sign-in. Receives your email address and
-                            password, or your Google sign-in. No team, player, or game data is ever
-                            stored with them.
+                            password, or your Google sign-in, and the name you give when you create
+                            an account. No team, player, or game data is ever stored with them.
                         </li>
                         <li>
                             <strong>Google</strong> — only if you choose "Sign in with Google", in
@@ -295,7 +312,9 @@
                             <strong>Google Sheets</strong> — only if you choose Google Sheets in the
                             Export dialog. Picking it loads Google's sign-in, and Google asks you to
                             approve access with a Google account of your choosing (it doesn't have to be
-                            the one you sign in to Breakside with). Your browser then sends the stats you
+                            the one you sign in to Breakside with). The dialog remembers your last
+                            choice on that device, so if it was Google Sheets, Google's sign-in loads
+                            as soon as you open the dialog again. Your browser then sends the stats you
                             chose to export, including the players' names, straight to Google, which
                             creates the sheet in that account's Google Drive. Breakside asks Google only
                             for permission to create files and to open the ones it created (the
@@ -317,9 +336,10 @@
                         <li>
                             <strong>Anthropic</strong> — only after you stop narrating. Receives the
                             transcript, the names, nicknames and jersey numbers of the relevant
-                            players, and the current score. This request is made by Breakside's
-                            server, not by your browser.  In some configurations this processing may
-                            also happen on OpenAI. 
+                            players, and the current score. When you narrate a line or the squads
+                            for a scrimmage, each player's gender-matching group goes along too.
+                            This request is made by Breakside's server, not by your browser.  In
+                            some configurations this processing may also happen on OpenAI. 
                         </li>
                         <li>
                             <strong>Amazon Web Services</strong> — hosting. Handles every request to
@@ -360,8 +380,14 @@
                         it, and it would be readable by anyone who found it posted somewhere public.
                     </p>
                     <p>
-                        Links expire — the coach picks 1 day, 1 week, 1 month or 6 months, and the
-                        default is a week — and a coach can revoke a link at any time from the app.
+                        A coach can also create a link for a whole <strong>event</strong>, such as
+                        a tournament. It is public in the same way: one link that lists the
+                        event's games, opens each of them, and adds up the stats across them.
+                    </p>
+                    <p>
+                        Links expire — the coach picks 1 day, 1 week, 1 month or 6 months; the
+                        default is a week for a game and a month for an event — and a coach can
+                        revoke a link at any time from the app.
                     </p>
                 </div>
             </article>
@@ -370,10 +396,16 @@
                 <div>
                     <h3>What a share link shows</h3>
                     <p>
-                        Team and opponent names, the score, when the game started and ended, who was
-                        on the field for each point, and the play-by-play with the names of the
-                        players involved in each play. Players who appeared in the game are listed
-                        by name and nickname. Jersey numbers may be added in the future. 
+                        Team and opponent names, the score, when the game started and ended, and
+                        any game details the coach filled in for spectators (the score the game is
+                        played to, time caps, the scheduled start, the field). Who was on the
+                        field for each point, and the play-by-play with the names of the players
+                        involved in each play and the time it happened. Where a coach tracked
+                        plays on the field diagram, the link also shows <strong>where on the field
+                        each throw started and ended</strong>, next to those names: that is what
+                        the viewer's replay draws. Timeouts and injury stoppages show as such,
+                        without saying who was hurt. Players who appeared in the game are listed
+                        by name and nickname. Jersey numbers may be added in the future.
                     </p>
                     <p>
                         The page also shows the game's stats table and score chart, and anyone
@@ -382,10 +414,15 @@
                         you send it to.
                     </p>
                     <p>
-                        It deliberately leaves out: the gender-preference marker, field position
-                        coordinates, players who never took the field in that game, lines a
-                        coach has queued but not yet called, coaches' names, and the free-text
-                        descriptions attached to events.
+                        An event link shows the event's name and its list of games, with the two
+                        teams, the score and the times of each, and then each game exactly as a
+                        game link does.
+                    </p>
+                    <p>
+                        It deliberately leaves out: the gender-matching marker, jersey numbers,
+                        players who never took the field in that game, lines a coach has queued
+                        but not yet called, coaches' names, and the free-text descriptions
+                        attached to events.
                     </p>
                 </div>
             </article>
@@ -417,7 +454,9 @@
                             when you stop, Breakside's server sends the transcript, the relevant
                             players' names, nicknames and jersey numbers, and the current score to 
                             either <strong>OpenAI</strong> or <strong>Anthropic</strong>, which 
-                            works out which game events you described.
+                            works out which game events you described. When you narrate a line or
+                            the squads for a scrimmage, each player's gender-matching group is
+                            sent too, so that "two more women" can be worked out.
                         </li>
                     </ul>
                     <p>
@@ -428,11 +467,21 @@
                     <p>
                         There is one optional exception, off by default: <strong>Keep narration
                         clips on this device</strong> in Advanced Settings saves a copy of each
-                        narration's audio, transcript and result in your own browser's storage,
-                        so you can export it (for example to send us a clip that was misheard).
-                        Those clips never leave your device unless you export them yourself,
-                        are trimmed automatically after 30 days, and can be deleted at any
-                        time from the same screen. Turning the setting on shows this again.
+                        narration in your own browser's storage, so you can export it (for example
+                        to send us a clip that was misheard). A clip holds the audio, the
+                        transcript and the result, and with them the roster at that moment
+                        (names, nicknames and jersey numbers), who was on the field, which game
+                        it was and the score. Those clips never leave your device unless you
+                        export them yourself, are trimmed automatically after 30 days, and can
+                        be deleted at any time from the same screen. Turning the setting on
+                        shows this again.
+                    </p>
+                    <p>
+                        The setting and the clips belong to the device, not to your account:
+                        signing out does not remove them, and whoever uses the app on that
+                        device next can open them and would be recorded under the same setting.
+                        On a device you share, delete the clips and turn the setting off before
+                        you hand it on.
                     </p>
                     <div class="docs-note">
                         A microphone on a sideline might pick up whoever is nearby: your players, the
@@ -480,8 +529,9 @@
             <article class="docs-entry no-clip">
                 <div>
                     <p>
-                        <strong>There is no automatic expiry in Breakside.</strong> Data is kept until
-                        someone deletes it (see <a href="#deletion">Deleting things</a>).
+                        <strong>Teams, players and games do not expire.</strong> They are kept
+                        until someone deletes them (see <a href="#deletion">Deleting things</a>).
+                        A few other things go by themselves, and are listed below with the rest.
                     </p>
                     <ul>
                         <li>
@@ -510,6 +560,14 @@
                         <li>
                             <strong>Who currently holds a coaching role in a live game</strong> is
                             held in memory only and disappears when the server restarts.
+                        </li>
+                        <li>
+                            <strong>What goes by itself:</strong> a share link stops working on the
+                            date its coach chose; mail received for a team's email lists is deleted
+                            after 30 days; saved narration clips are trimmed after 30 days; the
+                            backup made by signing out with unsynced work is discarded after a day;
+                            and the server's backup copy keeps something that was erased for at most
+                            30 days.
                         </li>
                     </ul>
                 </div>
@@ -719,10 +777,15 @@
                         For bugs and feature requests, use <strong>Give Feedback</strong> in the
                         app's menu, or email the address above. Give Feedback emails your message to
                         that same inbox, along with your name and account email (so we can reply)
-                        and a few details that help track a problem down: the app version, your
-                        browser and device, the screen you were on, the current team and game, and
-                        how many changes are waiting to sync. The dialog shows the exact list before
-                        you send. Breakside's server doesn't keep a copy of the message.
+                        and details that help track a problem down: the app version and the site
+                        it came from, whether it runs as an installed app, your browser and
+                        device, the size of the screen, whether you were online, the screen you
+                        were on, the current team and your role on it, the current game and its
+                        score, how many changes are waiting to sync, and your local time and time
+                        zone. Open <em>Included with your message</em> in the dialog to see the
+                        exact list before you send. What you type is kept on your device as a
+                        draft until it is sent. Breakside's server doesn't keep a copy of the
+                        message.
                     </p>
                     <p>
                         Developers can also use the
