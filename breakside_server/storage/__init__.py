@@ -185,6 +185,7 @@ from .erasure import (
     erase_team,
     mint_tombstone_id,
     scrub_erased_from_game,
+    strip_erased_from_event,
     strip_erased_from_team,
     team_dependants,
 )
@@ -278,6 +279,7 @@ __all__ = [
     "erase_team",
     "mint_tombstone_id",
     "scrub_erased_from_game",
+    "strip_erased_from_event",
     "strip_erased_from_team",
     "team_dependants",
     "is_player_erased",

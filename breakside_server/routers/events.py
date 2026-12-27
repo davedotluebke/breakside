@@ -19,6 +19,7 @@ from ._shared import (
     require_event_team_coach,
     require_team_access,
     save_event,
+    strip_erased_from_event,
     team_exists,
     update_event,
     validate_id,
@@ -44,6 +45,8 @@ async def create_event(
         raise HTTPException(status_code=400, detail="teamId is required")
 
     event_data['gameIds'] = []
+    # A device that has not caught up with an erasure still lists the player.
+    strip_erased_from_event(event_data, event_data['teamId'])
     event_id = save_event(event_data)
     return {"status": "created", "event_id": event_id, "event": get_event(event_id)}
 
@@ -78,6 +81,9 @@ async def update_event_endpoint(
     # Preserve teamId from existing — an update can't move the event to
     # another team (authorization above checked the stored team).
     event_data['teamId'] = get_event(event_id).get('teamId')
+    # The body is the whole event as the device last saw it. A player erased
+    # since then is taken out; the rest of the edit is kept.
+    strip_erased_from_event(event_data, event_data['teamId'])
     update_event(event_id, event_data)
     return {"status": "updated", "event": get_event(event_id)}
 

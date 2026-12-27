@@ -5,6 +5,7 @@ Player records are private: reads require membership of a team the player is
 on; writes require coach access (see auth.dependencies).
 """
 import logging
+import os
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException
@@ -382,7 +383,14 @@ async def erase_player_endpoint(
     except ErasureBlocked as exc:
         # Refused before touching anything, so nothing is half-erased. 409:
         # the request is valid, the server's state (file ownership) is not.
-        logger.error("Player erasure refused for %s: %s", player_id, exc)
+        # The log names the directories, which is what an operator fixes, and
+        # not the files: a player's own file is named after the player.
+        directories = sorted({os.path.dirname(path) for path in exc.paths})
+        logger.error(
+            "Player erasure refused: %d file(s) in unwritable directories (%s%s)",
+            len(exc.paths), ", ".join(directories[:5]),
+            " ..." if len(directories) > 5 else "",
+        )
         raise HTTPException(
             status_code=409,
             detail=(
@@ -391,8 +399,7 @@ async def erase_player_endpoint(
                 "Nothing was changed. Fix the directory ownership and retry."
             ),
         )
-    logger.info(
-        "ERASED player %s -> %s: %s", player_id, result["tombstoneId"],
-        result["counts"],
-    )
+    # The stand-in and the counts, not the ID: the ID is made from the name,
+    # and the log outlives the erasure.
+    logger.info("ERASED a player, now %s: %s", result["tombstoneId"], result["counts"])
     return _erasure_response(result, "erased")

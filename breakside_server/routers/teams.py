@@ -523,5 +523,6 @@ async def erase_team_endpoint(
         erase_team, team_id, erase_orphaned_players=erase_orphaned_players,
         allowed_teams=erase_scope(user), requested_by=user["id"],
     )
-    logger.info("ERASED team %s: %s", team_id, result["counts"])
+    # Counts only: a team's ID is made from its name.
+    logger.info("ERASED a team: %s", result["counts"])
     return _team_erasure_response(result, "erased")

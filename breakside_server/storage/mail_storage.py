@@ -33,6 +33,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from . import tombstones
 from ._config import config
 from .file_utils import atomic_write_json, entity_lock
 from .json_index import JsonIndex
@@ -478,6 +479,36 @@ def _clean_contact_updates(updates: Dict[str, Any]) -> Dict[str, Any]:
     return clean
 
 
+ERASED_PLAYER_MESSAGE = "That player was permanently erased and cannot be added again."
+
+
+def _erased_among(team_id: str, player_ids: Iterable[Any]) -> set:
+    """Which of ``player_ids`` were permanently erased, as far as this team
+    is concerned (storage/tombstones.py)."""
+    ids = [i for i in player_ids if isinstance(i, str)]
+    if not ids or not tombstones.any_erased_players():
+        return set()
+    erased, _ = tombstones.lookup_for_team(team_id, ids)
+    return set(erased)
+
+
+def _drop_erased_players(team_id: str, clean: Dict[str, Any]) -> set:
+    """Take permanently erased players out of an inbound ``playerIds``.
+
+    The admin screen sends what it has loaded, so one that was opened before
+    an erasure still lists the player. The rest of the edit is kept. Returns
+    the IDs that were dropped; what the record then needs (a parent has to be
+    linked to somebody) is for the validators that follow.
+    """
+    ids = clean.get("playerIds")
+    if not ids:
+        return set()
+    erased = _erased_among(team_id, ids)
+    if erased:
+        clean["playerIds"] = [i for i in ids if i not in erased]
+    return erased
+
+
 def _validate_contact(directory: Dict[str, Any], contact: Dict[str, Any],
                       *, exclude_id: Optional[str] = None) -> None:
     """Cross-record rules: alias unique within the team; a player contact
@@ -529,6 +560,8 @@ def add_mail_contact(team_id: str, contact: Dict[str, Any]) -> Dict[str, Any]:
     clean = _clean_contact_updates(contact)
     if "kind" not in clean or "name" not in clean:
         raise ValueError("kind and name are required.")
+    if _drop_erased_players(team_id, clean) and clean["kind"] == "player":
+        raise ValueError(ERASED_PLAYER_MESSAGE)
     emails = clean.get("emails", [])
     record = {
         "id": _new_id("mc"),
@@ -570,6 +603,7 @@ def update_mail_contact(team_id: str, contact_id: str, updates: Dict[str, Any]) 
     clears every recorded bounce so the addresses are delivered to again;
     nothing else may write bounce state."""
     clean = _clean_contact_updates(updates)
+    _drop_erased_players(team_id, clean)
     clear_bounce = any(k in updates and updates[k] is None for k in ("bounce", "bounces"))
     with entity_lock(f"mail:{team_id}"):
         directory = get_mail_directory(team_id)
@@ -613,6 +647,8 @@ def add_player_contacts(team_id: str, players: Iterable[Tuple[str, str, str]]) -
     that already have one. Used by the alias sync; aliases are pre-computed
     by the caller (mail/directory.py) against the current directory."""
     added = []
+    players = list(players)
+    erased = _erased_among(team_id, [player_id for player_id, _, _ in players])
     with entity_lock(f"mail:{team_id}"):
         directory = get_mail_directory(team_id)
         if directory is None:
@@ -620,7 +656,7 @@ def add_player_contacts(team_id: str, players: Iterable[Tuple[str, str, str]]) -
         have = {c["playerIds"][0] for c in directory["contacts"]
                 if c["kind"] == "player" and c.get("playerIds")}
         for player_id, name, alias in players:
-            if player_id in have:
+            if player_id in have or player_id in erased:
                 continue
             record = {
                 "id": _new_id("mc"),
@@ -752,6 +788,7 @@ def add_mail_event(team_id: str, event: Dict[str, Any]) -> Dict[str, Any]:
     clean = _clean_event_updates(event)
     if "slug" not in clean or "name" not in clean:
         raise ValueError("slug and name are required.")
+    _drop_erased_players(team_id, clean)
     with entity_lock(f"mail:{team_id}"):
         directory = get_mail_directory(team_id)
         if directory is None:
@@ -788,6 +825,7 @@ def update_mail_event(team_id: str, event_id: str, updates: Dict[str, Any]) -> O
     """Edit an event list's name, address name, settings, linked tournament
     event or the roster players on it. None when the list does not exist."""
     clean = _clean_event_updates(updates)
+    _drop_erased_players(team_id, clean)
     with entity_lock(f"mail:{team_id}"):
         directory = get_mail_directory(team_id)
         if directory is None:
@@ -863,6 +901,9 @@ def add_mail_event_contact(team_id: str, event_id: str, contact: Dict[str, Any])
     clean = _clean_contact_updates(contact)
     if "kind" not in clean or "name" not in clean:
         raise ValueError("kind and name are required.")
+    # An erased pickup player is not let back in under a fresh id either.
+    if _drop_erased_players(team_id, clean) and clean["kind"] == "player":
+        raise ValueError(ERASED_PLAYER_MESSAGE)
     emails = clean.get("emails", [])
     with entity_lock(f"mail:{team_id}"):
         directory = get_mail_directory(team_id)
@@ -901,6 +942,7 @@ def update_mail_event_contact(team_id: str, event_id: str, contact_id: str,
     clean = _clean_contact_updates(updates)
     clean.pop("kind", None)        # a pickup stays a pickup, a guardian a guardian
     clean.pop("alias", None)       # and nobody on an event list has an address of their own
+    _drop_erased_players(team_id, clean)
     clear_bounce = any(k in updates and updates[k] is None for k in ("bounce", "bounces"))
     with entity_lock(f"mail:{team_id}"):
         directory = get_mail_directory(team_id)
@@ -1100,33 +1142,46 @@ def read_mail_log(team_id: str, limit: int = 100) -> List[Dict[str, Any]]:
     return entries
 
 
-def _rewrite_log(team_id: str, keep) -> int:
-    """Drop log lines for which ``keep(entry)`` is false. Returns dropped count."""
+def _rewrite_log(team_id: str, keep, edit=None, *, dry_run: bool = False) -> Tuple[int, int]:
+    """Drop log lines for which ``keep(entry)`` is false, and change the ones
+    for which ``edit(entry)`` (which edits the entry in place) answers true.
+    Returns ``(dropped, edited)``. With ``dry_run`` nothing is written.
+
+    A line that cannot be parsed is kept as it is.
+    """
     log_dir = _log_dir(team_id)
     if not log_dir.exists():
-        return 0
-    dropped = 0
+        return 0, 0
+    dropped = edited = 0
     with entity_lock(f"mail-log:{team_id}"):
-        for path in log_dir.glob("*.jsonl"):
+        for path in sorted(log_dir.glob("*.jsonl")):
             with open(path, "r") as f:
                 lines = f.readlines()
             kept = []
+            touched = False
             for line in lines:
                 try:
                     entry = json.loads(line)
                 except json.JSONDecodeError:
                     kept.append(line)
                     continue
-                if keep(entry):
+                if not isinstance(entry, dict):
                     kept.append(line)
-                else:
+                elif not keep(entry):
                     dropped += 1
-            if dropped:
+                    touched = True
+                elif edit is not None and edit(entry):
+                    kept.append(json.dumps(entry) + "\n")
+                    edited += 1
+                    touched = True
+                else:
+                    kept.append(line)
+            if touched and not dry_run:
                 tmp = path.with_suffix(".jsonl.tmp")
                 with open(tmp, "w") as f:
                     f.writelines(kept)
                 tmp.replace(path)
-    return dropped
+    return dropped, edited
 
 
 # ==========================================================================
@@ -1561,54 +1616,113 @@ def _drop_player_from_contacts(contacts: List[Dict[str, Any]], player_id: str,
     return kept, removed, changed
 
 
+def _rewrite_contact_notes(contacts: List[Dict[str, Any]], rewrite) -> int:
+    """Run ``rewrite`` over each contact's notes. Returns how many changed."""
+    changed = 0
+    for contact in contacts:
+        notes = contact.get("notes")
+        if not isinstance(notes, str) or not notes:
+            continue
+        rewritten, hits = rewrite(notes)
+        if hits:
+            contact["notes"] = rewritten
+            contact["updatedAt"] = _now()
+            changed += 1
+    return changed
+
+
 def scrub_player_from_mail(player_id: str, *, dry_run: bool = False,
-                           teams: Optional[Iterable[str]] = None) -> Dict[str, int]:
+                           teams: Optional[Iterable[str]] = None,
+                           rewrite=None,
+                           text_teams: Iterable[str] = ()) -> Dict[str, int]:
     """Remove a player from the mail directories.
 
     Drops the player's own contact (and with it their alias address), unlinks
     them from every guardian and removes guardians left with no player, does
     the same on each event list (where a pickup player and their guardians
     are kept), drops quarantined mail addressed to the alias, and deletes log
-    lines that name the alias or a removed contact's address. Returns
-    ``{"contacts": n, "quarantine": n, "logLines": n}``.
+    lines that name the alias or a removed contact's address.
+
+    ``rewrite`` takes the player's name out of a line of free text
+    (``text -> (text, hits)``, see ``storage.erasure.free_text_rewriter``).
+    With one given, the subjects in the log and the notes on the contacts
+    that stay are run through it, in every directory that mentions the player
+    and in the directories of ``text_teams`` (the teams that hold the player
+    some other way).
+
+    Returns ``{"contacts", "quarantine", "logLines", "freeText",
+    "textChecked", "heldText"}``: contacts removed, held messages removed, log
+    lines removed, subjects and notes rewritten, directories whose free text
+    was looked through, and held messages whose subject names the player
+    (those are left as they are: the message itself would still say it, and
+    held mail is deleted after ``QUARANTINE_TTL_DAYS`` days).
 
     With ``teams`` given, only those teams' directories are touched; None
-    means every team's. A directory that does not mention the player is
-    neither rewritten nor has its logs read.
+    means every team's. A directory that neither mentions the player nor is
+    in ``text_teams`` is not rewritten and its logs are not read.
     """
-    counts = {"contacts": 0, "quarantine": 0, "logLines": 0}
+    counts = {"contacts": 0, "quarantine": 0, "logLines": 0,
+              "freeText": 0, "textChecked": 0, "heldText": 0}
+    wanted_text = {t for t in text_teams if isinstance(t, str)} if rewrite else set()
+
+    def edit_subject(entry: Dict[str, Any]) -> bool:
+        subject = entry.get("subject")
+        if not isinstance(subject, str) or not subject:
+            return False
+        rewritten, hits = rewrite(subject)
+        if hits:
+            entry["subject"] = rewritten
+        return bool(hits)
+
     for directory in _directories_of(teams):
         team_id = directory.get("teamId")
-        if not team_id or not _links_player(directory, player_id):
+        if not team_id:
+            continue
+        if not (_links_player(directory, player_id) or team_id in wanted_text):
             continue
         with entity_lock(f"mail:{team_id}"):
             directory = get_mail_directory(team_id)
-            if directory is None or not _links_player(directory, player_id):
+            if directory is None:
+                continue
+            linked = _links_player(directory, player_id)
+            read_text = rewrite is not None and (linked or team_id in wanted_text)
+            if not linked and not read_text:
                 continue
             slug = directory["slug"]
             removed_emails: set = set()
             removed_aliases: set = set()
+            changed = False
 
-            kept, removed, changed = _drop_player_from_contacts(
-                directory["contacts"], player_id, removed_emails, removed_aliases)
-            counts["contacts"] += removed
-            directory["contacts"] = kept
-
-            # An event list the player was going to forgets them too, and a
-            # pickup player's own entry (with their guardians) is kept there.
-            for event in directory.get("events", []):
-                event_changed = False
-                if player_id in (event.get("playerIds") or []):
-                    event["playerIds"] = [p for p in event["playerIds"] if p != player_id]
-                    event_changed = True
-                kept, removed, contacts_changed = _drop_player_from_contacts(
-                    event.get("contacts") or [], player_id, removed_emails, set())
+            if linked:
+                kept, removed, changed = _drop_player_from_contacts(
+                    directory["contacts"], player_id, removed_emails, removed_aliases)
                 counts["contacts"] += removed
-                if contacts_changed:
-                    event["contacts"] = kept
-                    event_changed = True
-                if event_changed:
-                    event["updatedAt"] = _now()
+                directory["contacts"] = kept
+
+                # An event list the player was going to forgets them too, and a
+                # pickup player's own entry (with their guardians) is kept there.
+                for event in directory.get("events", []):
+                    event_changed = False
+                    if player_id in (event.get("playerIds") or []):
+                        event["playerIds"] = [p for p in event["playerIds"] if p != player_id]
+                        event_changed = True
+                    kept, removed, contacts_changed = _drop_player_from_contacts(
+                        event.get("contacts") or [], player_id, removed_emails, set())
+                    counts["contacts"] += removed
+                    if contacts_changed:
+                        event["contacts"] = kept
+                        event_changed = True
+                    if event_changed:
+                        event["updatedAt"] = _now()
+                        changed = True
+
+            if read_text:
+                counts["textChecked"] += 1
+                notes = _rewrite_contact_notes(directory["contacts"], rewrite)
+                for event in directory.get("events", []):
+                    notes += _rewrite_contact_notes(event.get("contacts") or [], rewrite)
+                if notes:
+                    counts["freeText"] += notes
                     changed = True
 
             if changed and not dry_run:
@@ -1620,17 +1734,18 @@ def scrub_player_from_mail(player_id: str, *, dry_run: bool = False,
                     counts["quarantine"] += 1
                     if not dry_run:
                         remove_mail_quarantine(team_id, item["id"])
+                elif read_text and isinstance(item.get("subject"), str) \
+                        and rewrite(item["subject"])[1]:
+                    counts["heldText"] += 1
 
             def keep(entry: Dict[str, Any]) -> bool:
                 return not (
                     entry.get("list") in alias_locals
                     or (entry.get("from") and entry.get("from") in removed_emails)
                 )
-            if dry_run:
-                for entry in read_mail_log(team_id, limit=1_000_000):
-                    if not keep(entry):
-                        counts["logLines"] += 1
-            else:
-                counts["logLines"] += _rewrite_log(team_id, keep)
+            dropped, edited = _rewrite_log(
+                team_id, keep, edit_subject if read_text else None, dry_run=dry_run)
+            counts["logLines"] += dropped
+            counts["freeText"] += edited
             counts["logLines"] += scrub_mail_delivery(team_id, removed_emails, dry_run=dry_run)
     return counts
