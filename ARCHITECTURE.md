@@ -51,7 +51,16 @@ Breakside uses a hybrid architecture with a Progressive Web App (PWA) frontend h
 | **API** | https://api.breakside.pro | EC2 → FastAPI |
 | **Health Check** | https://api.breakside.pro/health | EC2 |
 
-Staging uses the same production API. The API endpoint can be overridden via `?api=<url>` query parameter (saved to localStorage, clear with `?api=reset`).
+Staging uses the same production API. For development the API endpoint can be overridden with the `?api=<url>` query parameter (saved to localStorage, cleared with `?api=reset`).
+
+**What the override honours** ([utils/apiOrigin.js](utils/apiOrigin.js); `landing/apiOrigin.js` is its twin for the landing pages). The API base is where every request goes, a signed-in user's token attached, so the value is never used as typed:
+
+- Only its **origin** (scheme, host, port) is saved and used. A path, query, fragment or user name in the value is dropped, so a request is always `<origin>/api/…`.
+- The production API is honoured from any page.
+- A loopback or LAN address (a dev backend on `localhost`, a laptop on the same wifi) is honoured only on a **development page**: one served from a loopback or LAN host itself, or the staging site. A page on any other host accepts the production API or nothing.
+- Anything else is refused.
+
+The saved value goes through the same rules on every load (`resolveApiOverride`, called by `store/sync.js getApiBaseUrl()`), so one saved by an older version is reduced to its origin, or dropped, the next time the app starts. Tests: `tests/unit/apiOrigin.test.mjs` (every rule, for both copies) and `tests/scenarios/32-api-override.spec.ts`.
 
 ---
 

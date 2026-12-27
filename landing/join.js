@@ -14,16 +14,18 @@
 // transient ?api= override for dev backends on other ports); anything else
 // (e.g. the api host itself) → same origin.
 //
-// The ?api= override is allowlisted (landing/apiOrigin.js, loaded before this
-// script). This page sends the user's Supabase bearer token to API_BASE on
-// load, so an unchecked override here leaks it before the user touches
-// anything — and `redirectTo: window.location.href` on the OAuth round trip
-// would carry the hostile parameter back afterwards.
+// This page sends a signed-in user's token to API_BASE as it loads, so the
+// ?api= override is never used as typed: landing/apiOrigin.js (loaded before
+// this script) decides whether a value is honoured on this page and reduces
+// it to an origin. If that script is missing, no override is honoured.
 const API_BASE = (() => {
     const apiParam = new URLSearchParams(window.location.search).get('api');
     if (apiParam && apiParam !== 'reset') {
-        if (window.BREAKSIDE_IS_ALLOWED_API_BASE(apiParam)) return apiParam;
-        console.warn(`[join] Ignoring disallowed ?api= override: ${apiParam}`);
+        const origin = typeof window.BREAKSIDE_API_OVERRIDE_ORIGIN === 'function'
+            ? window.BREAKSIDE_API_OVERRIDE_ORIGIN(apiParam, window.location.hostname)
+            : null;
+        if (origin) return origin;
+        console.warn(`[join] API override not honoured on this page: ${apiParam}`);
     }
 
     const host = window.location.hostname;
