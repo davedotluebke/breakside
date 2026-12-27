@@ -16,11 +16,13 @@
  * So `data-theme` on <html> is always a RESOLVED value: "light" or "dark",
  * never "auto". css/tokens.css therefore needs exactly two blocks.
  *
- * First paint: index.html carries a tiny inline copy of the read-and-apply
- * step in <head> (see "theme boot" there) so the attribute is set before the
- * first pixel. Without it the app paints white and then snaps to black — the
- * worst version of dark mode. This module re-applies on load (idempotent) and
- * then owns every later change.
+ * First paint: /boot.js, the classic script index.html loads from <head>,
+ * carries a small copy of the read-and-apply step so the attribute is set
+ * before the first pixel. Without it the app paints white and then snaps to
+ * black — the worst version of dark mode. It also swaps the images the page
+ * ships with (the splash wordmark) as they are parsed, using the same
+ * data-light-src bookkeeping as applyImages() below. This module re-applies
+ * on load (idempotent) and then owns every later change.
  *
  * Dark mode is a real power feature here, not just taste: --surface-page is
  * #000, and on the OLED phone that's propped on a sideline for two hours an
@@ -193,9 +195,9 @@ document.addEventListener('visibilitychange', () => {
 });
 window.addEventListener('pageshow', resyncWithSystem);
 
-// Re-apply on module load. The inline boot script already set data-theme, but
-// it deliberately does not touch <img> (the splash/header images may not be
-// parsed yet) — this call picks those up.
+// Re-apply on module load. /boot.js already set data-theme and swapped the
+// two-tone images the page shipped with; this call brings the browser chrome
+// (meta theme-color) into line and picks up anything it did not reach.
 applyTheme();
 document.addEventListener('DOMContentLoaded', () => applyTheme());
 

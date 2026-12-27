@@ -18,9 +18,9 @@
    :root[data-theme="dark"] overrides it with the dark palette.
 
    `utils/theme.js` sets data-theme on <html> to a *resolved* value ("light" or
-   "dark") — never "auto" — so this file only ever needs the two blocks. A tiny
-   inline script in index.html applies the same value before first paint so the
-   app never flashes white. Nothing here keys off prefers-color-scheme directly;
+   "dark") — never "auto" — so this file only ever needs the two blocks. The
+   head script /boot.js applies the same value before first paint so the app
+   never flashes white. Nothing here keys off prefers-color-scheme directly;
    the Auto setting is resolved in JS so the meta theme-color can follow along.
 
    ── Rules for adding colors ─────────────────────────────────────────────────

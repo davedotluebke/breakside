@@ -19,7 +19,7 @@
 
 /**
  * @param {string} hostname - `location.hostname` ('' for file://)
- * @param {boolean} isStaging - `window._isStaging`, set inline by index.html
+ * @param {boolean} isStaging - `window._isStaging`, set by /boot.js
  * @returns {boolean} true only on a known developer surface
  */
 export function isDiagnosticHost(hostname, isStaging) {

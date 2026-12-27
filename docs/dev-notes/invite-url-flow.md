@@ -6,7 +6,7 @@ Status: shipped and verified on all three origins 2026-07-23 (branch `invite-url
 
 The Team Settings invite link (`www.breakside.pro/join/CODE`) failed three ways:
 
-1. On the static origin, S3's 404 fallback serves `index.html` for `/join/*`, and the app booted into an unknown route. Fix: an inline shim in `index.html`'s `<head>` that redirects to the canonical page before the app boots. (`/view/*` uses the same shim; see [share-links.md](share-links.md).)
+1. On the static origin, S3's 404 fallback serves `index.html` for `/join/*`, and the app booted into an unknown route. Fix: a shim in `index.html`'s `<head>` that redirects to the canonical page before the app boots (inline at the time; since 2026-12 it is in `/boot.js`, which the page loads by absolute path). (`/view/*` uses the same shim; see [share-links.md](share-links.md).)
 2. `landing/join.js` used `window.location.origin` as its API base, dead-ending at S3. Fix: map Breakside hostnames to the API host, localhost to `:8000`, with a transient `?api=` override.
 3. The FastAPI `/join/{code}` route served `join.html` directly, so the same route swallowed the page's own relative asset requests. Fix: the route is a 302, and `join.html`'s asset paths are absolute. (Note the viewer went the other way and must stay relative.)
 

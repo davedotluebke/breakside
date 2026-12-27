@@ -6,12 +6,12 @@ Last verified: 2026-10-04.
 
 ## A share link is the app, booted from the root
 
-`/view/<hash>` has no route on any static origin; the S3 404 fallback serves the PWA's `index.html`, whose head shim bounces to `/?share=<hash>` on the same origin. `main.js initializeApp()` checks for a share hash before auth and starts a read-only guest session (`teams/shareGuest.js`) on the Review screen. The API host answers `/view/<hash>` with a 302 to the canonical www URL; it serves no copy of the app at that path.
+`/view/<hash>` has no route on any static origin; the S3 404 fallback serves the PWA's `index.html`, whose head shim (in `/boot.js` since 2026-12, loaded by absolute path so it is found from `/view/`) bounces to `/?share=<hash>` on the same origin. `main.js initializeApp()` checks for a share hash before auth and starts a read-only guest session (`teams/shareGuest.js`) on the Review screen. The API host answers `/view/<hash>` with a 302 to the canonical www URL; it serves no copy of the app at that path.
 
 Corollaries:
 
 - The shim must bounce rather than boot in place, because `index.html`'s asset URLs are relative and would resolve under `/view/`. That was the "unstyled page" half of the 2026-09-02 iOS report. Keep the `?share=` form working: it is what the shim produces.
-- `scripts/dev-server.sh` serves `index.html` for `/join/*` and `/view/*` so both shims are testable locally. `tests/unit/shortLinkShim.test.mjs` pins both by extracting the real shim from `index.html`; `test_shares.py::TestViewShortLink` pins the API host's redirect.
+- `scripts/dev-server.sh` serves `index.html` for `/join/*` and `/view/*` so both shims are testable locally. `tests/unit/shortLinkShim.test.mjs` pins both by running the shipped `boot.js`; `test_shares.py::TestViewShortLink` pins the API host's redirect.
 - There is exactly one renderer for a game: the Review screen. A guest sees `showGameSummaryForShare()`; a poll refresh goes through `refreshGameSummaryForShare()` so the mounted replay keeps its playhead. Event phrasing, dark mode, and stats changes reach share links with no extra work — which is why the separate viewer was retired (it had drifted on all three).
 - The guest theme defaults to the device (`auto`), not the app's dark default. A stored preference on that origin still wins.
 

@@ -319,8 +319,8 @@ async function showConnectionInfo() {
  *
  * Rules live in utils/diagnosticSurface.js (pure, unit-tested against every
  * origin including production). This just supplies the two live inputs:
- * `window._isStaging` is set inline by index.html before any module loads, so
- * it is already settled by the time this runs.
+ * `window._isStaging` is set by /boot.js, which index.html loads before any
+ * module, so it is already settled by the time this runs.
  *
  * @returns {boolean}
  */

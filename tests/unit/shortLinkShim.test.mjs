@@ -1,6 +1,6 @@
 /*
- * Pins the inline <head> short-link shim in index.html — the client half of
- * BOTH short links:
+ * Pins the short-link shim, the first thing boot.js does when index.html
+ * loads it — the client half of BOTH short links:
  *
  *   /join/<code>  → /landing/join.html?code=<code>        (added 2026-07-22, 32a51ed)
  *   /view/<hash>  → left alone: the app opens it as a guest session
@@ -14,49 +14,26 @@
  * silently rots. The server-side halves are pinned separately
  * (test_invite_redeem.py::TestJoinShortLink, test_shares.py::TestViewShortLink).
  *
- * The shim source is EXTRACTED FROM index.html rather than duplicated here,
- * so this test exercises the shipped code, not a copy of it.
+ * boot.js is RUN AS SHIPPED against a stand-in page (./bootPage.mjs) rather
+ * than duplicated here, so this test exercises the shipped code, not a copy
+ * of it. Until 2026-12 the shim was an inline script in index.html; it moved
+ * to a file so the page can run under a content security policy with no
+ * inline script, which is also why index.html must name that file by its
+ * absolute path (boot.test.mjs pins that): under /view/ or /join/ a relative
+ * one would never load, and the shim with it.
  *
  * Run: node --test 'tests/unit/*.test.mjs'
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
-
-const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const html = readFileSync(join(repoRoot, 'index.html'), 'utf8');
-
-/** Pull the shim IIFE out of index.html's <head>. */
-function extractShim() {
-    const match = html.match(/\(function \(\) \{\s*\n\s*var m = location\.pathname[\s\S]*?\n\s*\}\)\(\);/);
-    assert.ok(
-        match,
-        'Could not find the short-link shim in index.html. If it was intentionally '
-        + 'reworded or moved, update this extractor — do not delete the test: it is '
-        + 'the only coverage for /join and /view redirects on the static origins.'
-    );
-    return match[0];
-}
-
-const SHIM_SOURCE = extractShim();
+import { runBoot } from './bootPage.mjs';
 
 /**
- * Run the real shim against a URL, returning the location it redirected to
+ * Run the real boot script at a URL, returning the location it redirected to
  * (or null when it left the page alone so the app boots normally).
  */
 function resolve(href) {
-    const url = new URL(href);
-    let replacedWith = null;
-    const location = {
-        pathname: url.pathname,
-        hostname: url.hostname,
-        search: url.search,
-        replace: (to) => { replacedWith = to; },
-    };
-    new Function('location', 'URLSearchParams', SHIM_SOURCE)(location, URLSearchParams);
-    return replacedWith;
+    return runBoot({ href }).replacedWith;
 }
 
 // ── /view/<hash>?game=<id> — an event share pointing into one game ──────
