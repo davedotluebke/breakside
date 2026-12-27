@@ -179,11 +179,13 @@ from .erasure import (
     TOMBSTONE_NAME,
     TOMBSTONE_PREFIX,
     TOMBSTONE_RE,
+    delete_team_and_members,
     erase_player,
     erase_team,
     mint_tombstone_id,
     scrub_erased_from_game,
     strip_erased_from_team,
+    team_dependants,
 )
 
 from .tombstones import (
@@ -270,11 +272,13 @@ __all__ = [
     "TOMBSTONE_NAME",
     "TOMBSTONE_PREFIX",
     "TOMBSTONE_RE",
+    "delete_team_and_members",
     "erase_player",
     "erase_team",
     "mint_tombstone_id",
     "scrub_erased_from_game",
     "strip_erased_from_team",
+    "team_dependants",
     "is_player_erased",
     "is_team_erased",
     "clear_erased_player",

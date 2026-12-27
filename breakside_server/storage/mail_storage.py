@@ -306,6 +306,14 @@ def update_mail_settings(team_id: str, *, slug: Optional[str] = None,
         return directory
 
 
+def team_has_mail(team_id: str) -> bool:
+    """Whether anything mail-related is stored for the team: its folder
+    (directory, held mail, logs) or an address name claimed in its name."""
+    if _team_dir(team_id).exists():
+        return True
+    return team_id in (_slugs.load().get("byTeam") or {})
+
+
 def delete_mail_directory(team_id: str) -> bool:
     """Remove everything mail-related for a team (team erasure). Returns
     whether anything existed."""

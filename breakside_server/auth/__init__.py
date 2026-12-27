@@ -50,6 +50,7 @@ from .dependencies import (
     admit_roster_entries,
     release_roster_entries,
     erase_scope,
+    may_claim_team_id,
 )
 
 __all__ = [
@@ -81,5 +82,6 @@ __all__ = [
     "admit_roster_entries",
     "release_roster_entries",
     "erase_scope",
+    "may_claim_team_id",
 ]
 

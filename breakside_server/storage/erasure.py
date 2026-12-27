@@ -1562,6 +1562,57 @@ def _held_by_another_team(player_id: str, own: set, games: Dict[str, Optional[st
                for team in mail_storage.mail_teams_for_player(player_id))
 
 
+def team_dependants(team_id: str) -> Dict[str, int]:
+    """What is stored under ``team_id`` besides the team record, by kind.
+
+    ``memberships``, ``invites``, ``games``, ``shares``, ``events``, and
+    ``mail`` (1 when the team has email lists or an address name). Everything
+    here is keyed to the ID and nothing else, so it all belongs to whoever
+    holds the ID: this is what a caller asks before letting anyone create a
+    team under an ID with no record, and before deleting a record out from
+    under the rest.
+
+    Games are found on disk, as ``erase_team`` finds them, so this costs a
+    read of every game's current file: call it off the event loop.
+    """
+    games = [g for g, t in _games_by_team().items() if t == team_id]
+    share_ids = {share["id"] for share in share_storage.list_all_shares()
+                 if share.get("teamId") == team_id}
+    for game_id in games:
+        share_ids.update(share["id"] for share in share_storage.list_game_shares(game_id))
+    return {
+        "memberships": len(membership_storage.get_team_memberships(team_id)),
+        "invites": len(invite_storage.list_team_invites(team_id)),
+        "games": len(games),
+        "shares": len(share_ids),
+        "events": len(event_storage.list_team_events(team_id)),
+        "mail": 1 if mail_storage.team_has_mail(team_id) else 0,
+    }
+
+
+def delete_team_and_members(team_id: str) -> Dict[str, int]:
+    """Delete a team that has nothing but members: its record, its
+    memberships and its invites, so that nothing is left under the ID.
+
+    Not an erasure. The ID is not retired, the players keep their records,
+    and nothing is rewritten; the caller has checked (``team_dependants``)
+    that the team has no games, events, share links or email lists, which is
+    what an erasure is for.
+
+    Returns how many memberships and invites went with it.
+    """
+    memberships = membership_storage.get_team_memberships(team_id)
+    invites = invite_storage.list_team_invites(team_id)
+    for invite in invites:
+        invite_storage.delete_invite(invite["id"])
+    for membership in memberships:
+        membership_storage.delete_membership(membership["id"])
+    if team_storage.team_exists(team_id):
+        team_storage.delete_team(team_id)
+    index_storage.remove_team_from_index(team_id, [])
+    return {"memberships": len(memberships), "invites": len(invites)}
+
+
 def _count_versions(game_id: str) -> int:
     versions = Path(game_storage.GAMES_DIR) / game_id / "versions"
     if not versions.is_dir():
@@ -1652,6 +1703,11 @@ def erase_team(team_id: str, *, dry_run: bool = False,
     # The team's mail directory (parent/player addresses) goes with the team.
     mail_directory = mail_storage.get_mail_directory(team_id)
     counts["mailContacts"] = len((mail_directory or {}).get("contacts") or [])
+
+    anything_stored = (
+        exists or bool(game_ids or share_ids or invites or memberships or events)
+        or mail_storage.team_has_mail(team_id)
+    )
 
     # Orphans: on this roster and no other.
     orphans: List[str] = []
@@ -1746,8 +1802,10 @@ def erase_team(team_id: str, *, dry_run: bool = False,
         membership_storage.delete_membership(membership["id"])
 
     # Before the record goes, so a client reconnecting mid-cascade cannot
-    # re-POST the team and undo it.
-    tombstones.record_team_erasure(team_id, requested_by=requested_by)
+    # re-POST the team and undo it. Only when there was something to erase:
+    # an ID nothing was ever stored under is not retired by asking.
+    if anything_stored:
+        tombstones.record_team_erasure(team_id, requested_by=requested_by)
 
     if exists:
         team_storage.delete_team(team_id)

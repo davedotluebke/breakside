@@ -329,6 +329,20 @@ def is_team_erased(team_id: str) -> bool:
     return _digest(data, "team", team_id) in data["teams"]
 
 
+def team_erasure_requested_by(team_id: str, user_id: Optional[str]) -> bool:
+    """Whether ``user_id`` is the one who had ``team_id`` erased.
+
+    Erasing a team deletes its memberships, the caller's own included, so
+    afterwards this is all that ties the caller to it: enough to be answered
+    when they ask again, which a retry does.
+    """
+    if not user_id:
+        return False
+    data = _load()
+    entry = data["teams"].get(_digest(data, "team", team_id))
+    return isinstance(entry, dict) and entry.get("requestedBy") == user_id
+
+
 def erasure_known_to(player_id: str, *, team_ids: Iterable[str] = (),
                      user_id: Optional[str] = None) -> bool:
     """Whether ``user_id`` asked for this player's erasure, or it reached one

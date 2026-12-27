@@ -11,6 +11,7 @@ from fastapi.concurrency import run_in_threadpool
 from ._shared import (
     admit_roster_entries,
     assert_team_edit_access,
+    delete_team_and_members,
     erase_scope,
     erase_team,
     create_membership,
@@ -30,16 +31,17 @@ from ._shared import (
     is_admin,
     is_team_erased,
     list_teams,
+    may_claim_team_id,
     strip_erased_from_team,
     require_team_access,
     require_team_coach,
     require_team_erase_access,
     save_team,
+    team_dependants,
     team_exists,
     update_team,
     validate_id,
 )
-from ._shared import delete_team as delete_team_storage
 from .games import _enrich_game_with_activity
 
 logger = logging.getLogger(__name__)
@@ -178,6 +180,13 @@ async def create_team(
     therefore also requires Coach access to the team being overwritten, the
     same shape as ``POST /api/players``.
 
+    A body ``id`` that names NO team is normally free. It is not when data
+    is still stored under it (a team deleted by an older version of the app
+    left its games, memberships, invites, events, share links and email lists
+    behind, all keyed to the ID): whoever holds the ID holds all of that, so
+    creating the team is then for a Coach in the memberships that are still
+    there, or an administrator. Anyone else gets 409 and picks another ID.
+
     ``provided_id`` is validated before it reaches storage because it becomes
     a filesystem path. Unlike a path parameter — which Starlette matches as a
     single segment and uvicorn percent-decodes before routing — a body field
@@ -205,6 +214,25 @@ async def create_team(
             detail="This team was permanently erased and cannot be recreated."
         )
     strip_erased_from_team(team_data, provided_id)
+
+    # An ID with no record but with data still under it. Asked before the
+    # exists-check below, not after it: this is the one await in the handler,
+    # and from that check to the write nothing may run in between.
+    if provided_id and not team_exists(provided_id):
+        left = await run_in_threadpool(team_dependants, provided_id)
+        if any(left.values()) and not may_claim_team_id(user, provided_id):
+            logger.warning(
+                "TEAM: creating a team under an ID that still has data was "
+                "refused (%s)",
+                ", ".join(f"{kind} {count}" for kind, count in left.items() if count),
+            )
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This team ID is not available. Create the team again "
+                    "so that it gets a new one."
+                ),
+            )
 
     # If ID was provided and already exists, this is an update/sync
     if provided_id and team_exists(provided_id):
@@ -291,14 +319,35 @@ async def update_team_endpoint(
 @router.delete("/api/teams/{team_id}")
 async def delete_team_endpoint(team_id: str, user: dict = Depends(require_team_coach("team_id"))):
     """
-    Delete a team.
+    Delete a team that has nothing stored under it but its members.
+
+    Removes the team record together with its memberships and invites, so
+    that nothing is left keyed to the ID. The players keep their records and
+    the ID can be used again.
+
+    A team that has games, tournament events, share links or email lists is
+    not deleted (409): removing the record would leave all of that on the
+    server with no team, readable by its former members and by nobody who
+    could tidy it up. Erase the team instead (``POST .../erase``, below),
+    which removes them with it.
 
     Requires: Coach access to the team.
     """
     if not team_exists(team_id):
         raise HTTPException(status_code=404, detail=f"Team {team_id} not found")
 
-    delete_team_storage(team_id)
+    left = await run_in_threadpool(team_dependants, team_id)
+    if left["games"] or left["events"] or left["shares"] or left["mail"]:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This team still has games, tournament events, share links or "
+                "email lists. Deleting it would leave them on the server with "
+                "no team. Erase the team instead, which removes them with it."
+            ),
+        )
+
+    delete_team_and_members(team_id)
     return {"status": "deleted", "team_id": team_id}
 
 
@@ -400,11 +449,13 @@ async def get_team_active_game(team_id: str, user: dict = Depends(require_team_a
 # Erasure — true deletion, as opposed to DELETE above
 # =============================================================================
 #
-# DELETE /api/teams/{id} deletes one JSON file. Its games, shares, invites,
-# memberships and tournament events are all left behind, unreachable through
-# the UI but complete on disk, roster snapshots and player names included.
-# These two endpoints erase the team and everything that only existed because
-# of it. See storage/erasure.py.
+# DELETE /api/teams/{id} is for a team with nothing but members, and refuses
+# one that has more. These two endpoints erase a team and everything that
+# only existed because of it: its games with their backups, shares, invites,
+# memberships, tournament events and email lists. They also work on an ID
+# whose team record is already gone, for the coaches whose memberships of it
+# are still there: that is how what an older delete left behind is removed.
+# See storage/erasure.py.
 
 
 def _team_erasure_response(result: dict, key: str) -> dict:
@@ -461,9 +512,12 @@ async def erase_team_endpoint(
     with this team only if the caller coaches that team too; otherwise they
     are left, and listed in ``orphanedPlayerIds``.
 
-    Idempotent: re-running returns zero counts rather than an error.
+    Idempotent for whoever did it: re-running returns zero counts rather
+    than an error.
 
-    Requires: Coach access to the team.
+    Requires: Coach access to the team (for a team whose record is already
+    gone, a Coach membership of it that is still stored), or to be the one
+    who erased it.
     """
     result = await run_in_threadpool(
         erase_team, team_id, erase_orphaned_players=erase_orphaned_players,

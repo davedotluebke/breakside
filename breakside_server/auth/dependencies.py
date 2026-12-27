@@ -40,6 +40,7 @@ try:
     from storage.player_storage import get_player, player_exists
     from storage.team_storage import remove_player_from_roster, team_exists
     from storage.erasure import TOMBSTONE_RE
+    from storage.tombstones import team_erasure_requested_by
 except ImportError:
     from breakside_server.storage.user_storage import get_user, user_exists
     from breakside_server.storage.membership_storage import (
@@ -55,6 +56,7 @@ except ImportError:
         remove_player_from_roster, team_exists,
     )
     from breakside_server.storage.erasure import TOMBSTONE_RE
+    from breakside_server.storage.tombstones import team_erasure_requested_by
 
 
 async def get_json_body(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
@@ -1090,22 +1092,19 @@ async def require_team_erase_access(
 ) -> dict:
     """Dependency for the team erase / erase-preview endpoints.
 
-    Coach of the team, as ``require_team_coach`` requires — plus the same
-    already-gone allowance as ``require_player_erase_access``, and for a
-    sharper reason: erasing a team deletes its memberships, so the coach who
-    ran it is no longer a coach of it. Without this branch, retrying the
-    operation you just performed is always a 403.
+    A Coach of the team, as ``require_team_coach`` requires, and that holds
+    whether or not the team still has a record: what a deleted team left
+    behind (its games, events, share links, email lists) is erased and looked
+    at by the people whose memberships of that exact ID are still there, and
+    by nobody else.
 
-    When the team record is gone the caller must still be a Coach of some
-    team, and all the operation can then do is sweep residue keyed to that
-    exact team ID — data already orphaned by the team's removal.
+    One more caller is answered: the one who had this team erased. Erasing a
+    team deletes its memberships, theirs included, so without this a retry of
+    the request they just made would be refused. It finds nothing left and
+    changes nothing.
 
-    Caveat worth knowing: the pre-erasure ``DELETE /api/teams/{id}`` deletes
-    only the team file and leaves its games behind, so an ID in that state is
-    reachable through this branch by any coach who can name it. Team IDs carry
-    a 4-character random suffix, so naming one means guessing it, but tightening
-    this branch to admins-only is a reasonable call if that trade reads
-    differently to you.
+    Everyone else gets the same 403 whether the team exists, is gone or never
+    was, so the answer says nothing about the ID.
     """
     team_id = request.path_params.get("team_id")
 
@@ -1125,10 +1124,23 @@ async def require_team_erase_access(
     if get_user_team_role(user["id"], team_id) == "coach":
         return user
 
-    if not team_exists(team_id) and coach_team_ids(user["id"]):
+    if not team_exists(team_id) and team_erasure_requested_by(team_id, user["id"]):
         return user
 
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
         detail="Coach access required for this team"
     )
+
+
+def may_claim_team_id(user: dict, team_id: str) -> bool:
+    """Whether ``user`` may create a team under an ID that has no record but
+    still has data stored under it (``storage.erasure.team_dependants``).
+
+    That data comes with the ID, so creating the team hands all of it to the
+    creator: for a Coach in the memberships that are still there, or an
+    administrator.
+    """
+    if not auth_required() or is_admin(user["id"]):
+        return True
+    return get_user_team_role(user["id"], team_id) == "coach"
