@@ -39,6 +39,7 @@ try:
     )
     from storage.player_storage import get_player, player_exists
     from storage.team_storage import remove_player_from_roster, team_exists
+    from storage.erasure import TOMBSTONE_RE
 except ImportError:
     from breakside_server.storage.user_storage import get_user, user_exists
     from breakside_server.storage.membership_storage import (
@@ -53,6 +54,7 @@ except ImportError:
     from breakside_server.storage.team_storage import (
         remove_player_from_roster, team_exists,
     )
+    from breakside_server.storage.erasure import TOMBSTONE_RE
 
 
 async def get_json_body(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
@@ -1028,28 +1030,26 @@ async def require_player_erase_access(
     request: Request,
     user: dict = Depends(get_current_user)
 ) -> dict:
-    """Dependency for the player erase / erase-preview endpoints.
+    """Dependency for the player erase / erase-preview endpoints: the part of
+    the decision that needs no search of the stored games.
 
-    Same rule as ``require_player_edit_access`` — Coach of a team the player is
-    on — with one addition it needs and edit does not: **the player may already
-    be gone.**
+    A player **with a record** falls under the ordinary edit rule here (Coach
+    of a team the player is on, or the creator of a record on no team), which
+    is necessary and not sufficient: the endpoint then refuses if a team the
+    caller does not coach also holds the player (``erase_scope`` and
+    ``storage.erasure``).
 
-    Erasure has to be idempotent. A coach who double-taps Erase, or whose
-    request times out and retries, must get "nothing left to do" rather than a
-    denial; and after a partial failure the re-run is how the remaining
-    references get cleaned up. But ``assert_player_edit_access`` reads a
-    now-missing record as a teamless orphan with no ``createdBy``, which is its
-    most restrictive case, so it would refuse exactly the caller who just
-    performed the erasure.
+    A player **without one** cannot be judged here at all. It may be a pickup
+    player of the caller's own team, a player this same caller erased a
+    moment ago and is asking about again, or an ID that never existed; the
+    caller's memberships do not tell these apart, and the last two must be
+    answered even to someone who no longer coaches anything (erasing your only
+    team and then repeating a player erasure is a retry of your own request).
+    So nothing is refused here, and the endpoint answers from what the search
+    of the caller's own teams finds: erased, already erased, or not found.
 
-    So: if the record still exists, defer to the ordinary edit rule unchanged.
-    If it does not, require the caller to be a Coach of *some* team — the same
-    floor ``assert_player_edit_access`` applies to creating a new record — and
-    let the handler return zero counts.
-
-    Note this lets a coach distinguish "no such player" (zero counts) from
-    "exists, not yours" (403). That existence oracle already exists across this
-    API's 403/404 split, and the ID would have to be guessed to use it.
+    An ID shaped like the placeholder an erasure leaves behind is nobody's to
+    erase and is answered as not found.
     """
     player_id = request.path_params.get("player_id")
 
@@ -1060,15 +1060,28 @@ async def require_player_erase_access(
         )
     validate_id(player_id, "player_id")
 
+    if TOMBSTONE_RE.match(player_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Player not found"
+        )
+
     if player_exists(player_id):
         stored = get_player(player_id)
         assert_player_edit_access(
             user, player_id, created_by=stored.get("createdBy")
         )
-    else:
-        assert_player_edit_access(user, None)
 
     return user
+
+
+def erase_scope(user: dict) -> Optional[set]:
+    """The teams whose documents ``user`` may have rewritten by an erasure:
+    the ones they coach. None means no limit (an administrator, or a server
+    running with sign-in switched off)."""
+    if not auth_required() or is_admin(user["id"]):
+        return None
+    return coach_team_ids(user["id"])
 
 
 async def require_team_erase_access(

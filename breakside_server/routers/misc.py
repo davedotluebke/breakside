@@ -5,10 +5,13 @@ from fastapi import APIRouter, Body, Depends, HTTPException
 from fastapi.responses import JSONResponse
 
 from ._shared import (
+    clear_erased_player,
+    clear_erased_team,
     get_current_user,
     get_index_status,
     rebuild_index,
     require_admin,
+    validate_id,
     verification_problem,
 )
 
@@ -244,3 +247,47 @@ async def rebuild_index_endpoint(user: dict = Depends(require_admin)):
 async def get_index_status_endpoint():
     """Get index status and statistics."""
     return get_index_status()
+
+
+# =============================================================================
+# The list of erased IDs
+# =============================================================================
+
+@router.post("/api/erased/clear")
+async def clear_erased_entry(
+    body: dict = Body(...),
+    user: dict = Depends(require_admin),
+):
+    """
+    Take one ID off the list of erased players and teams.
+
+    Body: ``{"playerId": "..."}`` or ``{"teamId": "..."}``, exactly one.
+
+    An erasure leaves its ID on that list for good, so that a device which
+    has not caught up cannot bring the player or team back. This is the way
+    out for an entry that should not be there: an erasure made by mistake, or
+    an ID someone needs to use again. It gives nothing back — the documents
+    the erasure rewrote stay rewritten — it only lets the ID be created again
+    and stops later writes being scrubbed on its account. For a player it
+    also drops the display names remembered with the ID.
+
+    Returns ``{"cleared": true}``, or ``false`` when the ID was not on the list.
+
+    Requires: Admin access.
+    """
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Body must be an object")
+    player_id = body.get("playerId")
+    team_id = body.get("teamId")
+    if bool(player_id) == bool(team_id):
+        raise HTTPException(
+            status_code=400, detail="Give exactly one of playerId and teamId")
+    if player_id:
+        if not isinstance(player_id, str):
+            raise HTTPException(status_code=400, detail="Invalid playerId")
+        validate_id(player_id, "playerId")
+        return {"cleared": clear_erased_player(player_id), "playerId": player_id}
+    if not isinstance(team_id, str):
+        raise HTTPException(status_code=400, detail="Invalid teamId")
+    validate_id(team_id, "teamId")
+    return {"cleared": clear_erased_team(team_id), "teamId": team_id}

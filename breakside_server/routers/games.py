@@ -88,7 +88,15 @@ async def sync_game(
     # a version backup, into a brand-new permanent file as well. Scrub before
     # storing rather than rejecting: the rest of the sync is legitimate play
     # data, and refusing it would lose a live game's points.
-    scrub_erased_from_game(game_data)
+    # Only erasures that reached this game's team apply. The team is the one
+    # the body names, which is the team the document is stored under (the
+    # dependency has checked it against the stored game's). A body that names
+    # none is judged by the stored game's; that read is kept off the ordinary
+    # path, where a third parse of the game per sync would buy nothing.
+    guard_team_id = game_data.get("teamId")
+    if not (isinstance(guard_team_id, str) and guard_team_id) and game_exists(game_id):
+        guard_team_id = get_game_current(game_id).get("teamId")
+    scrub_erased_from_game(game_data, guard_team_id)
 
     # If game has an eventId, add game to event's gameIds (idempotent)
     event_id = game_data.get('eventId')
@@ -310,7 +318,8 @@ async def patch_scrimmage_squad(
     """
     if not game_exists(game_id):
         raise HTTPException(status_code=404, detail=f"Game {game_id} not found")
-    if not get_game_current(game_id).get("scrimmageId"):
+    stored_game = get_game_current(game_id)
+    if not stored_game.get("scrimmageId"):
         raise HTTPException(status_code=400, detail="Not a scrimmage game")
 
     updates: Dict[str, Any] = {}
@@ -331,7 +340,7 @@ async def patch_scrimmage_squad(
 
     # Erasure guard, as on /sync: a squad built from a stale roster could
     # carry an erased player's name back into the game document.
-    scrub_erased_from_game(updates)
+    scrub_erased_from_game(updates, stored_game.get("teamId"))
 
     stored = update_squad_definition(game_id, updates)
     return {"status": "updated", "game_id": game_id, **stored}

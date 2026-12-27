@@ -1481,56 +1481,129 @@ def purge_expired_quarantine(team_id: str, days: int = QUARANTINE_TTL_DAYS) -> i
 # Erasure hooks (storage/erasure.py calls these)
 # ==========================================================================
 
-def scrub_player_from_mail(player_id: str, *, dry_run: bool = False) -> Dict[str, int]:
-    """Remove a player from every team's mail directory.
+def _links_player(directory: Dict[str, Any], player_id: str) -> bool:
+    """Whether a team's directory mentions ``player_id`` anywhere: a contact,
+    an event list's attendees, or a pickup player (or their guardian) on one."""
+    for contact in directory.get("contacts") or []:
+        if player_id in (contact.get("playerIds") or []):
+            return True
+    for event in directory.get("events") or []:
+        if player_id in (event.get("playerIds") or []):
+            return True
+        for contact in event.get("contacts") or []:
+            if player_id in (contact.get("playerIds") or []):
+                return True
+    return False
+
+
+def _directories_of(teams: Optional[Iterable[str]]) -> List[Dict[str, Any]]:
+    """Every team's directory, or with ``teams`` given only theirs (and then
+    nobody else's file is opened)."""
+    if teams is None:
+        return list_mail_directories()
+    found = []
+    for team_id in sorted({t for t in teams if isinstance(t, str) and t}):
+        try:
+            directory = get_mail_directory(team_id)
+        except (json.JSONDecodeError, IOError):
+            continue
+        if directory is not None:
+            found.append(directory)
+    return found
+
+
+def mail_teams_for_player(player_id: str, *, teams: Optional[Iterable[str]] = None) -> List[str]:
+    """The teams whose mail directory mentions ``player_id``.
+
+    With ``teams`` given, only those teams' directories are read.
+    """
+    return [directory["teamId"] for directory in _directories_of(teams)
+            if directory.get("teamId") and _links_player(directory, player_id)]
+
+
+def _drop_player_from_contacts(contacts: List[Dict[str, Any]], player_id: str,
+                               removed_emails: set, removed_aliases: set
+                               ) -> Tuple[List[Dict[str, Any]], int, bool]:
+    """Take ``player_id`` out of one list of contacts (a team's, or an event
+    list's). The player's own contact goes; a guardian loses the link and goes
+    too once no player is left. Returns ``(kept, removed, changed)``."""
+    kept = []
+    removed = 0
+    changed = False
+    for contact in contacts:
+        ids = contact.get("playerIds") or []
+        if player_id not in ids:
+            kept.append(contact)
+            continue
+        changed = True
+        if contact["kind"] == "player":
+            removed += 1
+            if contact.get("alias"):
+                removed_aliases.add(contact["alias"])
+            removed_emails.update(contact.get("emails") or [])
+            continue
+        remaining = [i for i in ids if i != player_id]
+        if remaining or contact["kind"] != "guardian":
+            contact["playerIds"] = remaining
+            contact["updatedAt"] = _now()
+            kept.append(contact)
+        else:
+            removed += 1
+            removed_emails.update(contact.get("emails") or [])
+    return kept, removed, changed
+
+
+def scrub_player_from_mail(player_id: str, *, dry_run: bool = False,
+                           teams: Optional[Iterable[str]] = None) -> Dict[str, int]:
+    """Remove a player from the mail directories.
 
     Drops the player's own contact (and with it their alias address), unlinks
-    them from every guardian and removes guardians left with no player, drops
-    quarantined mail addressed to the alias, and deletes log lines that name
-    the alias or a removed contact's address. Returns
+    them from every guardian and removes guardians left with no player, does
+    the same on each event list (where a pickup player and their guardians
+    are kept), drops quarantined mail addressed to the alias, and deletes log
+    lines that name the alias or a removed contact's address. Returns
     ``{"contacts": n, "quarantine": n, "logLines": n}``.
+
+    With ``teams`` given, only those teams' directories are touched; None
+    means every team's. A directory that does not mention the player is
+    neither rewritten nor has its logs read.
     """
     counts = {"contacts": 0, "quarantine": 0, "logLines": 0}
-    for directory in list_mail_directories():
-        team_id = directory["teamId"]
+    for directory in _directories_of(teams):
+        team_id = directory.get("teamId")
+        if not team_id or not _links_player(directory, player_id):
+            continue
         with entity_lock(f"mail:{team_id}"):
             directory = get_mail_directory(team_id)
-            if directory is None:
+            if directory is None or not _links_player(directory, player_id):
                 continue
             slug = directory["slug"]
-            removed_emails = set()
-            removed_aliases = set()
-            kept = []
-            for contact in directory["contacts"]:
-                ids = contact.get("playerIds") or []
-                if player_id not in ids:
-                    kept.append(contact)
-                    continue
-                if contact["kind"] == "player":
-                    counts["contacts"] += 1
-                    if contact.get("alias"):
-                        removed_aliases.add(contact["alias"])
-                    removed_emails.update(contact.get("emails") or [])
-                    continue
-                remaining = [i for i in ids if i != player_id]
-                if remaining or contact["kind"] != "guardian":
-                    contact["playerIds"] = remaining
-                    contact["updatedAt"] = _now()
-                    kept.append(contact)
-                else:
-                    counts["contacts"] += 1
-                    removed_emails.update(contact.get("emails") or [])
-            # An event list the player was going to forgets them too.
+            removed_emails: set = set()
+            removed_aliases: set = set()
+
+            kept, removed, changed = _drop_player_from_contacts(
+                directory["contacts"], player_id, removed_emails, removed_aliases)
+            counts["contacts"] += removed
+            directory["contacts"] = kept
+
+            # An event list the player was going to forgets them too, and a
+            # pickup player's own entry (with their guardians) is kept there.
             for event in directory.get("events", []):
+                event_changed = False
                 if player_id in (event.get("playerIds") or []):
-                    if not dry_run:
-                        event["playerIds"] = [p for p in event["playerIds"] if p != player_id]
-                        event["updatedAt"] = _now()
-            if not dry_run and len(kept) != len(directory["contacts"]):
-                directory["contacts"] = kept
-                _save_directory(directory)
-            elif not dry_run:
-                # playerIds may have changed on a guardian with other kids, or on an event
+                    event["playerIds"] = [p for p in event["playerIds"] if p != player_id]
+                    event_changed = True
+                kept, removed, contacts_changed = _drop_player_from_contacts(
+                    event.get("contacts") or [], player_id, removed_emails, set())
+                counts["contacts"] += removed
+                if contacts_changed:
+                    event["contacts"] = kept
+                    event_changed = True
+                if event_changed:
+                    event["updatedAt"] = _now()
+                    changed = True
+
+            if changed and not dry_run:
                 _save_directory(directory)
 
             alias_locals = {f"{a}-{slug}" for a in removed_aliases}

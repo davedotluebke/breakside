@@ -18,6 +18,33 @@ cached copy, and on a sideline with two coaches that race is normal operation.
 This module is the server's memory of what has been erased, so those writes can
 be refused (players), stripped (teams), or scrubbed (game syncs).
 
+WHAT AN ENTRY REACHES
+---------------------
+An erasure belongs to the teams whose documents held the player, and so does
+what is remembered about it:
+
+- The **ID** can never be given to a new player record, by anyone. In a game or
+  a team document it is recognised only when that document belongs to one of
+  the teams the erasure reached (``teams`` on the entry, as digests). Another
+  team that sends the same ID gets its document stored as sent: the list does
+  not tell a stranger who was erased elsewhere.
+- A **display name** is remembered per team (``teamNames``, a digest of the
+  team and the name together) and recognised only in that team's documents.
+  A name is a far weaker identifier than an ID — two teams each have a "Sam" —
+  so it never reaches further than the team it was erased from, and it is
+  never compared with a value that sits where an ID belongs (see
+  ``storage/erasure.py``). A name that is itself shaped like an ID is not
+  remembered at all (``recordable_name``).
+
+Entries written before this scoping existed have no ``teams``: their IDs are
+still recognised everywhere, and their names (``playerNames``, a digest of the
+bare name) only in a document that also carries the erased ID itself.
+
+Each entry also records who asked for the erasure and when, never whom it was
+about. An administrator can take an entry off the list again (``clear_player``,
+``clear_team``): the list is otherwise permanent, and an entry made by mistake
+would refuse that ID for good.
+
 WHY THE IDS ARE HASHED, AND WHAT THAT DOES AND DOESN'T BUY
 ----------------------------------------------------------
 Entity IDs embed the person's name (``Alice-7f3a``). A plaintext deny-list
@@ -44,20 +71,19 @@ makes filesystem access alone insufficient.
 
 Display names — the name AND the nickname, since the app renders ``nickname ||
 name`` — are hashed alongside IDs, and only when they were known at erasure
-time. That is what lets a name-only legacy reference — a line entry, an old
-event with no ``*Id`` field — be recognized in an incoming write. A name hash
-is weaker than an ID hash (one guess to test, rather than a guess plus the
-4-character suffix), but the ID hash is already a name oracle for anyone
-willing to spend 1.7M hashes, so this changes the practical threat model very
-little and closes a real durability hole.
+time. That is what lets a name-only reference — a line entry, an old event
+with no ``*Id`` field — be recognized in an incoming write.
 """
+import copy
 import hashlib
 import json
 import logging
+import os
+import re
 import secrets
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 from ._config import config
 from .file_utils import atomic_write_json, entity_lock
@@ -68,7 +94,30 @@ logger = logging.getLogger(__name__)
 ERASED_FILE = config.DATA_DIR / "erased.json"
 
 _LOCK_KEY = "erased-denylist"
-_SCHEMA_VERSION = 1
+
+# 2: entries carry the teams they reach and who asked; names are kept per team.
+# Entries are read by their own shape, not by this number, so a file can hold
+# both kinds (and a file written by an older server is still understood).
+_SCHEMA_VERSION = 2
+
+_MAPS = ("players", "playerNames", "teamNames", "teams")
+
+# An entity ID is ``{name}-{four or more of a-z0-9}`` with no spaces in it. A
+# display name of that shape could be another player's ID, and lineups in
+# older game data hold IDs where newer ones hold names, so such a name is
+# never remembered: it is removed when the player is erased and that is all.
+_ID_SHAPED = re.compile(r"^[A-Za-z0-9_-]*-[a-z0-9]{4,}$")
+
+# What a reader gets when there is no list. Never written and never changed.
+_NO_LIST: Dict[str, Any] = {
+    "version": _SCHEMA_VERSION, "salt": "",
+    "players": {}, "playerNames": {}, "teamNames": {}, "teams": {},
+}
+
+# The parsed list, kept until the file changes: every game sync, team write
+# and player create consults it, and parsing it each time grows with the list.
+# ``(key, data)`` where key is the file's path, mtime, size and inode.
+_cache: Optional[Tuple[tuple, Dict[str, Any]]] = None
 
 
 def _empty() -> dict:
@@ -78,34 +127,100 @@ def _empty() -> dict:
         # in this file); it stops digests being comparable across
         # installations or against a precomputed table.
         "salt": secrets.token_hex(16),
-        "players": {},      # sha256(id)   -> {tombstoneId, erasedAt}
-        "playerNames": {},  # sha256(name) -> tombstoneId
-        "teams": {},        # sha256(id)   -> {erasedAt}
+        "players": {},      # sha256(id) -> {tombstoneId, erasedAt, requestedBy, teams}
+        "playerNames": {},  # sha256(name) -> tombstoneId  (entries from before names were per team)
+        "teamNames": {},    # sha256(team + name) -> tombstoneId
+        "teams": {},        # sha256(id) -> {erasedAt, requestedBy}
     }
 
 
-def _load() -> dict:
-    path = Path(ERASED_FILE)
-    if not path.exists():
-        return _empty()
+def _stat_key(path: Path) -> Optional[tuple]:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (str(path), stat.st_mtime_ns, stat.st_size, stat.st_ino)
+
+
+def _parse(path: Path) -> Optional[dict]:
+    """The list as stored, or None when the file is there but cannot be read."""
     try:
         with open(path, "r") as handle:
             data = json.load(handle)
-    except (json.JSONDecodeError, OSError):
-        # A corrupt deny-list must not be silently treated as "nothing was
-        # ever erased" — that would quietly re-enable resurrection. Log loudly
-        # and fail closed on the read side by returning an empty list with a
-        # fresh salt only if there is genuinely nothing to preserve.
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in _MAPS:
+        if not isinstance(data.get(key), dict):
+            data[key] = {}
+    if not isinstance(data.get("salt"), str):
+        data["salt"] = secrets.token_hex(16)
+    return data
+
+
+def _load() -> dict:
+    """The current list, for reading. Shared between callers: never change it.
+
+    A list that cannot be read is treated as empty, and says so in the log
+    once per state of the file rather than once per request. That is the
+    wrong answer for the people on it — their IDs can be re-created until it
+    is repaired — but refusing every sync, team write and player create
+    because one file is damaged would be a worse one.
+    """
+    global _cache
+    path = Path(ERASED_FILE)
+    key = _stat_key(path)
+    if key is None:
+        return _NO_LIST
+    cached = _cache
+    if cached is not None and cached[0] == key:
+        return cached[1]
+
+    data = _parse(path)
+    if data is None:
         logger.error(
             "ERASURE DENY-LIST UNREADABLE at %s. Erased entities can be "
             "recreated by a stale client until this is fixed.", path,
-            exc_info=True,
+        )
+        data = _NO_LIST
+    _cache = (key, data)
+    return data
+
+
+def _load_for_update() -> dict:
+    """The list as it is on disk, as a private copy to change and write back.
+
+    Call with the lock held. A file that cannot be read is moved aside under
+    a name that says so before a new list is started: writing over it would
+    destroy every entry it held, and with them any chance of repairing it.
+    """
+    path = Path(ERASED_FILE)
+    if not path.exists():
+        return _empty()
+    data = _parse(path)
+    if data is None:
+        stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+        aside = path.with_name(f"{path.name}.unreadable-{stamp}")
+        suffix = 0
+        while aside.exists():
+            suffix += 1
+            aside = path.with_name(f"{path.name}.unreadable-{stamp}-{suffix}")
+        os.replace(path, aside)
+        logger.error(
+            "ERASURE DENY-LIST UNREADABLE: kept as %s and a new list started. "
+            "The entries in the old file are no longer applied; repair it and "
+            "merge it back.", aside,
         )
         return _empty()
-    for key in ("players", "playerNames", "teams"):
-        data.setdefault(key, {})
-    data.setdefault("salt", secrets.token_hex(16))
-    return data
+    return copy.deepcopy(data)
+
+
+def _write(data: dict) -> None:
+    global _cache
+    data["version"] = _SCHEMA_VERSION
+    atomic_write_json(Path(ERASED_FILE), data)
+    _cache = None
 
 
 def _digest(data: dict, domain: str, value: str) -> str:
@@ -115,57 +230,98 @@ def _digest(data: dict, domain: str, value: str) -> str:
     ).hexdigest()
 
 
+def _team_name_digest(data: dict, team_id: str, name: str) -> str:
+    # Team IDs cannot contain a line break, so the pair is unambiguous.
+    return _digest(data, "team-name", f"{team_id}\n{name}")
+
+
+def _scope_digest(data: dict, team_id: str) -> str:
+    return _digest(data, "scope", team_id)
+
+
+def recordable_name(name: Any) -> bool:
+    """Whether a display name may be remembered for later writes."""
+    return isinstance(name, str) and bool(name) and not _ID_SHAPED.match(name)
+
+
 def record_player_erasure(player_id: str, tombstone_id: str,
                           player_name: Optional[str] = None,
-                          player_nickname: Optional[str] = None) -> None:
+                          player_nickname: Optional[str] = None,
+                          *, names: Iterable[str] = (),
+                          team_ids: Iterable[str] = (),
+                          requested_by: Optional[str] = None) -> None:
     """Remember that ``player_id`` was erased, so it can never be recreated.
 
-    ``player_name`` and ``player_nickname`` are optional and only present when
-    the record still existed at erasure time; they are what let name-only
-    legacy references be recognized in a later inbound write. The nickname
-    matters as much as the name: the app renders ``nickname || name``, so a
-    stale client's cached document is *more* likely to carry the nickname in a
-    display field. Idempotent.
+    ``team_ids`` are the teams whose documents held the player: the ID and
+    the display names (``player_name``, ``player_nickname`` and ``names``)
+    are recognised in those teams' later writes and nowhere else. The
+    nickname matters as much as the name: the app renders ``nickname ||
+    name``, so a stale client's cached document is *more* likely to carry the
+    nickname in a display field.
+
+    Idempotent, and a repeat only ever adds: the first tombstone's date and
+    requester are kept and the teams are merged, so finishing an interrupted
+    erasure cannot narrow what the first attempt recorded.
     """
+    teams = sorted({t for t in team_ids if isinstance(t, str) and t})
+    display_names = {n for n in (player_name, player_nickname, *names)
+                     if recordable_name(n)}
     with entity_lock(_LOCK_KEY):
-        data = _load()
-        data["players"][_digest(data, "player", player_id)] = {
+        data = _load_for_update()
+        key = _digest(data, "player", player_id)
+        previous = data["players"].get(key)
+        previous = previous if isinstance(previous, dict) else {}
+
+        entry = {
             "tombstoneId": tombstone_id,
-            "erasedAt": datetime.now().isoformat(),
+            "erasedAt": previous.get("erasedAt") or datetime.now().isoformat(),
+            "requestedBy": previous.get("requestedBy") or requested_by,
         }
-        for display_name in (player_name, player_nickname):
-            if display_name:
-                data["playerNames"][_digest(data, "name", display_name)] = tombstone_id
-        atomic_write_json(Path(ERASED_FILE), data)
+        if previous and "teams" not in previous:
+            # An entry from before entries had teams is recognised everywhere.
+            # Giving it a list now would shrink that to the teams found today.
+            pass
+        else:
+            scope = set(previous.get("teams") or [])
+            scope.update(_scope_digest(data, team) for team in teams)
+            entry["teams"] = sorted(scope)
+        data["players"][key] = entry
+
+        for team in teams:
+            for display_name in display_names:
+                data["teamNames"][_team_name_digest(data, team, display_name)] = tombstone_id
+        _write(data)
 
 
-def record_team_erasure(team_id: str) -> None:
+def record_team_erasure(team_id: str, requested_by: Optional[str] = None) -> None:
     """Remember that ``team_id`` was erased. Idempotent."""
     with entity_lock(_LOCK_KEY):
-        data = _load()
-        data["teams"][_digest(data, "team", team_id)] = {
-            "erasedAt": datetime.now().isoformat(),
+        data = _load_for_update()
+        key = _digest(data, "team", team_id)
+        previous = data["teams"].get(key)
+        previous = previous if isinstance(previous, dict) else {}
+        data["teams"][key] = {
+            "erasedAt": previous.get("erasedAt") or datetime.now().isoformat(),
+            "requestedBy": previous.get("requestedBy") or requested_by,
         }
-        atomic_write_json(Path(ERASED_FILE), data)
+        _write(data)
+
+
+def player_entry(player_id: str) -> Optional[dict]:
+    """A copy of the entry for an erased player, or None."""
+    data = _load()
+    entry = data["players"].get(_digest(data, "player", player_id))
+    return dict(entry) if isinstance(entry, dict) else None
 
 
 def player_tombstone(player_id: str) -> Optional[str]:
     """The tombstone ID an erased player was replaced by, or None."""
-    data = _load()
-    entry = data["players"].get(_digest(data, "player", player_id))
+    entry = player_entry(player_id)
     return entry.get("tombstoneId") if entry else None
 
 
-def name_tombstone(name: str) -> Optional[str]:
-    """The tombstone ID for an erased player's display name, or None."""
-    if not name:
-        return None
-    data = _load()
-    return data["playerNames"].get(_digest(data, "name", name))
-
-
 def is_player_erased(player_id: str) -> bool:
-    return player_tombstone(player_id) is not None
+    return player_entry(player_id) is not None
 
 
 def is_team_erased(team_id: str) -> bool:
@@ -173,33 +329,143 @@ def is_team_erased(team_id: str) -> bool:
     return _digest(data, "team", team_id) in data["teams"]
 
 
+def erasure_known_to(player_id: str, *, team_ids: Iterable[str] = (),
+                     user_id: Optional[str] = None) -> bool:
+    """Whether ``user_id`` asked for this player's erasure, or it reached one
+    of ``team_ids``.
+
+    That is who may be told that an ID was erased and what replaced it: the
+    person who did it (so that asking twice is answered the same way twice)
+    and the coaches of the teams it was done for.
+    """
+    data = _load()
+    entry = data["players"].get(_digest(data, "player", player_id))
+    if not isinstance(entry, dict):
+        return False
+    if user_id and entry.get("requestedBy") == user_id:
+        return True
+    scope = entry.get("teams")
+    if not scope:
+        return False
+    return any(_scope_digest(data, team) in scope
+               for team in team_ids if isinstance(team, str) and team)
+
+
+def team_in_erasure(player_id: str, team_id: Any) -> bool:
+    """Whether the erasure of ``player_id`` reached ``team_id``."""
+    if not isinstance(team_id, str) or not team_id:
+        return False
+    data = _load()
+    entry = data["players"].get(_digest(data, "player", player_id))
+    if not isinstance(entry, dict):
+        return False
+    return _scope_digest(data, team_id) in (entry.get("teams") or [])
+
+
 def any_erased_players() -> bool:
     """Cheap gate so the guards on every write cost nothing in the normal case."""
     data = _load()
-    return bool(data["players"] or data["playerNames"])
+    return bool(data["players"] or data["playerNames"] or data["teamNames"])
 
 
-def lookup(player_ids=(), names=()) -> dict:
-    """Batch membership test: {value: tombstoneId} for the erased ones only.
+def lookup_for_team(team_id: Any, player_ids: Iterable[Any] = (),
+                    names: Iterable[Any] = ()) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Which of these IDs and display names are erased, as far as a document
+    of ``team_id`` is concerned: ``({id: tombstoneId}, {name: tombstoneId})``.
 
-    One file read for a whole document's worth of candidates, so the sync-path
-    guards don't re-read the deny-list per reference.
+    One read for a whole document's worth of candidates, so the write guards
+    do not consult the list once per reference.
+
+    An ID counts when its erasure reached this team, or when its entry is
+    from before entries had teams. A name counts when it was erased from this
+    team; a name from before names were per team counts only if the erased ID
+    it belonged to is among ``player_ids`` too, since a bare name on its own
+    says nothing about whose it is. IDs and names are kept apart on purpose:
+    a caller must never treat a name hit as an ID.
     """
     data = _load()
-    if not (data["players"] or data["playerNames"]):
-        return {}
+    id_hits: Dict[str, str] = {}
+    name_hits: Dict[str, str] = {}
+    if not (data["players"] or data["playerNames"] or data["teamNames"]):
+        return id_hits, name_hits
 
-    hits = {}
+    team = team_id if isinstance(team_id, str) and team_id else None
+    scope_key = _scope_digest(data, team) if team else None
+
     for player_id in player_ids:
-        if not isinstance(player_id, str):
+        if not isinstance(player_id, str) or not player_id:
             continue
         entry = data["players"].get(_digest(data, "player", player_id))
-        if entry:
-            hits[player_id] = entry.get("tombstoneId")
+        if not isinstance(entry, dict) or not entry.get("tombstoneId"):
+            continue
+        scope = entry.get("teams")
+        if scope is None or (scope_key is not None and scope_key in scope):
+            id_hits[player_id] = entry["tombstoneId"]
+
+    present = set(id_hits.values())
     for name in names:
         if not isinstance(name, str) or not name:
             continue
-        tombstone = data["playerNames"].get(_digest(data, "name", name))
-        if tombstone and name not in hits:
-            hits[name] = tombstone
-    return hits
+        tombstone = None
+        if team and data["teamNames"]:
+            tombstone = data["teamNames"].get(_team_name_digest(data, team, name))
+        if not tombstone and data["playerNames"]:
+            earlier = data["playerNames"].get(_digest(data, "name", name))
+            if earlier and earlier in present:
+                tombstone = earlier
+        if tombstone:
+            name_hits[name] = tombstone
+    return id_hits, name_hits
+
+
+def clear_player(player_id: str) -> bool:
+    """Take an erased player's ID, and the names remembered with it, off the
+    list. Returns whether there was an entry.
+
+    The documents the erasure rewrote stay rewritten; this only lets the ID be
+    used again and stops later writes being scrubbed on its account.
+    """
+    with entity_lock(_LOCK_KEY):
+        data = _load_for_update()
+        entry = data["players"].pop(_digest(data, "player", player_id), None)
+        if entry is None:
+            return False
+        tombstone = entry.get("tombstoneId") if isinstance(entry, dict) else None
+        if tombstone:
+            for bucket in ("playerNames", "teamNames"):
+                data[bucket] = {k: v for k, v in data[bucket].items() if v != tombstone}
+        _write(data)
+        return True
+
+
+def clear_team(team_id: str) -> bool:
+    """Take an erased team's ID off the list. Returns whether it was on it."""
+    with entity_lock(_LOCK_KEY):
+        data = _load_for_update()
+        if data["teams"].pop(_digest(data, "team", team_id), None) is None:
+            return False
+        _write(data)
+        return True
+
+
+def forget_requester(user_id: str) -> int:
+    """Drop ``user_id`` from every entry that names it as the requester.
+
+    For an account that is itself being deleted: the entries stay, without
+    the pointer to the person. Returns how many entries changed.
+    """
+    if not user_id:
+        return 0
+    with entity_lock(_LOCK_KEY):
+        if not Path(ERASED_FILE).exists():
+            return 0
+        data = _load_for_update()
+        changed = 0
+        for bucket in ("players", "teams"):
+            for entry in data[bucket].values():
+                if isinstance(entry, dict) and entry.get("requestedBy") == user_id:
+                    entry["requestedBy"] = None
+                    changed += 1
+        if changed:
+            _write(data)
+        return changed

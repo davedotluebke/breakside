@@ -853,7 +853,10 @@ class TestErasureAuthorization:
         before = snapshot_tree(env["root"])
         response = client.get(f"/api/players/{env['alice']['id']}/erase-preview")
         assert response.status_code == 200
-        assert response.json()["willErase"]["versions"] == 3
+        # The team's game has two backups. The old game that names no team
+        # has a third, and it is not a coach's to rewrite: only an erasure
+        # without a team limit reaches it (test_erasure_scope.py).
+        assert response.json()["willErase"]["versions"] == 2
         assert snapshot_tree(env["root"]) == before
 
     def test_erase_endpoint_is_idempotent_for_the_same_coach(self, env, client):
@@ -1186,9 +1189,10 @@ class TestSharedDisplayName:
         assert scrubber.scrub_tournament_event(event) is False
 
     def test_the_inbound_scrubber_shape_respects_the_claim(self):
-        """The inbound guard passes the deny-listed string as ID *and* name."""
+        """For an erased name with no erased ID beside it, the inbound guard
+        builds a scrubber that knows the player by name alone."""
         from storage import PlayerScrubber
-        scrubber = PlayerScrubber("Alex", "Alex", "Removed-aaaa1111")
+        scrubber = PlayerScrubber(None, "Alex", "Removed-aaaa1111")
         game = {
             "rosterSnapshot": {"players": [{"id": "Alex-2222", "name": "Alex"}]},
             "points": [{"players": ["Alex", "Bo"], "possessions": []}],

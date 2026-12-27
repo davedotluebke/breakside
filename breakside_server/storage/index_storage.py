@@ -6,7 +6,7 @@ The index is stored in a single file and can be rebuilt on demand.
 import json
 from pathlib import Path
 from datetime import datetime
-from typing import Dict, List, Set
+from typing import Dict, Iterable, List, Optional, Set
 
 from ._config import config
 from .file_utils import atomic_write_json, entity_lock
@@ -41,6 +41,41 @@ def _load_index() -> dict:
 def _save_index(index: dict) -> None:
     """Save the index to disk atomically."""
     atomic_write_json(INDEX_FILE, index)
+
+
+def _game_player_ids(game_data: dict) -> Set[str]:
+    """The player IDs a game document lists, as the index understands them.
+
+    From the roster snapshot where there is one, and from the points: every
+    event's ID fields, and every lineup entry that contains a hyphen. That
+    last test is a guess (older games hold display names in their lineups, and
+    an ID always has a hyphen before its suffix), so a hyphenated display name
+    is listed here as if it were an ID. Nothing looks a player up by it, but
+    it does mean a name can sit in the index file; see ``reindex_games``.
+    """
+    player_ids = set()
+
+    # `or {}` — clients may send an explicit null for legacy games
+    roster_snapshot = game_data.get('rosterSnapshot') or {}
+    for player in roster_snapshot.get('players') or []:
+        if 'id' in player:
+            player_ids.add(player['id'])
+
+    # From points (fallback for legacy or additional tracking)
+    for point in game_data.get('points') or []:
+        # point.players might be IDs or names
+        for player_ref in point.get('players') or []:
+            if isinstance(player_ref, str) and '-' in player_ref:
+                # Looks like an ID (has hash suffix)
+                player_ids.add(player_ref)
+
+        for possession in point.get('possessions') or []:
+            for event in possession.get('events') or []:
+                for key in ['throwerId', 'receiverId', 'defenderId', 'pullerId']:
+                    if key in event and event[key]:
+                        player_ids.add(event[key])
+
+    return player_ids
 
 
 def rebuild_index() -> dict:
@@ -100,30 +135,8 @@ def rebuild_index() -> dict:
                         index["teamGames"][team_id].append(game_id)
                 
                 # Extract player IDs from rosterSnapshot or points
-                player_ids = set()
-                
-                # From rosterSnapshot (preferred)
-                # `or {}` — clients may send an explicit null for legacy games
-                roster_snapshot = game_data.get('rosterSnapshot') or {}
-                for player in roster_snapshot.get('players') or []:
-                    if 'id' in player:
-                        player_ids.add(player['id'])
-                
-                # From points (fallback for legacy or additional tracking)
-                for point in game_data.get('points') or []:
-                    # Check point.players (might be IDs or names)
-                    for player_ref in point.get('players') or []:
-                        if isinstance(player_ref, str) and '-' in player_ref:
-                            # Looks like an ID (has hash suffix)
-                            player_ids.add(player_ref)
-                    
-                    # Check events for player IDs
-                    for possession in point.get('possessions') or []:
-                        for event in possession.get('events') or []:
-                            for key in ['throwerId', 'receiverId', 'defenderId', 'pullerId']:
-                                if key in event and event[key]:
-                                    player_ids.add(event[key])
-                
+                player_ids = _game_player_ids(game_data)
+
                 # Store gameRoster
                 index["gameRoster"][game_id] = list(player_ids)
                 
@@ -252,24 +265,7 @@ def update_index_for_game(game_id: str, game_data: dict) -> None:
                 index["teamGames"][team_id].append(game_id)
 
         # Extract player IDs
-        player_ids = set()
-
-        # `or {}` — clients may send an explicit null for legacy games
-        roster_snapshot = game_data.get('rosterSnapshot') or {}
-        for player in roster_snapshot.get('players') or []:
-            if 'id' in player:
-                player_ids.add(player['id'])
-
-        for point in game_data.get('points') or []:
-            for player_ref in point.get('players') or []:
-                if isinstance(player_ref, str) and '-' in player_ref:
-                    player_ids.add(player_ref)
-
-            for possession in point.get('possessions') or []:
-                for event in possession.get('events') or []:
-                    for key in ['throwerId', 'receiverId', 'defenderId', 'pullerId']:
-                        if key in event and event[key]:
-                            player_ids.add(event[key])
+        player_ids = _game_player_ids(game_data)
 
         # Update gameRoster
         index["gameRoster"][game_id] = list(player_ids)
@@ -381,7 +377,9 @@ def set_player_teams(player_id: str, team_ids: List[str]) -> None:
         _save_index(index)
 
 
-def replace_player_in_index(player_id: str, tombstone_id: str) -> bool:
+def replace_player_in_index(player_id: str, tombstone_id: str, *,
+                            game_ids: Optional[Iterable[str]] = None,
+                            team_ids: Optional[Iterable[str]] = None) -> bool:
     """Swap an erased player's index rows for their tombstone's.
 
     Called by ``storage.erasure`` after the game documents have been scrubbed,
@@ -393,17 +391,28 @@ def replace_player_in_index(player_id: str, tombstone_id: str) -> bool:
     - ``playerTeams``: dropped outright. Erasure removes the player from every
       roster and leaves no tombstone there, so a rebuild would produce no row.
 
+    With ``game_ids`` and ``team_ids`` given, the erasure reached only those
+    games and those teams' rosters (a player with no record is erased from
+    the caller's own teams and no further), and only their rows change: the
+    player keeps the rows for the games and teams that still hold them.
+
     Idempotent: a second call finds nothing and writes nothing.
 
     Returns:
         True if the index changed.
     """
+    whole = game_ids is None and team_ids is None
+    games = None if whole else set(game_ids or [])
+    teams = None if whole else set(team_ids or [])
+
     with entity_lock(_INDEX_LOCK_KEY):
         index = _load_index()
         changed = False
 
         game_roster = index.setdefault("gameRoster", {})
         for game_id, player_ids in game_roster.items():
+            if games is not None and game_id not in games:
+                continue
             if player_id in player_ids:
                 game_roster[game_id] = [
                     tombstone_id if pid == player_id else pid for pid in player_ids
@@ -412,15 +421,100 @@ def replace_player_in_index(player_id: str, tombstone_id: str) -> bool:
 
         player_games = index.setdefault("playerGames", {})
         if player_id in player_games:
-            games = player_games.pop(player_id)
-            existing = player_games.setdefault(tombstone_id, [])
-            for game_id in games:
-                if game_id not in existing:
-                    existing.append(game_id)
-            changed = True
+            listed = player_games[player_id]
+            moved = [g for g in listed if games is None or g in games]
+            if moved:
+                existing = player_games.setdefault(tombstone_id, [])
+                for game_id in moved:
+                    if game_id not in existing:
+                        existing.append(game_id)
+            left = [g for g in listed if g not in moved]
+            if left:
+                if left != listed:
+                    player_games[player_id] = left
+                    changed = True
+            else:
+                del player_games[player_id]
+                changed = True
 
-        if index.setdefault("playerTeams", {}).pop(player_id, None) is not None:
-            changed = True
+        player_teams = index.setdefault("playerTeams", {})
+        if player_id in player_teams:
+            if teams is None:
+                del player_teams[player_id]
+                changed = True
+            else:
+                left = [t for t in player_teams[player_id] if t not in teams]
+                if left != player_teams[player_id]:
+                    if left:
+                        player_teams[player_id] = left
+                    else:
+                        del player_teams[player_id]
+                    changed = True
+
+        if changed:
+            _save_index(index)
+        return changed
+
+
+def reindex_games(game_ids: Iterable[str]) -> bool:
+    """Make these games' index rows match their stored documents again.
+
+    For a caller that has just rewritten those documents in place, which is
+    what an erasure does. ``replace_player_in_index`` moves the erased ID's
+    rows; this drops whatever else the games no longer list. A lineup entry
+    with a hyphen in it is indexed as an ID (``_game_player_ids``), so an
+    erased player's hyphenated display name can be in this file under no ID
+    the erasure could have named in advance.
+
+    ``update_index_for_game`` only ever adds a game to a player's row, which
+    is right for a sync (a player once in a game stays findable while later
+    edits arrive) and wrong here.
+
+    A game whose current file is missing or unreadable keeps its rows.
+    Returns True if the index changed.
+    """
+    wanted = [g for g in game_ids if isinstance(g, str)]
+    if not wanted:
+        return False
+
+    with entity_lock(_INDEX_LOCK_KEY):
+        index = _load_index()
+        if index.get("lastRebuilt") is None:
+            # No index yet: the next reader builds it from the documents.
+            return False
+
+        game_roster = index.setdefault("gameRoster", {})
+        player_games = index.setdefault("playerGames", {})
+        changed = False
+
+        for game_id in wanted:
+            try:
+                with open(GAMES_DIR / game_id / "current.json", 'r') as f:
+                    game_data = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(game_data, dict):
+                continue
+
+            listed = _game_player_ids(game_data)
+            if set(game_roster.get(game_id) or []) != listed or game_id not in game_roster:
+                game_roster[game_id] = list(listed)
+                changed = True
+
+            for other_id in list(player_games):
+                games = player_games[other_id]
+                if game_id in games and other_id not in listed:
+                    games = [g for g in games if g != game_id]
+                    if games:
+                        player_games[other_id] = games
+                    else:
+                        del player_games[other_id]
+                    changed = True
+            for listed_id in listed:
+                games = player_games.setdefault(listed_id, [])
+                if game_id not in games:
+                    games.append(game_id)
+                    changed = True
 
         if changed:
             _save_index(index)

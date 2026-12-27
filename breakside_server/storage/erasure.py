@@ -71,11 +71,42 @@ not the file). If any doesn't, the whole erasure is refused with
 ``ErasureBlocked`` and nothing is mutated — same fail-fast posture as
 ``assert_data_dir_writable``.
 
+WHO DECIDES, AND HOW FAR IT REACHES
+-----------------------------------
+A player can be in more than one team's documents: on two rosters, or on one
+roster and in another team's old games. Erasing them rewrites all of it, so it
+takes the say of every team involved. ``erase_player`` is told which teams the
+caller coaches (``allowed_teams``; None for an administrator or an internal
+call) and works in two passes:
+
+1. Find every document that refers to the player **by ID** and note the team it
+   belongs to. If the player has a record and one of those teams is not the
+   caller's, stop with ``ErasureNotPermitted`` before anything is written.
+2. Rewrite. No document of a team outside ``allowed_teams`` is ever written,
+   whatever the first pass concluded.
+
+A player with no record (a pickup player, who only ever exists inside a
+team's event and games; or a player whose record was deleted) belongs to the
+teams whose documents mention them. Such an ID is searched for in the
+caller's own teams only, and erased from those documents only.
+
+Display names are matched far more narrowly than IDs, because a name is not an
+identifier: two teams each have a "Sam". A name counts only in a document that
+also refers to the player by ID, or in a document of a team that does
+somewhere (its roster, a game, an event, an email list). It never counts in
+another team's documents, and a value sitting where an ID belongs is never
+compared with a name. The names used are the record's and whatever each
+document itself calls that ID, so a player renamed since an old game is still
+found under the old name there.
+
 IDEMPOTENCE
 -----------
 Re-running is a no-op returning zero counts, never an error. Nothing gates on
 the player still existing; the operation is driven by the ID, and after a
-successful run that ID appears nowhere.
+successful run that ID appears nowhere. The result says whether anything was
+there (``found``) and whether the caller may be told the ID was erased before
+(``alreadyErased``), which is how the API tells "done already" from "no such
+player".
 
 OUT OF REACH
 ------------
@@ -145,7 +176,7 @@ _EVENT_ID_TO_NAME = {
 # current client writes display names here (store/storage.js serializes
 # point.players as-is), so both are matched — and a name with no ID beside it
 # is only the erased player's when no live player in the same game claims it
-# (PlayerScrubber._claimed_names).
+# (PlayerScrubber._claims).
 # ``substitutedInPlayers`` is likewise absent from the spec table but is
 # written by the same serializer as ``substitutedOutPlayers``.
 _POINT_REF_LISTS = ("players", "substitutedOutPlayers", "substitutedInPlayers")
@@ -185,6 +216,15 @@ _ROSTER_PERSON_ATTRS = ("nickname", "number", "gender", "position", "defaultLine
 # authenticated surfaces.)
 _UNKNOWN_GENDER = "Unknown"
 
+# Strings the app itself writes where a player's name would go: the tombstone
+# name, and the stand-in for a throw nobody was credited with. Neither is ever
+# one player's display name, whatever a record says, so neither is matched.
+_PLACEHOLDER_NAMES = frozenset({TOMBSTONE_NAME, "Unknown Player"})
+
+# What ``pendingNextLine.lineCoachViewing`` normally holds: the line type the
+# Line Coach is looking at (store/models.js). Never read as somebody's name.
+_LINE_VIEW_TOKENS = frozenset({"o", "d", "od", "odOnDeck"})
+
 
 class ErasureBlocked(Exception):
     """Raised before any mutation when some target file cannot be rewritten.
@@ -200,6 +240,22 @@ class ErasureBlocked(Exception):
             f"{len(paths)} file(s) are in unwritable directories; erasure refused "
             f"before making any change: {', '.join(paths[:5])}"
             + (" ..." if len(paths) > 5 else "")
+        )
+
+
+class ErasureNotPermitted(Exception):
+    """Raised before any mutation when other teams hold the player too.
+
+    ``other_teams`` is how many teams the caller does not coach have the
+    player on a roster, in a game, in an event or on an email list. Which
+    teams they are is not the caller's to know.
+    """
+
+    def __init__(self, other_teams: int):
+        self.other_teams = other_teams
+        super().__init__(
+            f"{other_teams} other team(s) hold this player; erasure refused "
+            f"before making any change"
         )
 
 
@@ -238,7 +294,7 @@ class PlayerScrubber:
 
     Pure: takes a parsed dict, mutates it, reports whether anything changed.
     Preview and execution run the *same* traversal — preview simply throws the
-    mutated object away instead of writing it (see ``_scrub_file``), so a
+    mutated object away instead of writing it (see ``_PlayerErasure.scrub``), so a
     preview can never disagree with the erasure that follows it.
 
     Name matching is deliberately conservative. When a reference carries an ID
@@ -263,43 +319,47 @@ class PlayerScrubber:
     scrub, which is the worst failure mode this module can have.
     """
 
-    def __init__(self, player_id: str, player_name: Optional[str],
+    def __init__(self, player_id: Optional[str], player_name: Optional[str],
                  tombstone_id: str, tombstone_name: str = TOMBSTONE_NAME,
-                 player_nickname: Optional[str] = None):
-        self.player_id = player_id
+                 player_nickname: Optional[str] = None,
+                 extra_names: Iterable[Any] = ()):
+        # None for a scrubber that knows the player by display name only: it
+        # then matches no ID anywhere. An ID and a name are different kinds of
+        # value and are never tested against each other's fields.
+        self.player_id = player_id or None
         # Empty/None disables name matching entirely — matching "" would hit
         # every blank field in the corpus.
         self.player_name = player_name or None
         self.player_nickname = player_nickname or None
-        # Every string this person is displayed as. Both are matched by the
-        # same rules; the ID gate still protects a teammate who shares one.
+        # Every string this person is displayed as: the record's name and
+        # nickname, and (``extra_names``) whatever else a document calls them.
+        # All are matched by the same rules; the ID gate still protects a
+        # teammate who shares one.
         self._display_names = {
-            n for n in (self.player_name, self.player_nickname) if n
+            n for n in (self.player_name, self.player_nickname, *extra_names)
+            if isinstance(n, str) and n and n not in _PLACEHOLDER_NAMES
         }
         self.tombstone_id = tombstone_id
         self.tombstone_name = tombstone_name
         self.name_only_matches = 0
-        # Display names that, in the document being scrubbed, belong to a
-        # live player with a different ID. Set per document by scrub_game /
-        # scrub_team; see _claimed_names.
+        # Strings that, in the document being scrubbed, belong to a live
+        # player with a different ID: their display names and their ID. Set
+        # per document by scrub_game / scrub_team; see _claims.
         self._claimed: set = set()
 
     # -- predicates --------------------------------------------------------
 
     def _is_id(self, value: Any) -> bool:
-        # The inbound guard builds a scrubber from a bare deny-listed string
-        # and passes it as both ID and name (see _scrubbers_for), so a name
-        # can reach this predicate as an "ID". A claimed name is never one.
-        return (isinstance(value, str) and value == self.player_id
-                and value not in self._claimed)
+        return (self.player_id is not None and isinstance(value, str)
+                and value == self.player_id)
 
     def _is_name(self, value: Any) -> bool:
         """True for any string this player is displayed as (name or nickname)."""
         return (isinstance(value, str) and value in self._display_names
                 and value not in self._claimed)
 
-    def _claimed_names(self, players: Iterable[Any]) -> set:
-        """Display names held by someone other than this player.
+    def _claims(self, players: Iterable[Any]) -> set:
+        """Strings held by someone other than this player.
 
         Point lineups, pendingNextLine and team lines store bare display
         names, with no ID beside them to gate on. When the same document
@@ -310,6 +370,11 @@ class PlayerScrubber:
         teammate share a display name keeps that name in name-only fields;
         the name then identifies the live teammate as much as anyone, and the
         ID-bearing fields are still scrubbed.
+
+        The live player's ID is claimed along with their names. Those same
+        lists hold IDs in older data, and a display name can be typed to look
+        like anything: an erased player whose *name* is spelled like a
+        teammate's ID must not take the teammate out of every lineup.
         """
         claimed = set()
         for player in players or []:
@@ -320,11 +385,22 @@ class PlayerScrubber:
                 continue
             if pid.startswith(TOMBSTONE_PREFIX):
                 continue
+            claimed.add(pid)
             for key in ("name", "nickname"):
                 value = player.get(key)
                 if isinstance(value, str) and value:
                     claimed.add(value)
         return claimed
+
+    def _claimed_ids(self, ids: Any) -> set:
+        """Bare IDs of other live players (a roster's ``playerIds``)."""
+        if not isinstance(ids, (list, tuple, set, frozenset)):
+            return set()
+        return {
+            value for value in ids
+            if isinstance(value, str) and value and value != self.player_id
+            and not value.startswith(TOMBSTONE_PREFIX)
+        }
 
     def _is_entry(self, player: Any) -> bool:
         """Does an inline player record (id/name) refer to this player?
@@ -399,16 +475,17 @@ class PlayerScrubber:
 
         Rosters are membership, not history: an erased player is not on the
         roster at all, so no tombstone is left behind.
+
+        By ID only. Every entry here is a player ID, so comparing it with a
+        display name could only ever remove somebody else: the player whose
+        ID happens to be spelled like the erased player's name.
         """
         values = container.get(key)
         if not isinstance(values, list):
             return False
-        kept = [v for v in values if not (self._is_id(v) or self._is_name(v))]
+        kept = [v for v in values if not self._is_id(v)]
         if len(kept) == len(values):
             return False
-        self.name_only_matches += sum(
-            1 for v in values if self._is_name(v) and not self._is_id(v)
-        )
         container[key] = kept
         return True
 
@@ -482,8 +559,13 @@ class PlayerScrubber:
             changed = True
         return changed
 
-    def scrub_game(self, game: dict) -> bool:
-        """Rewrite every player reference in one game document."""
+    def scrub_game(self, game: dict, claims: Any = ()) -> bool:
+        """Rewrite every player reference in one game document.
+
+        ``claims`` are IDs of other live players the caller knows of and the
+        document may not list: the team's current roster, for a game that has
+        no roster snapshot of its own.
+        """
         if not isinstance(game, dict):
             return False
 
@@ -491,8 +573,11 @@ class PlayerScrubber:
         # Read the claims before the snapshot is scrubbed: the scrub is what
         # would turn this player's own entry into a tombstone.
         outer = self._claimed
-        self._claimed = outer | self._claimed_names(
-            snapshot.get("players") if isinstance(snapshot, dict) else None)
+        self._claimed = (
+            outer
+            | self._claims(snapshot.get("players") if isinstance(snapshot, dict) else None)
+            | self._claimed_ids(claims)
+        )
         try:
             return self._scrub_game_document(game, snapshot)
         finally:
@@ -541,7 +626,13 @@ class PlayerScrubber:
         """
         changed = False
         for key in _PENDING_SCALAR_KEYS:
-            if self._is_name(pending.get(key)):
+            value = pending.get(key)
+            if (key == "lineCoachViewing" and isinstance(value, str)
+                    and value in _LINE_VIEW_TOKENS):
+                # A line type, which is what this field is for. A player who
+                # happens to be called "od" does not make it a name.
+                continue
+            if self._is_name(value):
                 pending[key] = None
                 changed = True
         return changed
@@ -554,7 +645,7 @@ class PlayerScrubber:
         ``roster`` is the team's live player records ({id, name, nickname}),
         which the pure scrub cannot load itself. Lines hold bare display
         names, so without it a teammate who shares an erased player's name
-        is dropped from every line (see _claimed_names).
+        is dropped from every line (see _claims).
         """
         if not isinstance(team, dict):
             return False
@@ -562,8 +653,9 @@ class PlayerScrubber:
         legacy = team.get("teamRoster")
         outer = self._claimed
         self._claimed = (outer
-                         | self._claimed_names(roster)
-                         | self._claimed_names(legacy if isinstance(legacy, list) else None))
+                         | self._claims(roster)
+                         | self._claims(legacy if isinstance(legacy, list) else None)
+                         | self._claimed_ids(team.get("playerIds")))
         try:
             return self._scrub_team_document(team, legacy)
         finally:
@@ -572,9 +664,12 @@ class PlayerScrubber:
     def _scrub_team_document(self, team: dict, roster: Any) -> bool:
         changed = self._drop_from_id_list(team, "playerIds")
 
+        # Saved lines hold display names (IDs in older data), so unlike the
+        # roster above they are matched both ways; the claims keep a teammate
+        # who shares the name. The entry is dropped, as in a pending line.
         for line in team.get("lines") or []:
             if isinstance(line, dict):
-                changed |= self._drop_from_id_list(line, "players")
+                changed |= self._scrub_ref_list(line, "players", remove=True)
 
         # Legacy embedded shapes. The server stores whatever the client posts
         # and ``serializeTeam`` still emits ``teamRoster`` (full player objects)
@@ -648,38 +743,120 @@ def _live_roster(team: dict) -> List[dict]:
     return records
 
 
-def _scrub_file(path: Path, scrubber: PlayerScrubber, kind: str,
-                dry_run: bool) -> bool:
-    """Load, scrub, and (unless dry_run) rewrite one JSON document.
-
-    Returns True if the document contained a reference to the player. The
-    traversal is identical in both modes; ``dry_run`` only skips the write.
-    """
+def _load_json(path: Path) -> Any:
+    """A stored document, or None when the file cannot be read or parsed."""
     try:
         with open(path, "r") as handle:
-            document = json.load(handle)
-    except (json.JSONDecodeError, OSError):
-        # A corrupt or unreadable file cannot be scrubbed, but it also cannot
-        # be read by anything else, so it is not a live disclosure. Log and
-        # move on rather than aborting a privacy operation over one bad file.
-        logger.warning("ERASURE: could not parse %s; skipped", path)
-        return False
+            return json.load(handle)
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        return None
+
+
+def _document_team(document: Any, kind: str, path: Optional[Path] = None) -> Optional[str]:
+    """The team a document belongs to, or None when it does not say.
+
+    A team file is named after its team; a game and a tournament event carry
+    ``teamId``.
+    """
+    if kind == "team":
+        if path is not None:
+            return path.stem
+        team = document.get("id") if isinstance(document, dict) else None
+    else:
+        team = document.get("teamId") if isinstance(document, dict) else None
+    return team if isinstance(team, str) and team else None
+
+
+def _names_for_id(document: Any, kind: str, player_id: Optional[str]) -> set:
+    """The display names a document itself gives ``player_id``.
+
+    A roster entry, a pickup entry and an event's ID/name pair each say what
+    the player was called when that document was written. That is the only
+    source there is for a player with no record, and for a player renamed
+    since: the record knows today's name, an old game the one in its lineups.
+    """
+    names: set = set()
+    if not player_id or not isinstance(document, dict):
+        return names
+
+    def from_entry(entry: Any) -> None:
+        if isinstance(entry, dict) and entry.get("id") == player_id:
+            for key in ("name", "nickname"):
+                value = entry.get(key)
+                if isinstance(value, str) and value:
+                    names.add(value)
+
+    def from_game(game: Any) -> None:
+        if not isinstance(game, dict):
+            return
+        snapshot = game.get("rosterSnapshot")
+        if isinstance(snapshot, dict):
+            for entry in snapshot.get("players") or []:
+                from_entry(entry)
+        for point in game.get("points") or []:
+            if not isinstance(point, dict):
+                continue
+            for possession in point.get("possessions") or []:
+                if not isinstance(possession, dict):
+                    continue
+                for event in possession.get("events") or []:
+                    if not isinstance(event, dict):
+                        continue
+                    for id_field, name_field in _EVENT_ID_TO_NAME.items():
+                        value = event.get(name_field)
+                        if (event.get(id_field) == player_id
+                                and isinstance(value, str) and value):
+                            names.add(value)
 
     if kind == "game":
-        changed = scrubber.scrub_game(document)
+        from_game(document)
     elif kind == "team":
-        changed = scrubber.scrub_team(document, _live_roster(document))
+        for entry in document.get("teamRoster") or []:
+            from_entry(entry)
+        for game in document.get("games") or []:
+            from_game(game)
     elif kind == "event":
-        changed = scrubber.scrub_tournament_event(document)
-    else:  # pragma: no cover - programming error
-        raise ValueError(f"unknown document kind: {kind}")
-
-    if changed and not dry_run:
-        atomic_write_json(path, document)
-    return changed
+        roster = document.get("roster")
+        if isinstance(roster, dict):
+            for entry in roster.get("pickupPlayers") or []:
+                from_entry(entry)
+    return names
 
 
-def _iter_candidate_files(needles: List[bytes]) -> Iterable[Tuple[Path, str]]:
+def _team_roster_ids(team_id: Optional[str]) -> List[str]:
+    """The IDs on a team's stored roster; empty when there is no such team."""
+    if not team_id:
+        return []
+    try:
+        if not team_storage.team_exists(team_id):
+            return []
+        roster = team_storage.get_team(team_id).get("playerIds") or []
+    except Exception:
+        return []
+    return [value for value in roster if isinstance(value, str)]
+
+
+def _scrub_document(scrubber: PlayerScrubber, document: Any, kind: str,
+                    roster_ids: Any = ()) -> bool:
+    """Run one scrubber over one parsed document of the given kind."""
+    if kind == "game":
+        return scrubber.scrub_game(document, claims=roster_ids)
+    if kind == "team":
+        return scrubber.scrub_team(document, _live_roster(document))
+    if kind == "event":
+        return scrubber.scrub_tournament_event(document)
+    raise ValueError(f"unknown document kind: {kind}")  # pragma: no cover
+
+
+def _game_dir_team(game_dir: Path) -> Optional[str]:
+    """The team of the game stored in ``game_dir``, read from its current file."""
+    document = _load_json(game_dir / "current.json")
+    return _document_team(document, "game") if document is not None else None
+
+
+def _iter_candidate_files(needles: List[bytes],
+                          teams: Optional[Iterable[str]] = None
+                          ) -> Iterable[Tuple[Path, str]]:
     """Yield (path, kind) for every stored document that mentions the player.
 
     Raw-bytes containment, not parsing: reading is unavoidable (nothing else
@@ -687,10 +864,20 @@ def _iter_candidate_files(needles: List[bytes]) -> Iterable[Tuple[Path, str]]:
     documents is not. A false positive here costs one wasted parse and zero
     mutations, because the structural scrub decides on fields.
 
+    With ``teams`` given, only those teams' documents are read at all: a game
+    directory is skipped unless its current file names one of them, and a
+    team file unless it is one of theirs. (Tournament events say which team
+    they belong to only once parsed; the caller checks that.) An empty
+    ``teams`` reads nothing.
+
     Directories are read from the storage modules at call time, never captured
     at import, so the per-module ``*_DIR`` patching the test suite relies on
     keeps working.
     """
+    only = None if teams is None else set(teams)
+    if only is not None and not only:
+        return
+
     def mentions(path: Path) -> bool:
         try:
             blob = path.read_bytes()
@@ -702,6 +889,8 @@ def _iter_candidate_files(needles: List[bytes]) -> Iterable[Tuple[Path, str]]:
     if games_dir.exists():
         for game_dir in sorted(games_dir.iterdir()):
             if not game_dir.is_dir():
+                continue
+            if only is not None and _game_dir_team(game_dir) not in only:
                 continue
             current = game_dir / "current.json"
             if current.exists() and mentions(current):
@@ -719,7 +908,11 @@ def _iter_candidate_files(needles: List[bytes]) -> Iterable[Tuple[Path, str]]:
     teams_dir = Path(team_storage.TEAMS_DIR)
     if teams_dir.exists():
         for team_file in sorted(teams_dir.glob("*.json")):
-            if not team_file.name.startswith("_") and mentions(team_file):
+            if team_file.name.startswith("_"):
+                continue
+            if only is not None and team_file.stem not in only:
+                continue
+            if mentions(team_file):
                 yield team_file, "team"
 
     events_dir = Path(event_storage.EVENTS_DIR)
@@ -727,6 +920,159 @@ def _iter_candidate_files(needles: List[bytes]) -> Iterable[Tuple[Path, str]]:
         for event_file in sorted(events_dir.glob("*.json")):
             if not event_file.name.startswith("_") and mentions(event_file):
                 yield event_file, "event"
+
+
+def _game_dir_of(path: Path) -> Path:
+    return path.parent if path.name == "current.json" else path.parent.parent
+
+
+def _find_references(player_id: str, teams: Optional[Iterable[str]] = None
+                     ) -> Tuple[set, set]:
+    """Which teams' documents refer to ``player_id`` by ID, and under which
+    names: ``(teams, names)``. Reads only; nothing is changed.
+
+    A document counts when the scrub would change it on the ID alone, which
+    is a stricter test than its bytes containing the ID (``Al-7f3a`` is
+    inside ``Hal-7f3a``). One such document per game is enough to count the
+    game's team, so the version backups are not all parsed here.
+
+    A document that names no team (``None`` in the result) counts as a team
+    of its own that nobody coaches.
+
+    With ``teams`` given, only those teams' documents are looked at.
+    """
+    only = None if teams is None else set(teams)
+    found: set = set()
+    names: set = set()
+    counted_games: set = set()
+
+    for path, kind in _iter_candidate_files(_needles(player_id), only):
+        game_dir = _game_dir_of(path) if kind == "game" else None
+        if game_dir is not None and game_dir in counted_games:
+            continue
+        document = _load_json(path)
+        if document is None:
+            continue
+        team = _document_team(document, kind, path)
+        if only is not None and team not in only:
+            continue
+        called = _names_for_id(document, kind, player_id)
+        probe = PlayerScrubber(player_id, None, _PROBE_TOMBSTONE)
+        if not _scrub_document(probe, document, kind):
+            continue
+        found.add(team)
+        names |= called
+        if game_dir is not None:
+            counted_games.add(game_dir)
+
+    found |= set(mail_storage.mail_teams_for_player(player_id, teams=only))
+    return found, names
+
+
+# Stands in for the tombstone while a document is only being examined.
+_PROBE_TOMBSTONE = f"{TOMBSTONE_PREFIX}00000000"
+
+
+class _PlayerErasure:
+    """One erasure's pass over the stored documents.
+
+    Knows which documents may be rewritten (``allowed``: the caller's teams,
+    or None for all) and in which of them the player's display names count
+    (``name_teams``: the teams found to hold the player). See the module
+    docstring, "Who decides, and how far it reaches".
+    """
+
+    def __init__(self, player_id: str, tombstone: str, names: Iterable[str], *,
+                 allowed: Optional[set], name_teams: Iterable[Optional[str]],
+                 dry_run: bool):
+        self.player_id = player_id
+        self.tombstone = tombstone
+        self.names = set(names)
+        # ...plus whatever each rewritten document called the player.
+        self.seen_names = set(names)
+        self.allowed = allowed
+        self.name_teams = {t for t in name_teams if t}
+        self.dry_run = dry_run
+        self.name_only_matches = 0
+        self.unreadable = 0
+        # Documents of a team outside ``allowed`` that refer to the player.
+        self.left_alone = 0
+        # Games (by current file) and team files that were rewritten: what the
+        # index has to follow when the erasure does not cover every team.
+        self.games: set = set()
+        self.team_files: set = set()
+        self._rosters: Dict[Optional[str], List[str]] = {}
+
+    def _may_rewrite(self, team: Optional[str]) -> bool:
+        return self.allowed is None or team in self.allowed
+
+    def _names_count_for(self, team: Optional[str]) -> bool:
+        if not team:
+            # A document that names no team: old data that belongs to nobody
+            # in particular and that no member can open. A coach's erasure
+            # never rewrites one (_may_rewrite). One without a limit matches
+            # names in it, as the only way left to find the player there.
+            return self.allowed is None
+        # The second half is for a run that finishes an interrupted one: the
+        # documents already rewritten no longer show that this team held the
+        # player, but the first run wrote it down.
+        return (team in self.name_teams
+                or tombstones.team_in_erasure(self.player_id, team))
+
+    def _roster_ids(self, team: Optional[str]) -> List[str]:
+        if team not in self._rosters:
+            self._rosters[team] = _team_roster_ids(team)
+        return self._rosters[team]
+
+    def scrub(self, path: Path, kind: str) -> bool:
+        """Load, scrub, and (unless a dry run) rewrite one stored document.
+
+        Returns True if the document referred to the player and may be
+        rewritten. The traversal is identical in both modes; a dry run only
+        skips the write.
+        """
+        document = _load_json(path)
+        if document is None:
+            # A corrupt or unreadable file cannot be scrubbed. It cannot be
+            # read by the app either, but it is still on disk and in every
+            # backup of the disk, so the caller is told (see the warnings).
+            self.unreadable += 1
+            logger.warning("ERASURE: could not parse %s; skipped", path)
+            return False
+
+        team = _document_team(document, kind, path)
+        roster_ids = self._roster_ids(team) if kind == "game" else ()
+        called = _names_for_id(document, kind, self.player_id)
+        by_id = PlayerScrubber(self.player_id, None, self.tombstone)
+
+        if not self._may_rewrite(team):
+            # Not this caller's document. erase_player refuses before writing
+            # anything when another team holds a player who has a record, so
+            # this is a document the first pass did not count: one whose team
+            # differs from the rest of its game's files, say. It stays as it
+            # is, and the caller hears that something did.
+            if _scrub_document(by_id, document, kind, roster_ids):
+                self.left_alone += 1
+            return False
+
+        changed = _scrub_document(by_id, document, kind, roster_ids)
+        if changed or self._names_count_for(team):
+            names = self.names | called
+            if names:
+                by_name = PlayerScrubber(None, None, self.tombstone, extra_names=names)
+                changed |= _scrub_document(by_name, document, kind, roster_ids)
+                self.name_only_matches += by_name.name_only_matches
+        if not changed:
+            return False
+
+        self.seen_names |= called
+        if kind == "game" and path.name == "current.json":
+            self.games.add(path.parent.name)
+        elif kind == "team":
+            self.team_files.add(path.stem)
+        if not self.dry_run:
+            atomic_write_json(path, document)
+        return True
 
 
 # ==========================================================================
@@ -797,28 +1143,49 @@ def _collect_player_refs(game: dict) -> Tuple[set, set]:
     return ids, names
 
 
-def _scrubbers_for(hits: Dict[str, str]) -> List[PlayerScrubber]:
-    """One scrubber per erased reference found in an inbound body.
+def _scrubbers_for(document: Any, kind: str, id_hits: Dict[str, str],
+                   name_hits: Dict[str, str]) -> List[PlayerScrubber]:
+    """The scrubbers for the erased references found in an inbound document.
 
-    Each hit string is passed as BOTH the ID and the name: the same value can
-    appear as an ID in ``throwerId`` and as a display name in ``thrower``, and
-    the scrubber's own field rules decide which role applies where. An ID can
-    never be mistaken for a name in practice — IDs always carry a ``-hash``
-    suffix.
+    An erased ID and an erased name are two different matches and stay
+    different: an ID hit yields a scrubber that matches that ID where IDs
+    are, and a name hit one that matches that name where names are. The value
+    of one is never offered as the other, so a name spelled like somebody's
+    ID cannot remove that somebody.
+
+    A scrubber for an ID also gets the names the document itself gives that
+    ID (its roster entry, its event lines), and any erased name recorded
+    under the same tombstone. That is what scrubs a stale device's game
+    completely even when the erased player's name was never recorded: the
+    document says who it means.
     """
-    return [
-        PlayerScrubber(value, value, tombstone)
-        for value, tombstone in hits.items()
-        if tombstone
-    ]
+    by_tombstone: Dict[str, set] = {}
+    for name, tombstone in name_hits.items():
+        if tombstone:
+            by_tombstone.setdefault(tombstone, set()).add(name)
+
+    scrubbers = []
+    for player_id, tombstone in id_hits.items():
+        if not tombstone:
+            continue
+        names = _names_for_id(document, kind, player_id) | by_tombstone.pop(tombstone, set())
+        scrubbers.append(PlayerScrubber(player_id, None, tombstone, extra_names=names))
+    for tombstone, names in by_tombstone.items():
+        scrubbers.append(PlayerScrubber(None, None, tombstone, extra_names=names))
+    return scrubbers
 
 
-def scrub_erased_from_game(game_data: dict) -> int:
+def scrub_erased_from_game(game_data: dict, team_id: Optional[str] = None) -> int:
     """Rewrite references to already-erased players in an INBOUND game sync.
 
-    Mutates ``game_data`` in place and returns how many erased people were
-    found. Returns 0 immediately when nothing has ever been erased, so the
-    normal sync path pays one small file read.
+    Mutates ``game_data`` in place and returns how many erased references
+    were found. Returns 0 immediately when nothing has ever been erased, so
+    the normal sync path pays one cached lookup.
+
+    ``team_id`` is the team the game belongs to (the stored game's, or the
+    body's for a new game). Only erasures that reached that team apply: a
+    game of another team is stored as sent even if it lists the same ID or
+    the same name, so nothing here tells one team who was erased from another.
 
     Without this, ``POST /api/games/{id}/sync`` from a phone holding a cached
     copy of the game silently reinstates the name in the event log and the
@@ -828,62 +1195,81 @@ def scrub_erased_from_game(game_data: dict) -> int:
     if not isinstance(game_data, dict) or not tombstones.any_erased_players():
         return 0
 
+    team = team_id if team_id else _document_team(game_data, "game")
     ids, names = _collect_player_refs(game_data)
-    hits = tombstones.lookup(ids, names)
-    if not hits:
+    id_hits, name_hits = tombstones.lookup_for_team(team, ids, names)
+    if not id_hits and not name_hits:
         return 0
 
-    for scrubber in _scrubbers_for(hits):
-        scrubber.scrub_game(game_data)
+    roster_ids = [value for value in _team_roster_ids(team) if value not in id_hits]
+    for scrubber in _scrubbers_for(game_data, "game", id_hits, name_hits):
+        scrubber.scrub_game(game_data, claims=roster_ids)
 
+    found = len(id_hits) + len(name_hits)
     logger.warning(
         "ERASURE GUARD: an inbound game sync carried %d erased player "
         "reference(s); they were scrubbed before storage. A client still "
-        "holds pre-erasure data.", len(hits),
+        "holds pre-erasure data.", found,
     )
-    return len(hits)
+    return found
 
 
-def strip_erased_from_team(team_data: dict) -> int:
+def strip_erased_from_team(team_data: dict, team_id: Optional[str] = None) -> int:
     """Remove already-erased players from an INBOUND team document.
 
     Mutates ``team_data`` in place and returns how many were removed. The rest
     of the update is legitimate — a coach editing a roster on a stale device is
     doing normal work — so the team write proceeds; only the erased entries are
     dropped from ``playerIds`` and ``lines[].players``.
+
+    ``team_id`` is the team being written. As for games, only erasures that
+    reached that team apply.
     """
     if not isinstance(team_data, dict) or not tombstones.any_erased_players():
         return 0
 
-    candidates = set()
+    team = team_id if team_id else _document_team(team_data, "team")
+
+    # What sits where an ID belongs, and what sits where a name does. Lines
+    # hold names in current data and IDs in older data, so their entries are
+    # candidates for both; ``playerIds`` holds IDs and nothing else.
+    ids, names = set(), set()
     for value in team_data.get("playerIds") or []:
         if isinstance(value, str):
-            candidates.add(value)
+            ids.add(value)
     for line in team_data.get("lines") or []:
         if isinstance(line, dict):
             for value in line.get("players") or []:
                 if isinstance(value, str):
-                    candidates.add(value)
+                    ids.add(value)
+                    names.add(value)
     for player in team_data.get("teamRoster") or []:
         if isinstance(player, dict):
-            for key in ("id", "name"):
+            if isinstance(player.get("id"), str):
+                ids.add(player["id"])
+            for key in ("name", "nickname"):
                 if isinstance(player.get(key), str):
-                    candidates.add(player[key])
+                    names.add(player[key])
+    for game in team_data.get("games") or []:
+        game_ids, game_names = _collect_player_refs(game)
+        ids |= game_ids
+        names |= game_names
 
-    hits = tombstones.lookup(candidates, candidates)
-    if not hits:
+    id_hits, name_hits = tombstones.lookup_for_team(team, ids, names)
+    if not id_hits and not name_hits:
         return 0
 
     roster = [p for p in _live_roster(team_data)
-              if isinstance(p, dict) and p.get("id") not in hits]
-    for scrubber in _scrubbers_for(hits):
+              if isinstance(p, dict) and p.get("id") not in id_hits]
+    for scrubber in _scrubbers_for(team_data, "team", id_hits, name_hits):
         scrubber.scrub_team(team_data, roster)
 
+    found = len(id_hits) + len(name_hits)
     logger.warning(
         "ERASURE GUARD: an inbound team write carried %d erased player "
-        "reference(s); they were stripped before storage.", len(hits),
+        "reference(s); they were stripped before storage.", found,
     )
-    return len(hits)
+    return found
 
 
 def _empty_counts() -> Dict[str, int]:
@@ -906,7 +1292,9 @@ def _empty_counts() -> Dict[str, int]:
 # ==========================================================================
 
 def erase_player(player_id: str, *, dry_run: bool = False,
-                 tombstone_id: Optional[str] = None) -> Dict[str, Any]:
+                 tombstone_id: Optional[str] = None,
+                 allowed_teams: Optional[Iterable[str]] = None,
+                 requested_by: Optional[str] = None) -> Dict[str, Any]:
     """Erase one player everywhere, or report what erasing them would touch.
 
     Deletes the player record and rewrites every reference to them — in team
@@ -921,27 +1309,42 @@ def erase_player(player_id: str, *, dry_run: bool = False,
         tombstone_id: Reuse a specific tombstone instead of minting one. Not
             exposed over HTTP; it exists so a retry after a partial failure can
             finish the job under the tombstone the first attempt already wrote.
+        allowed_teams: The teams the caller coaches. None means no limit (an
+            administrator, or a call made by the server itself). With a limit,
+            a player who has a record is erased only if every team holding
+            them is on it, and a player with no record is erased from those
+            teams' documents only. See the module docstring.
+        requested_by: The account asking, recorded with the erasure.
 
     Returns:
-        ``{"playerId", "tombstoneId", "dryRun", "counts", "warnings"}``.
+        ``{"playerId", "tombstoneId", "dryRun", "counts", "warnings",
+        "found", "alreadyErased"}``.
         ``counts`` uses the shared preview shape; for a player erasure
         ``games`` counts games *scrubbed* (not deleted), ``versions`` counts
         backups rewritten (version and conflict backups), ``rosters`` counts
         team documents edited, and teams/memberships/shares/invites are always
-        zero.
+        zero. ``found`` is whether there was a record or any reference to
+        erase; ``alreadyErased`` whether this ID was erased before by this
+        requester or for one of ``allowed_teams`` (always, without a limit).
 
     Raises:
+        ErasureNotPermitted: A team outside ``allowed_teams`` holds the
+            player. Raised before any mutation.
         ErasureBlocked: Some target file sits in an unwritable directory.
             Raised before any mutation; nothing has been changed.
     """
-    # The name comes from the player record. On a retry after a partial
-    # failure the record is still there (it is deleted last, deliberately), so
-    # name-only legacy references remain reachable. Once the record is gone the
-    # erasure is ID-driven, which is exactly right: after a clean run the ID
-    # appears nowhere and the re-run finds nothing.
     if tombstone_id is not None and not TOMBSTONE_RE.match(tombstone_id):
         raise ValueError(f"Invalid tombstone id: {tombstone_id!r}")
 
+    allowed = None if allowed_teams is None else {
+        team for team in allowed_teams if isinstance(team, str) and team
+    }
+
+    # The name comes from the player record. On a retry after a partial
+    # failure the record is still there (it is deleted last, deliberately), so
+    # name-only references remain reachable. Once the record is gone the
+    # erasure is ID-driven, which is exactly right: after a clean run the ID
+    # appears nowhere and the re-run finds nothing.
     stored = None
     if player_storage.player_exists(player_id):
         try:
@@ -949,89 +1352,155 @@ def erase_player(player_id: str, *, dry_run: bool = False,
         except (FileNotFoundError, ValueError):
             stored = None
 
-    player_name = (stored or {}).get("name")
     # The nickname is a display name in its own right — the app renders
     # `nickname || name` — so it has to be matched and pre-filtered on exactly
     # like the name. See PlayerScrubber.
-    player_nickname = (stored or {}).get("nickname")
+    record_names = {
+        value for value in ((stored or {}).get("name"), (stored or {}).get("nickname"))
+        if isinstance(value, str) and value
+    }
+
     # A retry reuses the tombstone the first attempt already wrote into the
     # documents it reached, so a partially-failed erasure doesn't split one
     # person across two tombstone rows in historical stats. The deny-list is
     # where that mapping lives (keyed by a hash of the ID, never the ID).
+    entry = tombstones.player_entry(player_id)
     tombstone = (
         tombstone_id
-        or tombstones.player_tombstone(player_id)
+        or (entry or {}).get("tombstoneId")
         or mint_tombstone_id()
     )
-    scrubber = PlayerScrubber(player_id, player_name, tombstone,
-                              player_nickname=player_nickname)
+    already_erased = entry is not None and (
+        allowed is None
+        or tombstones.erasure_known_to(player_id, team_ids=allowed, user_id=requested_by)
+    )
+
+    # Where to look. A player with a record is looked for everywhere, because
+    # every team that holds them has a say. One without is looked for in the
+    # caller's own teams: those documents are the caller's, and nobody else's
+    # are read on the strength of an ID anyone could have typed.
+    search = None if (stored is not None or allowed is None) else allowed
+
+    holding, found_names = _find_references(player_id, search)
+    if allowed is not None and stored is not None:
+        others = {team for team in holding if team not in allowed}
+        if others:
+            raise ErasureNotPermitted(len(others))
 
     counts = _empty_counts()
     warnings: List[str] = []
+    exists = stored is not None or bool(holding)
 
-    targets = list(_iter_candidate_files(scrubber.needles()))
+    if exists:
+        names = record_names | found_names
+        scrubber = PlayerScrubber(player_id, None, tombstone, extra_names=names)
+        run = _PlayerErasure(player_id, tombstone, names, allowed=allowed,
+                             name_teams=holding, dry_run=dry_run)
+        scope_teams = sorted(team for team in holding if team)
 
-    # Fail before destroying anything: a refused erasure is recoverable, a
-    # half-scrubbed history that the caller believes is clean is not.
-    if not dry_run:
-        blocked = [str(p) for p, _ in targets if not _writable_dir(p)]
-        if stored is not None:
-            player_file = Path(player_storage.PLAYERS_DIR) / f"{player_id}.json"
-            if player_file.exists() and not _writable_dir(player_file):
-                blocked.append(str(player_file))
-        if blocked:
-            raise ErasureBlocked(blocked)
+        targets = list(_iter_candidate_files(scrubber.needles(), search))
 
-    for path, kind in targets:
-        if not _scrub_file(path, scrubber, kind, dry_run):
-            continue
-        if kind == "game":
-            if path.name == "current.json":
-                counts["games"] += 1
-            else:
-                counts["versions"] += 1
-        elif kind == "team":
-            counts["rosters"] += 1
-        elif kind == "event":
-            counts["events"] += 1
-
-    # Record the erasure BEFORE deleting the record. An offline client that
-    # reconnects mid-operation would otherwise be able to re-POST the player
-    # and undo everything above (see storage/tombstones.py).
-    if not dry_run:
-        tombstones.record_player_erasure(player_id, tombstone, player_name,
-                                         player_nickname)
-
-    # Index buckets. Done after the documents so that a rebuild would produce
-    # exactly this state: the tombstone now appears in the scrubbed games, so
-    # it takes the player's place in gameRoster/playerGames, while playerTeams
-    # simply loses the entry (the tombstone is on no roster).
-    if not dry_run:
-        index_storage.replace_player_in_index(player_id, tombstone)
-
-    # Mailing lists (storage/mail_storage.py): the player's own alias address,
-    # their guardians' links (a guardian left with no player goes too), held
-    # mail addressed to the alias, and log lines that name it.
-    mail_counts = mail_storage.scrub_player_from_mail(player_id, dry_run=dry_run)
-    counts["mailContacts"] = mail_counts["contacts"]
-
-    # The record itself, last.
-    if stored is not None:
-        counts["players"] = 1
+        # Fail before destroying anything: a refused erasure is recoverable, a
+        # half-scrubbed history that the caller believes is clean is not.
         if not dry_run:
-            player_storage.delete_player(player_id)
+            blocked = [str(p) for p, _ in targets if not _writable_dir(p)]
+            if stored is not None:
+                player_file = Path(player_storage.PLAYERS_DIR) / f"{player_id}.json"
+                if player_file.exists() and not _writable_dir(player_file):
+                    blocked.append(str(player_file))
+            if blocked:
+                raise ErasureBlocked(blocked)
 
-    if scrubber.name_only_matches:
-        warnings.append(
-            f"{scrubber.name_only_matches} legacy reference(s) carry a name but no "
-            f"player ID and were matched by name alone; a teammate with the same "
-            f"display name would also be affected."
-        )
-    if counts["versions"]:
-        warnings.append(
-            f"{counts['versions']} version backup(s) will be rewritten in place; "
-            f"the pre-erasure snapshots are not recoverable."
-        )
+            # Record the erasure BEFORE rewriting anything. From here on a
+            # write from a device that has not caught up is refused or
+            # scrubbed on arrival, including one that lands while the files
+            # below are still being rewritten (see storage/tombstones.py).
+            tombstones.record_player_erasure(
+                player_id, tombstone, names=names, team_ids=scope_teams,
+                requested_by=requested_by,
+            )
+
+        for path, kind in targets:
+            if not run.scrub(path, kind):
+                continue
+            if kind == "game":
+                if path.name == "current.json":
+                    counts["games"] += 1
+                else:
+                    counts["versions"] += 1
+            elif kind == "team":
+                counts["rosters"] += 1
+            elif kind == "event":
+                counts["events"] += 1
+
+        if not dry_run:
+            if run.seen_names - names:
+                # A document called the player something the record does not.
+                tombstones.record_player_erasure(
+                    player_id, tombstone, names=run.seen_names,
+                    team_ids=scope_teams, requested_by=requested_by,
+                )
+
+            # Index buckets. Done after the documents so that a rebuild would
+            # produce exactly this state: the tombstone now appears in the
+            # scrubbed games, so it takes the player's place in
+            # gameRoster/playerGames, while playerTeams simply loses the entry
+            # (the tombstone is on no roster). An erasure limited to some
+            # teams' documents changes those games' and teams' rows only.
+            if search is None:
+                index_storage.replace_player_in_index(player_id, tombstone)
+            else:
+                index_storage.replace_player_in_index(
+                    player_id, tombstone,
+                    game_ids=run.games, team_ids=run.team_files,
+                )
+            # ...and whatever else the rewritten games no longer list. The
+            # index takes a lineup entry with a hyphen in it for an ID, so a
+            # hyphenated display name can be in that file as well.
+            index_storage.reindex_games(run.games)
+
+        # Mailing lists (storage/mail_storage.py): the player's own alias
+        # address, their guardians' links (a guardian left with no player goes
+        # too), a pickup player's entry on an event list, held mail addressed
+        # to the alias, and log lines that name it.
+        mail_counts = mail_storage.scrub_player_from_mail(
+            player_id, dry_run=dry_run, teams=allowed)
+        counts["mailContacts"] = mail_counts["contacts"]
+
+        # The record itself, last.
+        if stored is not None:
+            counts["players"] = 1
+            if not dry_run:
+                player_storage.delete_player(player_id)
+
+        if run.name_only_matches:
+            warnings.append(
+                f"{run.name_only_matches} reference(s) carry a name but no "
+                f"player ID and were matched by name alone; a teammate with the same "
+                f"display name would also be affected."
+            )
+        if counts["versions"]:
+            warnings.append(
+                f"{counts['versions']} version backup(s) will be rewritten in place; "
+                f"the pre-erasure snapshots are not recoverable."
+            )
+        if run.unreadable:
+            warnings.append(
+                f"{run.unreadable} stored file(s) that mention this player could not "
+                f"be read and were skipped. They are damaged copies the app cannot "
+                f"open either, but they are still on the server."
+            )
+        if run.left_alone:
+            warnings.append(
+                f"{run.left_alone} document(s) of another team mention this player "
+                f"and were left as they are."
+            )
+        if stored is None and search is not None:
+            warnings.append(
+                "This player has no record of their own, so only your own teams' "
+                "games, events and email lists were searched."
+            )
+
     warnings.append(
         "Erasure is irreversible. Spreadsheet and JSON exports already downloaded "
         "still contain the original name and cannot be reached."
@@ -1043,6 +1512,8 @@ def erase_player(player_id: str, *, dry_run: bool = False,
         "dryRun": dry_run,
         "counts": counts,
         "warnings": warnings,
+        "found": exists,
+        "alreadyErased": already_erased,
     }
 
 
@@ -1050,19 +1521,45 @@ def erase_player(player_id: str, *, dry_run: bool = False,
 # Team erasure
 # ==========================================================================
 
-def _team_game_ids(team_id: str) -> List[str]:
-    """Game IDs belonging to ``team_id``, read from disk rather than the index.
+def _games_by_team() -> Dict[str, Optional[str]]:
+    """``{game id: team id}`` for every stored game, read from disk rather
+    than the index.
 
     ``teamGames`` is a cache and this codebase has already been burned by
     trusting it (see ``get_player_teams_verified``): an index that had not been
     rebuilt in eight months was found in production. A missed game here would
     survive the erasure of its team with its full roster snapshot intact.
     """
-    found = []
-    for game in game_storage.list_all_games():
-        if game.get("teamId") == team_id:
-            found.append(game["game_id"])
-    return sorted(found)
+    return {game["game_id"]: game.get("teamId")
+            for game in game_storage.list_all_games()}
+
+
+def _held_by_another_team(player_id: str, own: set, games: Dict[str, Optional[str]]) -> bool:
+    """Whether a team outside ``own`` has ``player_id`` in a game, on an event
+    roster or on an email list.
+
+    The quick form of the question ``erase_player`` settles by reading every
+    file: it trusts the index for which games a player is in. Good enough to
+    say in a preview which players a team erasure would take with it; the
+    erasure itself asks again, the slow way, before it removes anyone.
+    """
+    for game_id in index_storage.get_player_games(player_id):
+        # A row for a game that is no longer stored says nothing.
+        if game_id in games and games[game_id] not in own:
+            return True
+    for event in event_storage.list_events():
+        if event.get("teamId") in own:
+            continue
+        roster = event.get("roster")
+        if not isinstance(roster, dict):
+            continue
+        if player_id in (roster.get("playerIds") or []):
+            return True
+        if any(isinstance(entry, dict) and entry.get("id") == player_id
+               for entry in roster.get("pickupPlayers") or []):
+            return True
+    return any(team not in own
+               for team in mail_storage.mail_teams_for_player(player_id))
 
 
 def _count_versions(game_id: str) -> int:
@@ -1073,7 +1570,9 @@ def _count_versions(game_id: str) -> int:
 
 
 def erase_team(team_id: str, *, dry_run: bool = False,
-               erase_orphaned_players: bool = False) -> Dict[str, Any]:
+               erase_orphaned_players: bool = False,
+               allowed_teams: Optional[Iterable[str]] = None,
+               requested_by: Optional[str] = None) -> Dict[str, Any]:
     """Erase a team and everything that only existed because of it.
 
     Cascade: every game whose ``teamId`` is this team (whole directory,
@@ -1090,11 +1589,19 @@ def erase_team(team_id: str, *, dry_run: bool = False,
         dry_run: Identical traversal, no writes. What the preview calls.
         erase_orphaned_players: Also erase players left on no other team. The
             caller has to ask for this explicitly.
+        allowed_teams: The teams the caller coaches; None for no limit (an
+            administrator, or a call made by the server itself). It decides
+            one thing here: a player on no other *roster* can still be in
+            another team's games, events or email lists, and is then erased
+            with this team only if that other team is the caller's too.
+        requested_by: The account asking, recorded with the erasure.
 
     Returns:
         ``{"teamId", "dryRun", "counts", "orphanedPlayerIds", "warnings"}``.
         Here ``games`` counts games *deleted* and ``versions`` the backups
-        destroyed with them.
+        destroyed with them. ``orphanedPlayerIds`` lists the players this
+        leaves on no roster: all of them in a preview, and after an erasure
+        the ones that were not erased with the team.
     """
     counts = _empty_counts()
     warnings: List[str] = []
@@ -1102,7 +1609,8 @@ def erase_team(team_id: str, *, dry_run: bool = False,
     exists = team_storage.team_exists(team_id)
     team = team_storage.get_team(team_id) if exists else {}
 
-    game_ids = _team_game_ids(team_id)
+    games_by_team = _games_by_team()
+    game_ids = sorted(g for g, t in games_by_team.items() if t == team_id)
     counts["games"] = len(game_ids)
     counts["versions"] = sum(_count_versions(gid) for gid in game_ids)
 
@@ -1148,12 +1656,24 @@ def erase_team(team_id: str, *, dry_run: bool = False,
     # Orphans: on this roster and no other.
     orphans: List[str] = []
     for player_id in team.get("playerIds") or []:
+        if not isinstance(player_id, str):
+            continue
         others = [
             t for t in index_storage.get_player_teams_verified(player_id)
             if t != team_id
         ]
         if not others:
             orphans.append(player_id)
+
+    # ...of which some may still be in another team's history. Those are not
+    # this caller's to erase unless that team is theirs as well.
+    own = None if allowed_teams is None else (
+        {t for t in allowed_teams if isinstance(t, str) and t} | {team_id})
+    held_elsewhere: List[str] = []
+    if own is not None and erase_orphaned_players:
+        held_elsewhere = [player_id for player_id in orphans
+                          if _held_by_another_team(player_id, own, games_by_team)]
+    erasable = [player_id for player_id in orphans if player_id not in held_elsewhere]
 
     if listed_public:
         warnings.append(
@@ -1165,6 +1685,13 @@ def erase_team(team_id: str, *, dry_run: bool = False,
             f"orphans {len(orphans)} player(s) — they are on no other team and "
             f"their records will remain until erased individually"
         )
+    held_warning = (
+        "{n} player(s) on no other roster are still in another team's games, "
+        "events or email lists and are not erased with this team; that takes "
+        "a coach of every team that has them"
+    )
+    if held_elsewhere and dry_run:
+        warnings.append(held_warning.format(n=len(held_elsewhere)))
     warnings.append(
         "Erasure is irreversible. Spreadsheet and JSON exports already downloaded "
         "are not affected and cannot be reached."
@@ -1175,7 +1702,7 @@ def erase_team(team_id: str, *, dry_run: bool = False,
         # them, so the preview describes the operation that is actually about
         # to run rather than a different one.
         if erase_orphaned_players:
-            counts["players"] = len(orphans)
+            counts["players"] = len(erasable)
         return {
             "teamId": team_id,
             "dryRun": True,
@@ -1198,17 +1725,29 @@ def erase_team(team_id: str, *, dry_run: bool = False,
     # Orphaned players before the memberships go, so erase_player's scan runs
     # while the data dir is otherwise settled. Their games are already gone, so
     # this reduces to deleting each record and its index rows.
+    survivors = list(orphans)
     if erase_orphaned_players:
-        for player_id in orphans:
-            erase_player(player_id)
-        counts["players"] = len(orphans)
+        erased = []
+        for player_id in erasable:
+            try:
+                erase_player(player_id, allowed_teams=own, requested_by=requested_by)
+            except ErasureNotPermitted:
+                # The quick check above passed a player the full search finds
+                # in another team's documents. The full search decides.
+                held_elsewhere.append(player_id)
+                continue
+            erased.append(player_id)
+        counts["players"] = len(erased)
+        survivors = [player_id for player_id in orphans if player_id not in erased]
+        if held_elsewhere:
+            warnings.insert(0, held_warning.format(n=len(held_elsewhere)))
 
     for membership in memberships:
         membership_storage.delete_membership(membership["id"])
 
     # Before the record goes, so a client reconnecting mid-cascade cannot
     # re-POST the team and undo it.
-    tombstones.record_team_erasure(team_id)
+    tombstones.record_team_erasure(team_id, requested_by=requested_by)
 
     if exists:
         team_storage.delete_team(team_id)
@@ -1219,6 +1758,6 @@ def erase_team(team_id: str, *, dry_run: bool = False,
         "teamId": team_id,
         "dryRun": False,
         "counts": counts,
-        "orphanedPlayerIds": [] if erase_orphaned_players else orphans,
+        "orphanedPlayerIds": survivors,
         "warnings": warnings,
     }

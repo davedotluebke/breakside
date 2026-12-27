@@ -11,6 +11,7 @@ from fastapi.concurrency import run_in_threadpool
 from ._shared import (
     admit_roster_entries,
     assert_team_edit_access,
+    erase_scope,
     erase_team,
     create_membership,
     delete_membership,
@@ -203,7 +204,7 @@ async def create_team(
             status_code=410,
             detail="This team was permanently erased and cannot be recreated."
         )
-    strip_erased_from_team(team_data)
+    strip_erased_from_team(team_data, provided_id)
 
     # If ID was provided and already exists, this is an update/sync
     if provided_id and team_exists(provided_id):
@@ -281,7 +282,7 @@ async def update_team_endpoint(
     if not team_exists(team_id):
         raise HTTPException(status_code=404, detail=f"Team {team_id} not found")
 
-    strip_erased_from_team(team_data)
+    strip_erased_from_team(team_data, team_id)
     _admit_roster(user, team_id, team_data)
     update_team(team_id, team_data)
     return {"status": "updated", "team_id": team_id, "team": get_team(team_id)}
@@ -435,6 +436,7 @@ async def preview_erase_team(
     result = await run_in_threadpool(
         erase_team, team_id, dry_run=True,
         erase_orphaned_players=erase_orphaned_players,
+        allowed_teams=erase_scope(user), requested_by=user["id"],
     )
     return _team_erasure_response(result, "willErase")
 
@@ -454,7 +456,10 @@ async def erase_team_endpoint(
 
     Players survive by default. Pass ``erase_orphaned_players=true`` to also
     erase those left on no other team — the count is in the preview so that
-    choice can be made with the number in view.
+    choice can be made with the number in view. A player on no other roster
+    who is still in another team's games, events or email lists is erased
+    with this team only if the caller coaches that team too; otherwise they
+    are left, and listed in ``orphanedPlayerIds``.
 
     Idempotent: re-running returns zero counts rather than an error.
 
@@ -462,6 +467,7 @@ async def erase_team_endpoint(
     """
     result = await run_in_threadpool(
         erase_team, team_id, erase_orphaned_players=erase_orphaned_players,
+        allowed_teams=erase_scope(user), requested_by=user["id"],
     )
     logger.info("ERASED team %s: %s", team_id, result["counts"])
     return _team_erasure_response(result, "erased")

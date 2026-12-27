@@ -12,10 +12,12 @@ from fastapi.concurrency import run_in_threadpool
 
 from ._shared import (
     ErasureBlocked,
+    ErasureNotPermitted,
     assert_player_edit_access,
     assert_team_edit_access,
     auth_required,
     erase_player,
+    erase_scope,
     get_current_user,
     get_optional_user,
     get_player,
@@ -282,6 +284,47 @@ def _erasure_response(result: dict, key: str) -> dict:
     }
 
 
+def _run_player_erasure(player_id: str, user: dict, *, dry_run: bool) -> dict:
+    """Erase ``player_id`` (or count what that would touch) as ``user``, and
+    turn "not allowed" and "nothing there" into the HTTP answers.
+
+    Called in the thread pool: finding out which teams hold a player means
+    reading the stored games, which is also why the decision is made here and
+    not in a dependency.
+    """
+    scope = erase_scope(user)
+    try:
+        result = erase_player(
+            player_id, dry_run=dry_run,
+            allowed_teams=scope, requested_by=user["id"],
+        )
+    except ErasureNotPermitted as exc:
+        others = exc.other_teams
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"This player is also in the records of {others} other team"
+                f"{'' if others == 1 else 's'}. Erasing a player rewrites every "
+                f"team's games, so it takes a coach of each of those teams, or an "
+                f"administrator. You can still remove the player from your own "
+                f"roster."
+            ),
+        )
+
+    if not result["found"] and not result["alreadyErased"]:
+        # No record, nothing in the caller's teams, and not an erasure the
+        # caller knows of. Someone who coaches nothing gets the answer they
+        # always got; a coach learns only that there is nothing of theirs
+        # under this ID.
+        if scope is not None and not scope:
+            raise HTTPException(
+                status_code=403,
+                detail="Coach access required to erase players",
+            )
+        raise HTTPException(status_code=404, detail="Player not found")
+    return result
+
+
 @router.get("/api/players/{player_id}/erase-preview")
 async def preview_erase_player(
     player_id: str,
@@ -298,9 +341,9 @@ async def preview_erase_player(
     construction (see main.py), so a synchronous call here would stall every
     other request for the duration.
 
-    Requires: Coach access to a team this player is on.
+    Requires, and answers, exactly as the erasure itself does (below).
     """
-    result = await run_in_threadpool(erase_player, player_id, dry_run=True)
+    result = await run_in_threadpool(_run_player_erasure, player_id, user, dry_run=True)
     return _erasure_response(result, "willErase")
 
 
@@ -313,21 +356,29 @@ async def erase_player_endpoint(
     Permanently erase a player. **Irreversible — there is no undo.**
 
     Deletes the player record and rewrites every reference to them — team
-    rosters and lines, tournament-event rosters, each game's current state and
-    every one of its version backups — to an opaque tombstone. The person is
-    also added to the erasure deny-list so a client that has not synced since
-    cannot push them back.
+    rosters and lines, tournament-event rosters, email lists, each game's
+    current state and every one of its version backups — to an opaque
+    tombstone. The person is also added to the erasure deny-list so a client
+    that has not synced since cannot push them back.
 
-    Idempotent: re-running returns zero counts rather than an error.
+    Requires: Coach access to **every** team that holds the player — on a
+    roster, in a game, in an event or on an email list. A coach of only some
+    of them gets 409 and nothing is changed; an administrator may always.
+
+    A player with no record of their own (a pickup player, or one whose
+    record was deleted) is erased from the caller's own teams' documents and
+    no one else's; 404 when those hold nothing under this ID.
+
+    Idempotent for whoever did it and for the coaches of the teams it was
+    done for: asking again returns zero counts rather than an error. To
+    anyone else an erased ID is simply not found.
 
     Runs off the event loop: rewriting a player out of a production-sized
     corpus was measured at ~14s (6,800 version files, worst case where the
     player appears in every one), and the server is single-worker.
-
-    Requires: Coach access to a team this player is on.
     """
     try:
-        result = await run_in_threadpool(erase_player, player_id)
+        result = await run_in_threadpool(_run_player_erasure, player_id, user, dry_run=False)
     except ErasureBlocked as exc:
         # Refused before touching anything, so nothing is half-erased. 409:
         # the request is valid, the server's state (file ownership) is not.

@@ -174,9 +174,11 @@ from .mail_storage import (
 # index) so the package initializes cleanly in either import mode.
 from .erasure import (
     ErasureBlocked,
+    ErasureNotPermitted,
     PlayerScrubber,
     TOMBSTONE_NAME,
     TOMBSTONE_PREFIX,
+    TOMBSTONE_RE,
     erase_player,
     erase_team,
     mint_tombstone_id,
@@ -188,6 +190,9 @@ from .tombstones import (
     is_player_erased,
     is_team_erased,
 )
+from .tombstones import clear_player as clear_erased_player
+from .tombstones import clear_team as clear_erased_team
+from .tombstones import forget_requester as forget_erasure_requester
 
 from .controller_storage import (
     get_controller_state,
@@ -260,9 +265,11 @@ __all__ = [
     "remove_team_from_index",
     # Erasure (true deletion — see storage/erasure.py)
     "ErasureBlocked",
+    "ErasureNotPermitted",
     "PlayerScrubber",
     "TOMBSTONE_NAME",
     "TOMBSTONE_PREFIX",
+    "TOMBSTONE_RE",
     "erase_player",
     "erase_team",
     "mint_tombstone_id",
@@ -270,6 +277,9 @@ __all__ = [
     "strip_erased_from_team",
     "is_player_erased",
     "is_team_erased",
+    "clear_erased_player",
+    "clear_erased_team",
+    "forget_erasure_requester",
     # User storage
     "user_exists",
     "get_user",
