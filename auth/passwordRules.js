@@ -4,6 +4,7 @@
  * page's reset-link form. Pure functions only — no DOM, no Supabase — so
  * tests/unit can import this file under Node.
  */
+import { describeCaptchaError } from './captcha.js';
 
 // The fewest characters a NEW password may have: sign-up, the reset link's
 // form and both change-password forms. Forms that only ask for a password
@@ -88,6 +89,10 @@ export function describeProviders(user) {
  */
 export function describePasswordError(error, fallback = 'Something went wrong. Please try again.') {
     if (!error) return fallback;
+    // Refused over the sign-in check (./captcha.js): nothing about the
+    // password itself was looked at.
+    const refused = describeCaptchaError(error);
+    if (refused) return refused;
     const code = typeof error.code === 'string' ? error.code : (error.error_code || '');
     switch (code) {
         case 'invalid_credentials':

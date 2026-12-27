@@ -56,12 +56,52 @@ const userName = document.getElementById('userName');
 const userEmail = document.getElementById('userEmail');
 
 // =============================================================================
+// Sign-in check
+// =============================================================================
+
+// captcha.js, loaded before this script, gets a challenge token for the
+// requests a Supabase project with its challenge switch on asks one for:
+// a password sign-in, a sign-up, a reset-link request. With no site key in
+// supabaseInit.js it does nothing. These three are written so that a page
+// where captcha.js did not load behaves as if the check were off.
+
+// A token for the request about to be made, or undefined. Never rejects.
+function signInCheckToken() {
+    const check = window.BREAKSIDE_CAPTCHA;
+    return check && typeof check.getToken === 'function' ? check.getToken() : Promise.resolve(undefined);
+}
+
+// Get the check ready when a form that will need it comes up.
+function prepareSignInCheck() {
+    const check = window.BREAKSIDE_CAPTCHA;
+    if (check && typeof check.prepare === 'function') check.prepare();
+}
+
+// The sentence for a request the service refused over the check, or null for
+// any other error. Takes a supabase-js error or the service's own JSON body.
+function signInCheckRefusal(error) {
+    const check = window.BREAKSIDE_CAPTCHA;
+    return check && typeof check.describeError === 'function' ? check.describeError(error) : null;
+}
+
+// What to show for a failed request: plain words when the service refused it
+// over the check, otherwise its own message.
+function authErrorText(error, fallback) {
+    return signInCheckRefusal(error) || (error && error.message) || fallback;
+}
+
+// =============================================================================
 // Modal Control
 // =============================================================================
 
 function openAuthModal() {
     authModal.classList.add('active');
     document.body.style.overflow = 'hidden';
+    // The sign-in forms are what is showing (not the signed-in view, and not
+    // a reset link's new-password form, which makes no such request).
+    if (!authContainer.classList.contains('hidden') && !inRecoveryMode()) {
+        prepareSignInCheck();
+    }
 }
 
 function closeModal() {
@@ -233,9 +273,11 @@ signinForm?.addEventListener('submit', async (e) => {
     submitBtn.disabled = true;
     
     try {
+        const captchaToken = await signInCheckToken();
         const { data, error } = await supabaseClient.auth.signInWithPassword({
             email,
             password,
+            options: { captchaToken },
         });
         
         if (error) throw error;
@@ -247,7 +289,7 @@ signinForm?.addEventListener('submit', async (e) => {
         
     } catch (error) {
         console.error('Sign in error:', error);
-        showAuthMessage(error.message || 'Failed to sign in');
+        showAuthMessage(authErrorText(error, 'Failed to sign in'));
     } finally {
         submitBtn.textContent = originalText;
         submitBtn.disabled = false;
@@ -295,6 +337,7 @@ signupForm?.addEventListener('submit', async (e) => {
     submitBtn.disabled = true;
     
     try {
+        const captchaToken = await signInCheckToken();
         const { data, error } = await supabaseClient.auth.signUp({
             email,
             password,
@@ -302,7 +345,8 @@ signupForm?.addEventListener('submit', async (e) => {
                 emailRedirectTo: window.location.origin + '/',
                 data: {
                     full_name: name
-                }
+                },
+                captchaToken,
             }
         });
         
@@ -327,7 +371,7 @@ signupForm?.addEventListener('submit', async (e) => {
         
     } catch (error) {
         console.error('Sign up error:', error);
-        showAuthMessage(error.message || 'Failed to create account');
+        showAuthMessage(authErrorText(error, 'Failed to create account'));
     } finally {
         submitBtn.textContent = originalText;
         submitBtn.disabled = false;
@@ -350,8 +394,10 @@ resetForm?.addEventListener('submit', async (e) => {
     submitBtn.disabled = true;
     
     try {
+        const captchaToken = await signInCheckToken();
         const { error } = await supabaseClient.auth.resetPasswordForEmail(email, {
             redirectTo: window.location.origin + '/landing/?reset=true',
+            captchaToken,
         });
         
         if (error) throw error;
@@ -360,7 +406,7 @@ resetForm?.addEventListener('submit', async (e) => {
         
     } catch (error) {
         console.error('Password reset error:', error);
-        showAuthMessage(error.message || 'Failed to send reset email');
+        showAuthMessage(authErrorText(error, 'Failed to send reset email'));
     } finally {
         submitBtn.textContent = originalText;
         submitBtn.disabled = false;
@@ -401,6 +447,9 @@ function openChangePasswordForm() {
     loggedInContent.classList.add('hidden');
     changePasswordForm.classList.remove('hidden');
     document.getElementById('currentPassword').focus();
+    // The current-password check and the reset link below are both requests
+    // the sign-in check covers.
+    prepareSignInCheck();
 }
 
 changePasswordLink?.addEventListener('click', openChangePasswordForm);
@@ -420,12 +469,21 @@ async function verifyCurrentPassword(email, password) {
     const base = `${SUPABASE_URL}/auth/v1`;
     const headers = { apikey: SUPABASE_ANON_KEY, 'Content-Type': 'application/json' };
 
+    // This grant is a password sign-in like any other, so a project with the
+    // sign-in check on wants a token with it, in the place supabase-js puts
+    // one. Without a token the body is the two fields it always was.
+    const grant = { email, password };
+    const captchaToken = await signInCheckToken();
+    if (captchaToken) {
+        grant.gotrue_meta_security = { captcha_token: captchaToken };
+    }
+
     let response;
     try {
         response = await fetch(`${base}/token?grant_type=password`, {
             method: 'POST',
             headers,
-            body: JSON.stringify({ email, password }),
+            body: JSON.stringify(grant),
         });
     } catch (e) {
         return { ok: false, message: "Couldn't reach the sign-in service. Check your connection and try again." };
@@ -448,6 +506,10 @@ async function verifyCurrentPassword(email, password) {
         return { ok: true };
     }
     if (response.status === 429) return { ok: false, message: 'Too many attempts. Wait a minute and try again.' };
+    // Refused over the sign-in check: also a 400, but the password was never
+    // looked at, so it must not be reported as a wrong one.
+    const refused = signInCheckRefusal(body);
+    if (refused) return { ok: false, message: refused };
     if (response.status === 400) return { ok: false, message: 'That current password is incorrect.' };
     return { ok: false, message: body.msg || body.error_description || `Password check failed (${response.status})` };
 }
@@ -541,8 +603,10 @@ document.getElementById('changePasswordForgotBtn')?.addEventListener('click', as
     btn.disabled = true;
     btn.textContent = 'Sending...';
     try {
+        const captchaToken = await signInCheckToken();
         const { error } = await supabaseClient.auth.resetPasswordForEmail(email, {
             redirectTo: window.location.origin + '/landing/?reset=true',
+            captchaToken,
         });
         if (error) throw error;
         btn.textContent = 'Sent';
@@ -551,7 +615,7 @@ document.getElementById('changePasswordForgotBtn')?.addEventListener('click', as
         console.error('Reset email failed:', error);
         btn.disabled = false;
         btn.textContent = 'Email me a reset link';
-        showAccountMessage(error.message || 'Failed to send reset email');
+        showAccountMessage(authErrorText(error, 'Failed to send reset email'));
     }
 });
 

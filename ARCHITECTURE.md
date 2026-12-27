@@ -2352,6 +2352,78 @@ the testing recipe are in [docs/dev-notes/password-change.md](docs/dev-notes/pas
   only a courtesy in front of it. A stricter answer from Supabase comes back
   as `weak_password` and is shown as it is.
 
+### Sign-in check
+
+Supabase Auth can be told to refuse a password sign-in, a sign-up or a
+reset-link request that does not carry a token from a challenge widget (the
+project's *Enable CAPTCHA protection* setting, among its Authentication
+settings for bot and abuse protection). The app is built to send such a token,
+from Cloudflare Turnstile, and to ship before that switch is turned on.
+
+- **Off until a site key is set.** The site key is the widget's public half.
+  It is declared in two places, `BREAKSIDE_TURNSTILE_SITE_KEY` in
+  `auth/config.js` and `TURNSTILE_SITE_KEY` in `landing/supabaseInit.js`, and
+  both are empty as committed. With no key the check does nothing: no script
+  is loaded from Cloudflare, nothing is added to the page, and every request
+  is what it was before. The widget's secret key never goes in this
+  repository; it is entered at Supabase.
+- **Order of enabling: the key first, the switch second.** A copy of the app
+  with no site key cannot pass a password sign-in once the switch is on, and
+  an installed copy updates only when it is next opened. So: set the same key
+  in both places, add Cloudflare to `privacy.html` (a unit test fails while a
+  key is set and the page does not name Turnstile), deploy, give installed
+  copies time to update, and only then turn the switch on at Supabase.
+  Turning it off again is the whole rollback. Sessions that already exist,
+  token refresh and Google sign-in never need a token.
+- **Which requests carry one.** Those the switch covers: `signIn`, `signUp`,
+  `resetPassword` and `verifyCurrentPassword` in `auth/auth.js`, and their
+  counterparts in `landing/landing.js` and `landing/join.js`.
+  `verifyCurrentPassword` is a raw password grant, so there the token goes
+  into the JSON body as `gotrue_meta_security.captcha_token`, the place
+  supabase-js puts it. Setting a new password (`updateUser`) is not covered
+  and sends none.
+- **How a token is got.** `auth/captcha.js`: `createCaptcha({ siteKey, win,
+  doc })` returns `getToken()` and `prepare()`. The first use loads
+  Cloudflare's script from
+  `https://challenges.cloudflare.com/turnstile/v0/api.js` (Cloudflare requires
+  that address, so it cannot be vendored; it is the one script the app takes
+  from another origin, and only where someone is about to sign in) and draws
+  one widget in *execute* mode into `#signInCheck`, a strip across the foot of
+  the page that takes no room and lets clicks through. Each `getToken()` is a
+  fresh run of that widget, since a token is good for one request; the widget
+  is reset after every run. Most runs need nothing from the person. When
+  Cloudflare does want a tick, the widget shows itself in the strip with a
+  one-line caption, above any dialog. `prepare()` is called when a sign-in
+  form comes up (`showAuthScreen()`, the change-password dialog, the landing
+  page's sign-in modal, the join page's sign-in form), so the first submit
+  only waits for the challenge itself, about two seconds.
+- **Never in the way.** If no token can be had (the script is blocked, the
+  widget reports an error, it neither answers nor asks within 20 seconds, or
+  a tick it asked for does not come within two minutes), `getToken()` answers
+  `undefined` and the request goes out without one. With the switch off that
+  changes nothing. With it on, Supabase refuses the request with
+  `captcha_failed`, and `describeCaptchaError()` turns that into one sentence
+  for every form; a refused current-password check is not reported as a wrong
+  password.
+- **Two copies.** `landing/` cannot import a module, so `landing/captcha.js`
+  holds the same two functions word for word and exposes
+  `window.BREAKSIDE_CAPTCHA`. Change `auth/captcha.js` first, then copy the
+  two functions across. `tests/unit/captcha.test.mjs` runs both copies through
+  the same cases against a stand-in widget, and fails if the two texts or the
+  two site keys differ. `tests/scenarios/34-sign-in-check.spec.ts` drives
+  every form with and without a key, against stand-ins for the widget and for
+  the sign-in service (`tests/helpers/authService.ts`).
+- **Hostnames, and local development.** A Turnstile widget answers only on the
+  hostnames listed for it at Cloudflare (listing a domain covers its
+  subdomains). On any other host, a localhost preview included unless
+  `localhost` is listed, the widget reports an error and the request goes out
+  without a token, which a project with the switch on refuses.
+  `?testMode=true` signs nobody in and is not affected. To try the flow
+  locally, Cloudflare publishes test site keys that work on every host.
+- **Content security policy.** With a key set, the policy has to allow
+  `https://challenges.cloudflare.com` as a script source and a frame source
+  (`scripts/cloudfront-csp-function.js`).
+
 ### User Roles
 
 #### Persistent Roles (Team-Level)
@@ -2767,8 +2839,9 @@ env var away, and the abuse case is unchanged.
 
 ```
 auth/
-├── config.js         # Supabase URL and anon key
+├── config.js         # Supabase URL and anon key; the sign-in check's site key
 ├── auth.js           # Supabase client, session management
+├── captcha.js        # The sign-in check (§ Sign-in check)
 └── loginScreen.js    # Login/signup UI component
 
 teams/

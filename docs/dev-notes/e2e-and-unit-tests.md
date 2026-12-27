@@ -55,6 +55,15 @@ BREAKSIDE_THEME=dark npx playwright test --config sweep/sweep.config.ts theme-sw
 
 With no name, the config runs every sweep in the directory, so name the ones you want. Output goes to `tests/sweep/shots/` (gitignored). `sticky-sweep` is the only one that asserts. It fails on any change in a pinned region at a whole-number DPR, or on a table it was meant to test that didn't scroll. Run it after touching table, border or sticky CSS; background in ARCHITECTURE.md § CSS Styling Gotchas. The others are for review by eye: see ARCHITECTURE.md § Verifying a change and [small-phone-layout.md](small-phone-layout.md).
 
+### Specs that drive the sign-in forms
+
+Added 2026-12-27. The suite has no account and must not reach the real sign-in service, so the specs that submit sign-in, sign-up, reset and change-password forms (`33-password-minimum`, `34-sign-in-check`) use two helpers:
+
+- `tests/helpers/authService.ts`. `keepToThisMachine(page)` aborts every request to a host other than localhost; call it first. `stubAuthService(page, { accept, requireToken })` stands in for the Supabase Auth endpoints, records each call (`callsTo(calls, '/signup')`, `tokenOf(call)`), and answers the way the real service does: a sign-up gets a user and no session, a password grant is refused unless the password is listed in `accept`, and with `requireToken` a request without a challenge token gets the service's own refusal.
+- `tests/helpers/authPages.ts`. How to reach each form without signing in: the app's sign-in screen (the app shows it when a sign-in link comes back with an error), the landing page once its start-up has settled, and the join page for an invite that exists only in the test.
+
+Two techniques from `34-sign-in-check` are worth reusing. To test a build-time setting in both states, rewrite the served file on the way to the page (`page.route('**/auth/config.js', ...)` with the fetched source and one line replaced), so the spec does not depend on the committed value. To get a signed-in app that is not in test mode, put a session for the stand-in service into `localStorage` under supabase-js's own key before the page loads (`openAppSignedIn`); the test backend runs with auth off and accepts any bearer token.
+
 ### Boots that never reach the first screen (connection resets)
 
 Seen 2026-10-11 on a new MacBook (macOS 27): 8 of 10 smoke-test boots timed out with the splash still up, and the page's request log showed a dozen stylesheets and modules failing with `ERR_CONNECTION_RESET`, all from the local frontend server. `python3 -m http.server`, which the suite used until then, speaks HTTP/1.0 (no keep-alive, so Chromium opens a connection per file for the ~135 the app loads at boot) behind a listen backlog of 5; this machine resets the overflow where the previous one queued it. Both Playwright configs and `scripts/dev-server.sh` now use `scripts/serve-static.py` (HTTP/1.1 keep-alive, backlog 128, dual-stack). If boots ever flake this way again, check `page.on('requestfailed')` output before suspecting the app: the symptom in the DOM snapshot is the Start Game screen, which is only `index.html`'s initial state under the splash.

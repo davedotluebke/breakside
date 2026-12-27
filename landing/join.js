@@ -89,6 +89,37 @@ const successTeamName = document.getElementById('successTeamName');
 const successRole = document.getElementById('successRole');
 
 // =============================================================================
+// Sign-in check
+// =============================================================================
+
+// captcha.js, loaded before this script, gets a challenge token for the
+// requests a Supabase project with its challenge switch on asks one for:
+// here, a password sign-in and a sign-up. With no site key in
+// supabaseInit.js it does nothing. These are written so that a page where
+// captcha.js did not load behaves as if the check were off. The same helpers
+// are in landing.js; the two pages share no script of their own.
+
+// A token for the request about to be made, or undefined. Never rejects.
+function signInCheckToken() {
+    const check = window.BREAKSIDE_CAPTCHA;
+    return check && typeof check.getToken === 'function' ? check.getToken() : Promise.resolve(undefined);
+}
+
+// Get the check ready when a form that will need it comes up.
+function prepareSignInCheck() {
+    const check = window.BREAKSIDE_CAPTCHA;
+    if (check && typeof check.prepare === 'function') check.prepare();
+}
+
+// What to show for a failed request: plain words when the service refused it
+// over the check, otherwise its own message.
+function authErrorText(error, fallback) {
+    const check = window.BREAKSIDE_CAPTCHA;
+    const refused = check && typeof check.describeError === 'function' ? check.describeError(error) : null;
+    return refused || (error && error.message) || fallback;
+}
+
+// =============================================================================
 // Utility Functions
 // =============================================================================
 
@@ -352,9 +383,11 @@ signinForm?.addEventListener('submit', async (e) => {
     submitBtn.disabled = true;
     
     try {
+        const captchaToken = await signInCheckToken();
         const { data, error } = await supabaseClient.auth.signInWithPassword({
             email,
             password,
+            options: { captchaToken },
         });
         
         if (error) throw error;
@@ -367,7 +400,7 @@ signinForm?.addEventListener('submit', async (e) => {
         
     } catch (error) {
         console.error('Sign in error:', error);
-        showAuthMessage(error.message || 'Failed to sign in');
+        showAuthMessage(authErrorText(error, 'Failed to sign in'));
         submitBtn.textContent = originalText;
         submitBtn.disabled = false;
     }
@@ -404,12 +437,14 @@ signupForm?.addEventListener('submit', async (e) => {
     submitBtn.disabled = true;
     
     try {
+        const captchaToken = await signInCheckToken();
         const { data, error } = await supabaseClient.auth.signUp({
             email,
             password,
             options: {
                 // Redirect back to this join page after email confirmation
                 emailRedirectTo: window.location.href,
+                captchaToken,
             }
         });
         
@@ -432,7 +467,7 @@ signupForm?.addEventListener('submit', async (e) => {
         
     } catch (error) {
         console.error('Sign up error:', error);
-        showAuthMessage(error.message || 'Failed to create account');
+        showAuthMessage(authErrorText(error, 'Failed to create account'));
         submitBtn.textContent = originalText;
         submitBtn.disabled = false;
     }
@@ -478,6 +513,7 @@ switchAccountBtn?.addEventListener('click', async () => {
     try {
         await supabaseClient.auth.signOut();
         updateUIForUser(null);
+        prepareSignInCheck();
     } catch (error) {
         console.error('Sign out error:', error);
     }
@@ -523,6 +559,9 @@ async function initialize() {
             if (pendingCode) {
                 redeemInvite();
             }
+        } else {
+            // The sign-in forms are what this visitor sees.
+            prepareSignInCheck();
         }
 
         // Listen for auth changes. On a genuine sign-in (incl. OAuth return,

@@ -159,6 +159,11 @@ function showChangePasswordDialog(options = {}) {
 
     dialog.style.display = 'flex';
     el(recovery ? 'changePasswordNew' : 'changePasswordCurrent').focus();
+
+    // The current-password check and the reset link are requests the sign-in
+    // check covers (auth/captcha.js); get it ready. A reset link's own form
+    // makes neither. Nothing happens without a site key.
+    if (!recovery) auth()?.prepareSignInCheck?.();
 }
 
 function closeChangePasswordDialog() {

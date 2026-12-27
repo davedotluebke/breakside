@@ -328,6 +328,11 @@ function showAuthScreen() {
     
     // Reset to login mode
     switchAuthMode('login');
+
+    // Someone is about to sign in: get the sign-in check ready, so the first
+    // submit only waits for the challenge itself. Nothing happens without a
+    // site key (auth/captcha.js).
+    window.breakside?.auth?.prepareSignInCheck?.();
 }
 
 /**

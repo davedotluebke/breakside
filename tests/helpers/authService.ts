@@ -17,7 +17,12 @@
  *                                    `accept` gets a session instead
  *   POST /recover                    {}
  *   POST /logout                     204
+ *   GET, PUT /user                   the sample user
  *   anything else                    404, so a call nobody expected shows up
+ *
+ * With `requireToken`, the first three behave like a project that has its
+ * challenge switch on: a request without a `captcha_token` is refused with
+ * 400 captcha_failed before anything else is looked at.
  */
 import { Page, Route } from '@playwright/test';
 
@@ -34,6 +39,13 @@ export interface AuthCall {
 export interface AuthServiceOptions {
   /** Passwords the password grant accepts. Every other one is refused. */
   accept?: string[];
+  /** Refuse sign-in, sign-up and reset requests that carry no challenge token. */
+  requireToken?: boolean;
+}
+
+/** The challenge token a recorded call carried, or undefined. */
+export function tokenOf(call: AuthCall): string | undefined {
+  return call.body?.gotrue_meta_security?.captcha_token;
 }
 
 const CORS = { 'access-control-allow-origin': '*' };
@@ -47,7 +59,7 @@ function json(route: Route, status: number, body: unknown) {
   });
 }
 
-function sampleUser(email: string) {
+export function sampleUser(email: string) {
   return {
     id: '00000000-0000-4000-8000-000000000001',
     aud: 'authenticated',
@@ -86,6 +98,17 @@ export async function stubAuthService(page: Page, options: AuthServiceOptions = 
     };
     calls.push(call);
 
+    const challenged = call.method === 'POST'
+      && (call.path === '/signup' || call.path === '/recover'
+        || (call.path === '/token' && call.query.includes('grant_type=password')));
+    if (options.requireToken && challenged && !tokenOf(call)) {
+      return json(route, 400, {
+        code: 400,
+        error_code: 'captcha_failed',
+        msg: 'captcha protection: request disallowed (no captcha response (captcha_token) found in request)',
+      });
+    }
+
     if (call.method === 'POST' && call.path === '/signup') {
       return json(route, 200, {
         ...sampleUser(body?.email || 'someone@example.org'),
@@ -112,6 +135,9 @@ export async function stubAuthService(page: Page, options: AuthServiceOptions = 
     if (call.method === 'POST' && call.path === '/recover') return json(route, 200, {});
     if (call.method === 'POST' && call.path === '/logout') {
       return route.fulfill({ status: 204, headers: CORS });
+    }
+    if ((call.method === 'GET' || call.method === 'PUT') && call.path === '/user') {
+      return json(route, 200, sampleUser('sam@example.org'));
     }
     return json(route, 404, { code: 404, msg: `No stub for ${call.method} ${call.path}` });
   });

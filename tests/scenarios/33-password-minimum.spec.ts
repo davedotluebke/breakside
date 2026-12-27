@@ -15,9 +15,9 @@
  * leaves the machine.
  */
 import { test, expect, Page } from '@playwright/test';
-import { BACKEND_URL } from '../helpers/constants';
 import { goToApp } from '../helpers/app';
 import { AuthCall, callsTo, keepToThisMachine, stubAuthService } from '../helpers/authService';
+import { openAppSignInScreen, openJoinPage, openLandingPage, typeInto } from '../helpers/authPages';
 
 const SEVEN = 'seven-7';
 const EIGHT = 'eight-88';
@@ -26,30 +26,6 @@ const OLD_SHORT = 'old-1';
 
 const HINT = 'At least 8 characters';
 const TOO_SHORT = /at least 8 characters/i;
-
-/** Type into a password field the way a person does, replacing what is there. */
-async function typeInto(page: Page, selector: string, text: string) {
-  const field = page.locator(selector);
-  await field.fill('');
-  await field.pressSequentially(text);
-}
-
-/** The app's own sign-in screen, which a failed sign-in link lands on. */
-async function openAppSignInScreen(page: Page) {
-  // Without an override a localhost page talks to port 8000; nothing from
-  // this test should reach whatever may be listening there.
-  await page.route('http://localhost:8000/**', route => route.abort());
-  await page.goto(`/?api=${encodeURIComponent(BACKEND_URL)}#error_description=Email+link+is+invalid+or+has+expired`);
-  await expect(page.locator('#authScreen')).toBeVisible({ timeout: 10_000 });
-  await expect(page.locator('#splashScreen')).toHaveCount(0, { timeout: 10_000 });
-}
-
-/** The landing page, once its own start-up has settled the signed-out view. */
-async function openLandingPage(page: Page) {
-  const settled = page.waitForEvent('console', m => m.text().includes('INITIAL_SESSION'));
-  await page.goto('/landing/');
-  await settled;
-}
 
 /**
  * One sign-up form, start to finish: a seven-character password sends
@@ -125,14 +101,7 @@ test.describe('new passwords need eight characters', () => {
   test('sign-up on the join page', async ({ page }) => {
     await keepToThisMachine(page);
     const calls = await stubAuthService(page);
-    await page.route('**/api/invites/ABCD1234/info', route => route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      headers: { 'access-control-allow-origin': '*' },
-      body: JSON.stringify({ teamName: 'Sample Team', role: 'viewer', invitedBy: 'A coach', expiresAt: null }),
-    }));
-    await page.goto(`/landing/join.html?code=ABCD1234&api=${encodeURIComponent(BACKEND_URL)}`);
-    await expect(page.locator('#invitePreview')).toBeVisible();
+    await openJoinPage(page);
 
     await page.click('.auth-tab[data-tab="signup"]');
     await page.fill('#signupEmail', 'sam@example.org');
