@@ -645,7 +645,7 @@ test.describe('shown as typed', () => {
     await expect(account.locator('b, i, u')).toHaveCount(0);
   });
 
-  test('the email lists screen: the held count and an address\'s place are numbers or nothing', async ({ page }) => {
+  test('the email lists screen: the held count and an address\'s place are written from numbers, or not at all', async ({ page }) => {
     await goToApp(page);
     await createTeam(page, 'Test Team');
 
@@ -684,8 +684,13 @@ test.describe('shown as typed', () => {
       return route.fulfill({
         response,
         // A count that is a string, even one that reads as a number, is
-        // no count; a place that is not a number is no place.
-        json: email.startsWith('one') ? lookup(email, '3', 1) : lookup(email, 3, '<i>2</i>'),
+        // no count; a place that is not a number, or is none of the
+        // places there are, is no place.
+        json: email.startsWith('one') ? lookup(email, '3', 1)
+          : email.startsWith('two') ? lookup(email, 3, '<i>2</i>')
+          : email.startsWith('three') ? lookup(email, 3, 2)
+          : email.startsWith('four') ? lookup(email, 3, 4)
+          : lookup(email, 3, 1.5),
       });
     });
     const errors: string[] = [];
@@ -710,8 +715,15 @@ test.describe('shown as typed', () => {
     await page.fill('#mailPeopleSearch', 'one@example.com');
     await expect(result).toContainText(`one@example.com is the address of ${ODD_NAME} (other).`);
     await page.fill('#mailPeopleSearch', 'two@example.com');
-    await expect(result).toContainText(`two@example.com is the 0th of 3 addresses on ${ODD_NAME} (other).`);
+    await expect(result).toContainText(`two@example.com is one of 3 addresses on ${ODD_NAME} (other).`);
     await expect(result.locator('b, i, u')).toHaveCount(0);
+    // A place that is one is put into words.
+    await page.fill('#mailPeopleSearch', 'three@example.com');
+    await expect(result).toContainText(`three@example.com is the second of 3 addresses on ${ODD_NAME} (other).`);
+    await page.fill('#mailPeopleSearch', 'four@example.com');
+    await expect(result).toContainText(`four@example.com is one of 3 addresses on ${ODD_NAME} (other).`);
+    await page.fill('#mailPeopleSearch', 'five@example.com');
+    await expect(result).toContainText(`five@example.com is one of 3 addresses on ${ODD_NAME} (other).`);
     expect(errors, 'no script error on the way').toEqual([]);
   });
 

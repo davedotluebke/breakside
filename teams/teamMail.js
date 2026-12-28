@@ -374,12 +374,18 @@ function ordinal(n) {
     return ['first', 'second', 'third', 'fourth', 'fifth'][n - 1] || `${n}th`;
 }
 
-/** Where an address stands among a contact's addresses; the counts are the server's. */
+/**
+ * Where an address stands among a contact's addresses; the counts are the
+ * server's. A place that is not a whole number from 1 to the count is not
+ * put into words: the address is then one of them, and no more is said.
+ */
 function addressPosition(c) {
     const count = safeNumber(c.addressCount);
-    return count > 1
-        ? `the ${ordinal(safeNumber(c.addressIndex))} of ${count} addresses on`
-        : 'the address of';
+    if (count <= 1) return 'the address of';
+    const place = safeNumber(c.addressIndex);
+    return Number.isInteger(place) && place >= 1 && place <= count
+        ? `the ${ordinal(place)} of ${count} addresses on`
+        : `one of ${count} addresses on`;
 }
 
 function renderLookup(r) {
