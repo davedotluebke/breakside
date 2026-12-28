@@ -174,6 +174,7 @@ from .mail_storage import (
     get_mail_quarantine,
     remove_mail_quarantine,
     purge_expired_quarantine,
+    purge_expired_quarantine_everywhere,
     scrub_player_from_mail,
 )
 
@@ -411,6 +412,7 @@ __all__ = [
     "get_mail_quarantine",
     "remove_mail_quarantine",
     "purge_expired_quarantine",
+    "purge_expired_quarantine_everywhere",
     "scrub_player_from_mail",
     # Controller storage (in-memory)
     "get_controller_state",

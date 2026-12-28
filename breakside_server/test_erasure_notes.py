@@ -361,20 +361,73 @@ class TestTournamentRoster:
 # Free text in the email lists
 # =============================================================================
 
+def log_line(subject, **more):
+    from storage import mail_storage
+    return mail_storage.append_mail_log(TEAM, {
+        "action": "relayed", "list": "parents-teamc", "from": "morgan@example.test",
+        "fromName": "Morgan Vale", "subject": subject, "recipients": 3, **more})
+
+
 class TestMailFreeText:
-    def test_a_log_subject_that_names_the_player_is_rewritten(self, client, world):
+    """A subject or a note is a sentence somebody typed. A name of two or
+    more words can be found in one and replaced. A single word cannot be
+    told from an ordinary word (a player called Will, a practice in May) or
+    from somebody else with that name, and what is replaced is gone for
+    good, so a single word is left where it is and counted."""
+
+    def test_a_log_subject_that_spells_out_the_name_is_rewritten(self, client, world):
         erase(client)
         assert log_subjects() == sorted([
             f"{REMOVED} is out sick on Saturday",
-            f"{REMOVED} forgot her cleats",
+            "Ace forgot her cleats",
             "Practice moved to Sunday",
         ])
+
+    def test_the_name_is_found_whatever_its_capitals(self, client, world):
+        log_line("ALICE EXAMPLE and alice example, and Alice  Example")
+        erase(client)
+        assert f"{REMOVED} and {REMOVED}, and Alice  Example" in log_subjects()
+
+    def test_a_name_inside_a_longer_one_is_left(self, client, world):
+        log_line("Malice Example and Alice Examples")
+        erase(client)
+        assert "Malice Example and Alice Examples" in log_subjects()
 
     def test_a_note_on_a_contact_who_stays_is_rewritten(self, client, world):
         erase(client)
         parent = next(c for c in stored_directory()["contacts"] if c["id"] == world["parent"])
         assert parent["playerIds"] == [BOB["id"]]
         assert parent["notes"] == f"Parent of {REMOVED} and of Bob. Brings the cones."
+
+    def test_the_receipt_counts_what_was_replaced_and_what_was_left(self, client, world):
+        receipt = erase(client)
+        joined = " ".join(receipt["warnings"])
+        assert "2 email subject(s), name(s) or contact note(s) spell out" in joined
+        assert "1 more contain(s) a single word this player went by" in joined
+
+    def test_a_player_with_a_one_word_name(self, client, world):
+        """Every subject and note stays as it was typed, and the receipt
+        says how many hold the word."""
+        from storage import mail_storage, player_storage, team_storage
+        player_storage.save_player({"name": "Sam", "nickname": "", "createdBy": COACH["id"]},
+                                   "Sam-s4s4")
+        team_storage.save_team({"name": "Team C", "playerIds": [
+            ALICE["id"], BOB["id"], EVE["id"], "Sam-s4s4"]}, TEAM)
+        mail_storage.add_mail_contact(TEAM, {
+            "kind": "guardian", "name": "Morgan Vale", "emails": ["mv@example.test"],
+            "playerIds": ["Sam-s4s4", EVE["id"]], "notes": "Drives Sam and Eve on Tuesdays"})
+        for subject in ("Sam is out sick", "Will Sam play on Sunday?"):
+            log_line(subject)
+        before = log_subjects()
+
+        receipt = erase(client, "Sam-s4s4")
+
+        assert log_subjects() == before
+        notes = [c.get("notes") for c in stored_directory()["contacts"]]
+        assert "Drives Sam and Eve on Tuesdays" in notes
+        joined = " ".join(receipt["warnings"])
+        assert "3 email subject(s), name(s) or contact note(s) contain a single word" in joined
+        assert "spell out" not in joined
 
     def test_the_receipt_says_what_free_text_can_still_hold(self, client, world):
         receipt = erase(client)
@@ -394,6 +447,136 @@ class TestMailFreeText:
         mail_storage.delete_mail_directory(TEAM)
         receipt = erase(client)
         assert "free text" not in " ".join(receipt["warnings"])
+
+
+# =============================================================================
+# What else the email lists keep
+# =============================================================================
+
+class TestWhatElseTheEmailListsKeep:
+    """Besides subjects and notes: the name a sender wrote under, the name
+    of a contact who stays, the subject kept with a bounce, and the records
+    of who each message was delivered to."""
+
+    def test_the_name_a_sender_wrote_under(self, client, world):
+        from storage import mail_storage
+        log_line("Carpool", **{"from": "another@example.test", "fromName": "Alice Example"})
+        erase(client)
+        names = {entry["fromName"] for entry in mail_storage.read_mail_log(TEAM)}
+        assert names == {"Morgan Vale", REMOVED}
+
+    def test_the_name_of_a_contact_who_stays(self, client, world):
+        from storage import mail_storage
+        mail_storage.update_mail_contact(TEAM, world["parent"], {"name": "Parent of Alice Example"})
+        erase(client)
+        parent = next(c for c in stored_directory()["contacts"] if c["id"] == world["parent"])
+        assert parent["name"] == f"Parent of {REMOVED}"
+
+    def test_the_subject_kept_with_a_bounce(self, client, world):
+        from storage import mail_storage
+        log_line("Alice Example is out sick again", providerId="send-0009")
+        assert mail_storage.record_mail_bounce(
+            "morgan@example.test", "hard", "mailbox full", provider_id="send-0009") == 1
+        erase(client)
+        parent = next(c for c in stored_directory()["contacts"] if c["id"] == world["parent"])
+        assert parent["bounces"]["morgan@example.test"]["subject"] == f"{REMOVED} is out sick again"
+        assert files_mentioning(world["root"], "Alice Example") == []
+
+    def test_a_send_to_the_players_own_address_leaves_the_delivery_records(self, client, world):
+        from storage import mail_storage
+        mail_storage.record_mail_sends(
+            TEAM, [{"id": "send-0010", "recipients": ["morgan@example.test"]}],
+            lists=["alice-teamc"])
+        mail_storage.record_mail_delivery("send-0010", "morgan@example.test", "delivered")
+        assert files_mentioning(world["root"], "alice-teamc") != []
+
+        erase(client)
+
+        assert files_mentioning(world["root"], "alice-teamc") == []
+        assert files_mentioning(world["root"], "send-0010") == []
+
+    def test_a_send_that_also_went_to_another_list_keeps_that_one(self, client, world):
+        from storage import mail_storage
+        mail_storage.record_mail_sends(
+            TEAM, [{"id": "send-0011", "recipients": ["morgan@example.test"]}],
+            lists=["alice-teamc", "bob-teamc"])
+        mail_storage.record_mail_delivery("send-0011", "morgan@example.test", "delivered")
+
+        erase(client)
+
+        assert files_mentioning(world["root"], "alice-teamc") == []
+        records = [r for r in mail_storage._read_delivery(TEAM) if r["providerId"] == "send-0011"]
+        assert [r.get("lists") for r in records if r["event"] == "sent"] == [["bob-teamc"]]
+        assert [r["event"] for r in records] == ["sent", "delivered"]
+
+    def test_the_preview_changes_none_of_it(self, client, world):
+        from storage import mail_storage
+        log_line("Carpool", **{"from": "another@example.test", "fromName": "Alice Example"})
+        mail_storage.record_mail_sends(
+            TEAM, [{"id": "send-0010", "recipients": ["morgan@example.test"]}],
+            lists=["alice-teamc"])
+        before = tree(world["root"])
+        act_as(COACH)
+        assert client.get(f"/api/players/{ALICE['id']}/erase-preview").status_code == 200
+        assert tree(world["root"]) == before
+
+
+class TestHeldMail:
+    """A message held for a coach's decision is kept for two weeks. Its text
+    is not searched, so the erasure has to be able to say that it goes."""
+
+    def _hold(self, subject, days_ago=0):
+        from datetime import datetime, timedelta, timezone
+        from storage import mail_storage
+        at = (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat()
+        return mail_storage.add_mail_quarantine(TEAM, {
+            "at": at, "list": "parents-teamc", "from": "stranger@example.test",
+            "subject": subject, "reason": "unknown-sender"},
+            f"Subject: {subject}\r\n\r\nSee the subject.".encode())
+
+    def _held(self):
+        from storage import mail_storage
+        return sorted(item["subject"] for item in mail_storage.list_mail_quarantine(TEAM))
+
+    def test_held_mail_past_its_time_goes_with_the_erase(self, client, world):
+        self._hold("Practice on Sunday", days_ago=1)
+        self._hold("About Alice Example", days_ago=20)
+        assert len(self._held()) == 2
+
+        erase(client)
+
+        assert self._held() == ["Practice on Sunday"]
+        assert files_mentioning(world["root"], "Alice Example") == []
+
+    def test_the_preview_leaves_it(self, client, world):
+        self._hold("About Alice Example", days_ago=20)
+        act_as(COACH)
+        assert client.get(f"/api/players/{ALICE['id']}/erase-preview").status_code == 200
+        assert self._held() == ["About Alice Example"]
+
+    def test_the_receipt_says_that_held_mail_is_not_read(self, client, world):
+        self._hold("Practice on Sunday", days_ago=1)
+        receipt = erase(client)
+        joined = " ".join(receipt["warnings"])
+        assert "1 email(s) held for a coach's decision" in joined
+        assert "not searched" in joined
+
+    def test_a_new_held_message_clears_out_the_old_ones(self, client, world):
+        self._hold("About Alice Example", days_ago=20)
+        self._hold("Practice on Sunday")
+        assert self._held() == ["Practice on Sunday"]
+
+    def test_starting_the_server_clears_them_out_too(self, world, monkeypatch):
+        from main import app
+        monkeypatch.setenv("BREAKSIDE_AUTH_REQUIRED", "false")
+        self._hold("Practice on Sunday", days_ago=1)
+        self._hold("About Alice Example", days_ago=20)
+        assert len(self._held()) == 2
+
+        with TestClient(app):                # entering runs the startup
+            pass
+
+        assert self._held() == ["Practice on Sunday"]
 
 
 # =============================================================================

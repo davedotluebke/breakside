@@ -365,26 +365,39 @@ def _replace_spellings(pattern: "re.Pattern", text: str, stand_in: str = TOMBSTO
 
 def free_text_rewriter(names: Iterable[Any]):
     """A function that takes a player's display names out of a line somebody
-    typed (an email subject, a note on a contact): ``text -> (text, hits)``.
-    None when there is no name to look for.
+    typed (an email subject, a note on a contact):
+    ``text -> (text, replaced, left)``. None when there is no name to look
+    for.
 
-    A name of several words is found whatever its capitals. A single word (a
-    nickname, a one-word name) only as it is written, so that a player called
-    Will does not cost every "will" its place. What this cannot find is the
-    player mentioned some other way, by first name alone for one; callers
-    say so to whoever asked for the erasure.
+    A name of two or more words is replaced, whatever its capitals. A single
+    word (a nickname, a one-word name) is not: in a sentence it cannot be
+    told from an ordinary word (a player called Will, a practice in May) or
+    from somebody else who goes by it, and a replacement cannot be taken
+    back. ``left`` is how often such a word stands in the text, written as
+    the player's is, for the caller to report. What this cannot find at all
+    is the player mentioned some other way, by first name alone for one;
+    callers say so to whoever asked for the erasure.
     """
     spellings = {
         name.strip() for name in names
         if isinstance(name, str) and name.strip() and name.strip() not in _PLACEHOLDER_NAMES
     }
-    pattern = _spelling_pattern(
-        as_written={s for s in spellings if " " not in s},
-        any_capitals={s for s in spellings if " " in s},
-    )
-    if pattern is None:
+    replaced_pattern = _spelling_pattern((), any_capitals={s for s in spellings if " " in s})
+    left_pattern = _spelling_pattern(as_written={s for s in spellings if " " not in s})
+    if replaced_pattern is None and left_pattern is None:
         return None
-    return lambda text: _replace_spellings(pattern, text)
+
+    def rewrite(text: str) -> Tuple[str, int, int]:
+        replaced = 0
+        if replaced_pattern is not None:
+            text, replaced = _replace_spellings(replaced_pattern, text)
+        left = 0
+        if left_pattern is not None:
+            left = sum(1 for match in left_pattern.finditer(text)
+                       if match.group(0) != TOMBSTONE_NAME)
+        return text, replaced, left
+
+    return rewrite
 
 
 # ==========================================================================
@@ -1972,24 +1985,36 @@ def erase_player(player_id: str, *, dry_run: bool = False,
                 "This player has no record of their own, so only your own teams' "
                 "games, events and email lists were searched."
             )
-        if mail_counts.get("freeText"):
+        replaced, left = mail_counts.get("freeText"), mail_counts.get("freeTextLeft")
+        if replaced:
             warnings.append(
-                f"{mail_counts['freeText']} email subject(s) or contact note(s) "
-                f"name this player; there the name is replaced with "
+                f"{replaced} email subject(s), name(s) or contact note(s) spell "
+                f"out this player's name; there it is replaced with "
                 f"\"{TOMBSTONE_NAME}\"."
+            )
+        if left:
+            warnings.append(
+                f"{left} {'more ' if replaced else ''}"
+                f"{'contain(s)' if replaced else 'email subject(s), name(s) or contact note(s) contain'} "
+                f"a single word this player went by. A single word can be an "
+                f"ordinary word or somebody else's name, so these are left as "
+                f"they are. A contact's name and note can be changed in Email "
+                f"Lists; a subject in the activity log cannot."
             )
         if mail_counts.get("textChecked"):
             warnings.append(
-                "Email subjects and contact notes are free text. Where they "
-                "spell out this player's name it is replaced; a first name on "
-                "its own, or another spelling, is not found."
+                "Email subjects and contact notes are free text. A name of two "
+                "or more words is replaced where it is spelled out; a first name "
+                "or nickname on its own, or another spelling, is not."
             )
-        if mail_counts.get("heldText"):
+        if mail_counts.get("held"):
+            named = mail_counts.get("heldText")
             warnings.append(
-                f"{mail_counts['heldText']} email(s) held for a coach's decision "
-                f"name this player in the subject and are left as they are. Held "
-                f"email is deleted after {mail_storage.QUARANTINE_TTL_DAYS} days "
-                f"unless a coach releases it."
+                f"{mail_counts['held']} email(s) held for a coach's decision are "
+                f"left as they are; their text is not searched"
+                + (f" ({named} name this player in the subject)" if named else "")
+                + f". Held email is deleted {mail_storage.QUARANTINE_TTL_DAYS} "
+                f"days after it arrives unless a coach releases it."
             )
 
     warnings.append(

@@ -27,6 +27,7 @@ Address rules (what a slug or alias may look like) live in mail/addresses.py;
 this module only enforces uniqueness and shape.
 """
 import json
+import logging
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -37,6 +38,8 @@ from . import tombstones
 from ._config import config
 from .file_utils import atomic_write_json, entity_lock
 from .json_index import JsonIndex
+
+logger = logging.getLogger(__name__)
 
 try:
     from mail import addresses as _addresses
@@ -1475,38 +1478,70 @@ def purge_mail_delivery(team_id: str, months: int = DELIVERY_RETENTION_MONTHS,
     return removed
 
 
-def scrub_mail_delivery(team_id: str, emails: Iterable[str], *, dry_run: bool = False) -> int:
-    """Erase addresses from the delivery records: their own event lines go,
-    and they are taken out of every send's recipient list. Returns the
-    number of lines removed or changed."""
+def scrub_mail_delivery(team_id: str, emails: Iterable[str], *,
+                        lists: Iterable[str] = (), dry_run: bool = False) -> int:
+    """Erase addresses, and the lists of ``lists`` (a player's own address
+    names the player), from the delivery records. An address's own event
+    lines go, and it is taken out of every send's recipients. A list is
+    taken out of every send made for it; a send made for no other list goes
+    whole, with what was reported for it. Returns the number of lines removed
+    or changed."""
     emails = {_addresses.normalize_email(e) for e in emails if e}
+    gone_lists = {key for key in lists if key}
     directory = _delivery_dir(team_id)
-    if not emails or not directory.exists():
+    if not (emails or gone_lists) or not directory.exists():
         return 0
     touched = 0
     with entity_lock(f"mail-delivery:{team_id}"):
-        for path in directory.glob("*.jsonl"):
-            kept = []
-            changed = 0
+        parsed = []
+        for path in sorted(directory.glob("*.jsonl")):
             with open(path, "r") as f:
                 lines = f.readlines()
+            records = []
             for line in lines:
                 try:
                     record = json.loads(line)
                 except json.JSONDecodeError:
+                    record = None
+                records.append((line, record if isinstance(record, dict) else None))
+            parsed.append((path, records))
+
+        # A report can be in a later month's file than its send.
+        gone_sends = {
+            record.get("providerId")
+            for _, records in parsed for _, record in records
+            if record and record.get("event") == "sent"
+            and isinstance(record.get("lists"), list) and record["lists"]
+            and not [key for key in record["lists"] if key not in gone_lists]
+        } if gone_lists else set()
+
+        for path, records in parsed:
+            kept = []
+            changed = 0
+            for line, record in records:
+                if record is None:
                     kept.append(line)
                     continue
-                if record.get("email") in emails:
+                if record.get("providerId") in gone_sends or record.get("email") in emails:
                     changed += 1
                     continue
+                edited = False
                 to = record.get("to")
                 if isinstance(to, list) and emails & set(to):
                     record["to"] = [a for a in to if a not in emails]
+                    edited = True
+                    if not record["to"]:
+                        changed += 1
+                        continue
+                made_for = record.get("lists")
+                if isinstance(made_for, list) and gone_lists & set(made_for):
+                    record["lists"] = [key for key in made_for if key not in gone_lists]
+                    edited = True
+                if edited:
                     changed += 1
-                    if record["to"]:
-                        kept.append(json.dumps(record) + "\n")
-                    continue
-                kept.append(line)
+                    kept.append(json.dumps(record) + "\n")
+                else:
+                    kept.append(line)
             touched += changed
             if changed and not dry_run:
                 tmp = path.with_suffix(".jsonl.tmp")
@@ -1530,6 +1565,9 @@ def add_mail_quarantine(team_id: str, item: Dict[str, Any], raw: bytes) -> Dict[
     qdir = _quarantine_dir(team_id)
     record = {"id": _new_id("mq"), "at": _now(), "size": len(raw)}
     record.update(item)
+    # Held mail is kept for QUARANTINE_TTL_DAYS and nothing runs on a clock
+    # here, so each arrival clears out what is past that.
+    purge_expired_quarantine(team_id)
     with entity_lock(f"mail-held:{team_id}"):
         if not _team_dir(team_id).is_dir():
             return record
@@ -1587,6 +1625,23 @@ def purge_expired_quarantine(team_id: str, days: int = QUARANTINE_TTL_DAYS) -> i
             continue
         if held_at < cutoff and remove_mail_quarantine(team_id, item["id"]):
             purged += 1
+    return purged
+
+
+def purge_expired_quarantine_everywhere() -> int:
+    """``purge_expired_quarantine`` for every team. Run when the server
+    starts: a team nobody writes to and whose coaches do not open Email Lists
+    would otherwise keep its held mail past its time."""
+    purged = 0
+    for directory in list_mail_directories():
+        team_id = directory.get("teamId")
+        if not team_id:
+            continue
+        try:
+            purged += purge_expired_quarantine(team_id)
+        except OSError:
+            logger.warning("mail: could not clear out held mail past its time for one team",
+                           exc_info=True)
     return purged
 
 
@@ -1666,19 +1721,22 @@ def _drop_player_from_contacts(contacts: List[Dict[str, Any]], player_id: str,
     return kept, removed, changed
 
 
-def _rewrite_contact_notes(contacts: List[Dict[str, Any]], rewrite) -> int:
-    """Run ``rewrite`` over each contact's notes. Returns how many changed."""
-    changed = 0
+def _reword_contacts(contacts: List[Dict[str, Any]], reword) -> bool:
+    """Run ``reword(holder, key)`` over what is typed about each contact: the
+    name, the note, and the subject kept with a bounce. Returns whether any
+    contact changed."""
+    any_changed = False
     for contact in contacts:
-        notes = contact.get("notes")
-        if not isinstance(notes, str) or not notes:
-            continue
-        rewritten, hits = rewrite(notes)
-        if hits:
-            contact["notes"] = rewritten
+        changed = reword(contact, "name")
+        changed = reword(contact, "notes") or changed
+        bounces = contact.get("bounces")
+        for record in (bounces.values() if isinstance(bounces, dict) else ()):
+            if isinstance(record, dict):
+                changed = reword(record, "subject") or changed
+        if changed:
             contact["updatedAt"] = _now()
-            changed += 1
-    return changed
+            any_changed = True
+    return any_changed
 
 
 def scrub_player_from_mail(player_id: str, *, dry_run: bool = False,
@@ -1694,35 +1752,48 @@ def scrub_player_from_mail(player_id: str, *, dry_run: bool = False,
     lines that name the alias or a removed contact's address.
 
     ``rewrite`` takes the player's name out of a line of free text
-    (``text -> (text, hits)``, see ``storage.erasure.free_text_rewriter``).
-    With one given, the subjects in the log and the notes on the contacts
-    that stay are run through it, in every directory that mentions the player
-    and in the directories of ``text_teams`` (the teams that hold the player
-    some other way).
+    (``text -> (text, replaced, left)``, see
+    ``storage.erasure.free_text_rewriter``). With one given, what people
+    typed is run through it: in the log the subject and the name the sender
+    wrote under, and for each contact who stays the name, the note and the
+    subject kept with a bounce. That is done in every directory that
+    mentions the player and in the directories of ``text_teams`` (the teams
+    that hold the player some other way).
 
     Returns ``{"contacts", "quarantine", "logLines", "freeText",
-    "textChecked", "heldText"}``: contacts removed, held messages removed, log
-    lines removed, subjects and notes rewritten, directories whose free text
-    was looked through, and held messages whose subject names the player
-    (those are left as they are: the message itself would still say it, and
-    held mail is deleted after ``QUARANTINE_TTL_DAYS`` days).
+    "freeTextLeft", "textChecked", "held", "heldText"}``: contacts removed,
+    held messages removed, log and delivery lines removed, lines of free
+    text rewritten, lines that hold a single word the player went by (left
+    as they are), directories whose free text was looked through, held
+    messages that stay, and how many of those name the player in the
+    subject. Held mail that stays is left as it is: its text is not
+    searched, and it is deleted ``QUARANTINE_TTL_DAYS`` days after it
+    arrived (what is already past that goes here, unless this is a dry run).
 
     With ``teams`` given, only those teams' directories are touched; None
     means every team's. A directory that neither mentions the player nor is
     in ``text_teams`` is not rewritten and its logs are not read.
     """
-    counts = {"contacts": 0, "quarantine": 0, "logLines": 0,
-              "freeText": 0, "textChecked": 0, "heldText": 0}
+    counts = {"contacts": 0, "quarantine": 0, "logLines": 0, "freeText": 0,
+              "freeTextLeft": 0, "textChecked": 0, "held": 0, "heldText": 0}
     wanted_text = {t for t in text_teams if isinstance(t, str)} if rewrite else set()
 
-    def edit_subject(entry: Dict[str, Any]) -> bool:
-        subject = entry.get("subject")
-        if not isinstance(subject, str) or not subject:
+    def reword(holder: Dict[str, Any], key: str) -> bool:
+        """Run ``rewrite`` over one typed line and count what it found."""
+        text = holder.get(key)
+        if not isinstance(text, str) or not text:
             return False
-        rewritten, hits = rewrite(subject)
-        if hits:
-            entry["subject"] = rewritten
-        return bool(hits)
+        rewritten, replaced, left = rewrite(text)
+        if left:
+            counts["freeTextLeft"] += 1
+        if replaced:
+            holder[key] = rewritten
+            counts["freeText"] += 1
+        return bool(replaced)
+
+    def reword_log_entry(entry: Dict[str, Any]) -> bool:
+        changed = reword(entry, "subject")
+        return reword(entry, "fromName") or changed
 
     for directory in _directories_of(teams):
         team_id = directory.get("teamId")
@@ -1768,34 +1839,36 @@ def scrub_player_from_mail(player_id: str, *, dry_run: bool = False,
 
             if read_text:
                 counts["textChecked"] += 1
-                notes = _rewrite_contact_notes(directory["contacts"], rewrite)
-                for event in directory.get("events", []):
-                    notes += _rewrite_contact_notes(event.get("contacts") or [], rewrite)
-                if notes:
-                    counts["freeText"] += notes
+                if _reword_contacts(directory["contacts"], reword):
                     changed = True
+                for event in directory.get("events", []):
+                    if _reword_contacts(event.get("contacts") or [], reword):
+                        changed = True
 
             if changed and not dry_run:
                 _save_directory(directory)
 
+            if not dry_run:
+                purge_expired_quarantine(team_id)
             alias_locals = {f"{a}-{slug}" for a in removed_aliases}
             for item in list_mail_quarantine(team_id):
                 if item.get("list") in alias_locals or item.get("from") in removed_emails:
                     counts["quarantine"] += 1
                     if not dry_run:
                         remove_mail_quarantine(team_id, item["id"])
-                elif read_text and isinstance(item.get("subject"), str) \
-                        and rewrite(item["subject"])[1]:
-                    counts["heldText"] += 1
+                elif read_text:
+                    counts["held"] += 1
+                    if isinstance(item.get("subject"), str) and rewrite(item["subject"])[1]:
+                        counts["heldText"] += 1
 
             def keep(entry: Dict[str, Any]) -> bool:
                 return not (
                     entry.get("list") in alias_locals
                     or (entry.get("from") and entry.get("from") in removed_emails)
                 )
-            dropped, edited = _rewrite_log(
-                team_id, keep, edit_subject if read_text else None, dry_run=dry_run)
+            dropped, _edited = _rewrite_log(
+                team_id, keep, reword_log_entry if read_text else None, dry_run=dry_run)
             counts["logLines"] += dropped
-            counts["freeText"] += edited
-            counts["logLines"] += scrub_mail_delivery(team_id, removed_emails, dry_run=dry_run)
+            counts["logLines"] += scrub_mail_delivery(
+                team_id, removed_emails, lists=alias_locals, dry_run=dry_run)
     return counts

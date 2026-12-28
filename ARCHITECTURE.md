@@ -2441,10 +2441,12 @@ A player record belongs to nobody in particular: it is a file of its own, and te
 | Sentences in a game | The note kept for each substitution and lineup correction: the player's name is replaced as a whole word. A first name that a teammate still in the game shares is left alone |
 | Teams | Roster entries and saved lines |
 | Tournament events | Roster entries, pickup players, the settings filed under the player's ID, and the lists that refer to players |
-| Email lists | The player's contacts and event-list entries, held mail, log lines and delivery records; in what remains, the player's name in subjects and in the notes of contacts that stay |
+| Email lists | The player's contacts and event-list entries, mail held for the player's own address, log lines and delivery records (a send made only for that address goes whole); in what remains, the player's name where it is spelled out: subjects and senders' names in the log, and the names, notes and bounce subjects of contacts who stay |
 | The record | Deleted last, so that an erasure interrupted half way can be run again |
 
 A deployment that keeps its games under version control loses that history for the games an erasure rewrote; the receipt says so. The receipt also says what free text can still hold (only names spelled as the record spells them are found).
+
+**Names in sentences somebody typed** (`free_text_rewriter`). In the email lists a name of two or more words is replaced wherever it is spelled out, whatever its capitals. A single word, a nickname or a one-word name, is not: in a sentence it cannot be told from an ordinary word (a player called Will, a practice in May) or from somebody else who goes by it, and a replacement cannot be taken back. Those lines are left as typed and the receipt counts them; a contact's name and note can be corrected in Email Lists, a subject in the activity log cannot. Mail held for a coach's decision is not searched at all: the receipt says how many messages are held, and held mail goes fourteen days after it arrived (cleared out when a team's lists are next used, at an erasure, and when the server starts).
 
 **Who may erase a player, and how far it reaches.** A team *holds* a player when its roster lists them. A roster entry is the one reference the server admits (§ Player records and rosters); a *mention* in a game, on an event roster or on an email list is something anybody can write into a document of their own team, so it gives that team no say.
 

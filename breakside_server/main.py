@@ -23,6 +23,7 @@ try:
     from auth.jwt_validation import assert_auth_configured, start_loading_signing_keys
     from auth import signing_keys
     from storage.file_utils import assert_data_dir_writable
+    from storage.mail_storage import purge_expired_quarantine_everywhere
     from storage.tombstones import TeamClosed
     from auth.dependencies import team_closed_error
     from narration import router as narration_router
@@ -38,6 +39,7 @@ except ImportError:
     )
     from breakside_server.auth import signing_keys
     from breakside_server.storage.file_utils import assert_data_dir_writable
+    from breakside_server.storage.mail_storage import purge_expired_quarantine_everywhere
     from breakside_server.storage.tombstones import TeamClosed
     from breakside_server.auth.dependencies import team_closed_error
     from breakside_server.narration import router as narration_router
@@ -77,6 +79,16 @@ async def lifespan(app: FastAPI):
     # nested dirs) instead of 500ing on every later save. Root-owned dirs
     # from scripts run as root are the known way this breaks (2026-07-03).
     assert_data_dir_writable()
+    # Held mail is kept for two weeks and nothing here runs on a clock, so
+    # what is past that goes now (and whenever a team's lists are next used).
+    # Never fatal: a team's mail folder in an odd state must not keep the API
+    # from starting.
+    try:
+        cleared = purge_expired_quarantine_everywhere()
+        if cleared:
+            logger.info("mail: cleared out %d held message(s) past their time", cleared)
+    except Exception:
+        logger.warning("mail: could not clear out held mail past its time", exc_info=True)
     # Team mailing lists: long-poll the inbound queue while the app runs.
     # build_poller() returns None unless BREAKSIDE_MAIL_TRANSPORT=ses and a
     # queue URL are configured, so dev backends and tests start nothing.
