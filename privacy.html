@@ -289,6 +289,9 @@
                         Synced teams, players, and games are stored as plain JSON files on a server
                         run by the maintainer, hosted on Amazon Web Services in the United States. 
                         The app itself is served from AWS storage and CDN.
+                        The maintainer can read what is stored on the server, and an account
+                        that the maintainer has marked as an administrator's is let in
+                        wherever a team's coach is.
                     </p>
                 </div>
             </article>
@@ -546,8 +549,9 @@
                         <li>
                             <strong>The list for one tournament or trip</strong> can also hold
                             pickup players and their parents, who are on that list and no other.
-                            When such a list is tied to a tournament in the app, the pickup
-                            players on that tournament's roster are copied onto it by name.
+                            When such a list is made for a tournament in the app, or a coach
+                            copies the tournament's roster onto it, the pickup players on that
+                            roster are copied onto the list by name.
                         </li>
                     </ul>
                     <p>
@@ -555,20 +559,25 @@
                         which players it belongs to, for a player the name of the list address,
                         whether it is active, paused or a former member, which lists it is left
                         off, when it was made and last changed, and any marks for mail that
-                        failed (below); it can also carry a short note. Contacts are visible
-                        only to the team's coaches and are never shown to other members.
+                        failed (below); it can also carry a short note. Among a team's
+                        members, only its coaches can see the contacts.
                     </p>
                     <p>
                         Writing to a list is another matter. A message sent to a list goes on to
                         everyone on that list under the sender's name, and the sender's email
                         address goes with it: always in the message's technical details, and as
-                        an address that replies go to when the list is set to reply to the
-                        author or the sender is not on that list.
+                        an address that replies go to when the sender does not get that
+                        list's mail, or when the list is set to reply to the author (unless
+                        the sender's own message names another address for replies).
                     </p>
                     <p>
                         Leaving the roster does not take anyone off the lists. A player who is
-                        taken off the roster without being erased, and that player's parents,
-                        stay on them until a coach takes them off or pauses them.
+                        taken off the roster without being erased stays on them, and so do that
+                        player's parents. A coach can take the parents off or pause them. The
+                        player's own contact and list address have no row on the coaches'
+                        screen once the player is off the roster, so the app gives a coach no
+                        way to change, pause or remove them: they stay, with any email address
+                        entered for the player, until the player or the team is erased.
                     </p>
                 </div>
             </article>
@@ -584,9 +593,9 @@
                         <li>
                             <strong>A held message.</strong> A message is held for a coach to look
                             at, and not passed on, when for instance its sender is neither a
-                            coach nor a contact of the team, the list's settings do not let that
-                            sender write to it, or it fails the checks that it comes from the
-                            sender it names.
+                            coach nor an active contact of the team, the list's settings do not
+                            let that sender write to it, or it fails the checks that it comes
+                            from the sender it names.
                             The team's coaches are usually told by email, in a notice that gives
                             the sender's name and address, the subject and the opening of the
                             message (about 300 characters). A held message is removed once it is
@@ -639,9 +648,12 @@
                     <p>
                         A mark stays until a coach clears it, the address or its contact is
                         removed, or a later failure or report for the same address takes its
-                        place. A coach's address is taken from the team's members and not from a
-                        contact list, so it gets a mark and a line of this kind only where a
-                        coach has also entered it as a contact, for instance as a parent.
+                        place, whatever kind either is: a temporary failure recorded later
+                        takes the place of a permanent one or of a report, and list mail goes
+                        to the address again. A coach's address is taken from the team's
+                        members and not from a contact list, so it gets a mark and a line of
+                        this kind only where a coach has also entered it as a contact, for
+                        instance as a parent.
                     </p>
                 </div>
             </article>
@@ -679,7 +691,12 @@
                         <li>
                             mail that arrives afterwards. A message sent to the erased player's
                             list address is not passed on, but it is held like any other held
-                            message, and its log line names that address.
+                            message, and its log line names that address. That lasts only while
+                            no other player has the address. It is free again once the player
+                            is erased: a coach can give it to another player, and a later player
+                            with the same first name is given it when a coach adds addresses for
+                            new players. Mail sent to it is then passed on as that player's
+                            mail.
                         </li>
                     </ul>
                     <p>
@@ -687,6 +704,10 @@
                         so no erasure of a player reaches them. Their contacts stay until a
                         coach removes them or that tournament's or trip's list, or the team is
                         erased, and the log lines for their mail stay until the team is erased.
+                        The one exception is an email address that is also an erased player's,
+                        or that of a parent listed only for the erased player: what erasing
+                        that player removes (above) goes by the address, whichever list the
+                        mail was on.
                     </p>
                     <p>
                         <strong>Erasing the team</strong> deletes its contacts, its lists, its
@@ -863,7 +884,8 @@
                         not take your address out of what those lists hold. Staying with that
                         team are: the lines of its activity log for messages you sent to its
                         lists, which hold your address and name, for a test message you asked
-                        for, which holds your name, and for a failure or report recorded at your
+                        for, which holds the name on your account (your email address where
+                        the account has none), and for a failure or report recorded at your
                         address; a message of yours that is being held, until a coach deals with
                         it or it is removed; the record of mail delivered to your address
                         through those lists, until that record is deleted; and your address in
