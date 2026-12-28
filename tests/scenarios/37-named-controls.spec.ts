@@ -63,7 +63,7 @@ test.describe('controls wired by name', () => {
     });
     await goToApp(page);
     // While the server's copy is the build the page is, the toast gives the
-    // version and offers nothing to press. (The toast is put up after the
+    // version and offers no Update Now. (The toast is put up after the
     // check for a newer build has come back.)
     await page.locator('#syncStatusContainer .sync-status-info').click();
     const current = toasts(page).filter({ hasText: 'Version:' });

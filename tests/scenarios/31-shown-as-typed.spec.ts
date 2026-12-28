@@ -220,7 +220,8 @@ test.describe('shown as typed', () => {
     await expect(lines.filter({ hasText: ODD_NAME })).not.toHaveCount(0);
     await expect(log.locator('b, i, u'), 'no element was made out of a name').toHaveCount(0);
 
-    // The app refreshes the log often (every sync, every panel update). With
+    // The app refreshes the log often (after every pull of the server's copy
+    // that it takes in, with every toast, after every event). With
     // nothing new to show it must leave the lines alone: rebuilding them
     // throws the coach's place in the log back to the bottom each time.
     // So: read back to the top, as a coach does; a mark on the first line's
@@ -439,7 +440,8 @@ test.describe('shown as typed', () => {
     // to come, so the replay is running while it does.
     await lines.nth(lineCount - 3).click();
     await expect(lines.nth(lineCount - 3)).toHaveClass(/\brv-cur\b/);
-    // Every sync and every toast refreshes the log. One that arrives during
+    // Every pull of the server's copy that the app takes in, and every
+    // toast, refreshes the log. One that arrives during
     // the flight finds the lines reading as before, tells the replay, and
     // the replay reads the game again without drawing the field afresh: a
     // fresh drawing would put the disc at the catch at once.
@@ -794,6 +796,10 @@ test.describe('shown as typed', () => {
       between: [3, 1.5, 'one of 3 addresses on'],
       nought: [3, 0, 'one of 3 addresses on'],
       below: [3, -1, 'one of 3 addresses on'],
+      // The first five places are written as words.
+      third: [5, 3, 'the third of 5 addresses on'],
+      fourth: [5, 4, 'the fourth of 5 addresses on'],
+      fifth: [5, 5, 'the fifth of 5 addresses on'],
       // Past the fifth a place is written as a number, with the ending the
       // number takes when it is read out.
       sixth: [30, 6, 'the 6th of 30 addresses on'],
@@ -803,15 +809,35 @@ test.describe('shown as typed', () => {
       twentyfirst: [30, 21, 'the 21st of 30 addresses on'],
       twentysecond: [30, 22, 'the 22nd of 30 addresses on'],
       twentythird: [30, 23, 'the 23rd of 30 addresses on'],
+      // And past a hundred the ending goes by the last two figures.
+      hundredfirst: [130, 101, 'the 101st of 130 addresses on'],
+      hundredeleventh: [130, 111, 'the 111th of 130 addresses on'],
+      hundredtwelfth: [130, 112, 'the 112th of 130 addresses on'],
+      hundredthirteenth: [130, 113, 'the 113th of 130 addresses on'],
+      hundredtwentysecond: [130, 122, 'the 122nd of 130 addresses on'],
     };
-    const lookup = (email: string, addressCount: unknown, addressIndex: unknown) => ({
-      configured: true, email, member: null,
-      contacts: [{
+    // The same for a contact who is only on the list for one event: the
+    // screen has a line of its own for that.
+    const EVENT_NAME = 'Away <i>Trip</i> & back';
+    const eventPlaces: Record<string, [unknown, unknown, string]> = {
+      tripsingle: [1, 1, 'the address of'],
+      tripthird: [3, 3, 'the third of 3 addresses on'],
+      tripeleventh: [12, 11, 'the 11th of 12 addresses on'],
+      tripmarkup: [3, '<u>2</u>', 'one of 3 addresses on'],
+      tripbeyond: [2, 3, 'one of 2 addresses on'],
+    };
+    const lookup = (email: string, addressCount: unknown, addressIndex: unknown, onEvent = false) => {
+      const contact = {
         id: 'c1', name: ODD_NAME, kind: 'other', playerNames: [], status: 'active', deliverable: true,
         derived: false, addressCount, addressIndex,
-      }],
-      events: [], mayPost: [], mayPostToPlayerAddresses: false, receives: [], playerAddresses: [],
-    });
+      };
+      return {
+        configured: true, email, member: null,
+        contacts: onEvent ? [] : [contact],
+        events: onEvent ? [{ id: 'e1', name: EVENT_NAME, enabled: true, mayPost: false, receives: true, contacts: [contact] }] : [],
+        mayPost: [], mayPostToPlayerAddresses: false, receives: [], playerAddresses: [],
+      };
+    };
     await page.route('**/api/teams/*/mail**', async (route) => {
       const url = new URL(route.request().url());
       const tail = url.pathname.split('/mail')[1] || '';
@@ -821,8 +847,9 @@ test.describe('shown as typed', () => {
         return route.fulfill({ response, json: { ...(await response.json()), quarantineCount: held } });
       }
       const email = url.searchParams.get('email') || '';
-      const [count, place] = places[email.split('@')[0]] || [1, 1];
-      return route.fulfill({ response, json: lookup(email, count, place) });
+      const name = email.split('@')[0];
+      const [count, place] = places[name] || eventPlaces[name] || [1, 1];
+      return route.fulfill({ response, json: lookup(email, count, place, name in eventPlaces) });
     });
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(String(error)));
@@ -846,6 +873,12 @@ test.describe('shown as typed', () => {
     for (const [name, [, , words]] of Object.entries(places)) {
       await page.fill('#mailPeopleSearch', `${name}@example.com`);
       await expect(result).toContainText(`${name}@example.com is ${words} ${ODD_NAME} (other).`);
+      await expect(result.locator('b, i, u'), `nothing in the answer for "${name}" is markup`).toHaveCount(0);
+    }
+    for (const [name, [, , words]] of Object.entries(eventPlaces)) {
+      await page.fill('#mailPeopleSearch', `${name}@example.com`);
+      await expect(result).toContainText(`${name}@example.com is ${words} ${ODD_NAME} (other) on the event list ${EVENT_NAME} only.`);
+      await expect(result).toContainText(`Receives: the event list ${EVENT_NAME}.`);
       await expect(result.locator('b, i, u'), `nothing in the answer for "${name}" is markup`).toHaveCount(0);
     }
     expect(errors, 'no script error on the way').toEqual([]);
