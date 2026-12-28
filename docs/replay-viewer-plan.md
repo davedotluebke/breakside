@@ -484,7 +484,10 @@ engine and the log MUST be built with the same options
 (`gameLogEntryOptions()` in `game/gameLogic.js`, or the summary's option
 object) or indices drift. After an edit, call the view's `onLogUpdated()`
 (it rebuilds the engine and re-marks lines) — the Log tab does this itself
-whenever `updateGameLogEvents()` re-renders.
+whenever `updateGameLogEvents()` re-renders. When the lines read as before
+and are left standing, it calls `onGameUpdated()` instead: the same rebuild
+(a sync may have brought the same plays back as new objects), without
+moving the log.
 
 ### Test recipe that worked (preview, no chip-dragging)
 

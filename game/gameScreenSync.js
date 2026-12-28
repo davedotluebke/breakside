@@ -188,6 +188,11 @@ function updateGameLogEvents() {
         if (replayView) replayView.onLogUpdated();
     } else {
         ensureReplayView();
+        // The lines stand, but the plays behind them may be new objects (a
+        // sync brought the same game back) or may have moved (a place, a
+        // time): the replay reads the game again and leaves the log where
+        // the reader has it.
+        if (replayView) replayView.onGameUpdated();
     }
 }
 
