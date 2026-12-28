@@ -36,6 +36,9 @@ from .team_storage import (
     team_exists,
     get_team_players,
     remove_player_from_roster,
+    former_player_ids,
+    set_former_player_ids,
+    forget_former_player,
 )
 
 from .index_storage import (
@@ -48,6 +51,9 @@ from .index_storage import (
     get_player_teams,
     get_player_teams_verified,
     get_teams_listing_player,
+    scan_teams_for_player,
+    roster_ids,
+    id_list,
     link_player_to_team,
     set_player_teams,
     update_index_for_game,
@@ -251,6 +257,9 @@ __all__ = [
     "team_exists",
     "get_team_players",
     "remove_player_from_roster",
+    "former_player_ids",
+    "set_former_player_ids",
+    "forget_former_player",
     # Index storage
     "rebuild_index",
     "get_index",
@@ -261,6 +270,9 @@ __all__ = [
     "get_player_teams",
     "get_player_teams_verified",
     "get_teams_listing_player",
+    "scan_teams_for_player",
+    "roster_ids",
+    "id_list",
     "link_player_to_team",
     "set_player_teams",
     "update_index_for_game",

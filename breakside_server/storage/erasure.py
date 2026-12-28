@@ -803,7 +803,7 @@ class PlayerScrubber:
         self._claimed = (outer
                          | self._claims(roster)
                          | self._claims(legacy if isinstance(legacy, list) else None)
-                         | self._claimed_ids(team.get("playerIds")))
+                         | self._claimed_ids(index_storage.roster_ids(team)))
         try:
             return self._scrub_team_document(team, legacy)
         finally:
@@ -811,6 +811,9 @@ class PlayerScrubber:
 
     def _scrub_team_document(self, team: dict, roster: Any) -> bool:
         changed = self._drop_from_id_list(team, "playerIds")
+        # ...and what the team remembers of its earlier roster
+        # (storage/team_storage.py), which is a list of the same kind.
+        changed |= self._drop_from_id_list(team, index_storage.FORMER_ROSTER_FIELD)
 
         # Saved lines hold display names (IDs in older data), so unlike the
         # roster above they are matched both ways; the claims keep a teammate
@@ -889,9 +892,7 @@ def _live_roster(team: dict) -> List[dict]:
     cannot claim a name, which errs toward scrubbing.
     """
     records = []
-    for pid in (team.get("playerIds") or []) if isinstance(team, dict) else []:
-        if not isinstance(pid, str):
-            continue
+    for pid in index_storage.roster_ids(team):
         try:
             records.append(player_storage.get_player(pid))
         except Exception:
@@ -986,10 +987,9 @@ def _team_roster_ids(team_id: Optional[str]) -> List[str]:
     try:
         if not team_storage.team_exists(team_id):
             return []
-        roster = team_storage.get_team(team_id).get("playerIds") or []
+        return index_storage.roster_ids(team_storage.get_team(team_id))
     except Exception:
         return []
-    return [value for value in roster if isinstance(value, str)]
 
 
 def _scrub_document(scrubber: PlayerScrubber, document: Any, kind: str,
@@ -1440,9 +1440,7 @@ def strip_erased_from_team(team_data: dict, team_id: Optional[str] = None) -> in
     # hold names in current data and IDs in older data, so their entries are
     # candidates for both; ``playerIds`` holds IDs and nothing else.
     ids, names = set(), set()
-    for value in team_data.get("playerIds") or []:
-        if isinstance(value, str):
-            ids.add(value)
+    ids.update(index_storage.roster_ids(team_data))
     for line in team_data.get("lines") or []:
         if isinstance(line, dict):
             for value in line.get("players") or []:
@@ -2100,9 +2098,7 @@ def erase_team(team_id: str, *, dry_run: bool = False,
     # Orphans: on this roster and no other.
     gone = {t for t in already_gone if isinstance(t, str)}
     orphans: List[str] = []
-    for player_id in team.get("playerIds") or []:
-        if not isinstance(player_id, str):
-            continue
+    for player_id in index_storage.roster_ids(team):
         others = [
             t for t in index_storage.get_player_teams_verified(player_id)
             if t != team_id and t not in gone

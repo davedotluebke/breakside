@@ -6,7 +6,7 @@ The index is stored in a single file and can be rebuilt on demand.
 import json
 from pathlib import Path
 from datetime import datetime
-from typing import Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from ._config import config
 from .file_utils import atomic_write_json, entity_lock
@@ -100,14 +100,16 @@ def rebuild_index() -> dict:
                 with open(team_file, 'r') as f:
                     team_data = json.load(f)
                 team_id = team_data.get('id', team_file.stem)
-                player_ids = team_data.get('playerIds') or []
-                
+                player_ids = roster_ids(team_data)
+
                 for player_id in player_ids:
                     if player_id not in index["playerTeams"]:
                         index["playerTeams"][player_id] = []
                     if team_id not in index["playerTeams"][player_id]:
                         index["playerTeams"][player_id].append(team_id)
-            except (json.JSONDecodeError, KeyError):
+            except (json.JSONDecodeError, KeyError, AttributeError, TypeError, OSError):
+                # One team file that does not read as a team is no reason to
+                # leave every other team out of the index.
                 continue
     
     # Build game-related indexes from games
@@ -280,25 +282,67 @@ def update_index_for_game(game_id: str, game_data: dict) -> None:
         _save_index(index)
 
 
-def _scan_rosters_for_player(player_id: str) -> List[str]:
-    """Team IDs whose stored roster contains ``player_id``, read from disk.
+# Beside its roster a team file keeps the players the roster used to list
+# (storage/team_storage.py). Named here because this module reads team files
+# without going through that one, which imports this.
+FORMER_ROSTER_FIELD = "formerPlayerIds"
+
+
+def id_list(value: Any) -> List[str]:
+    """``value`` as a list of ID strings. Anything else in it is left out,
+    and anything that is not a list is no list at all.
+
+    A team file is stored much as it was sent, and files from before the
+    server checked the roster's shape may hold anything there. A roster that
+    is a string must not be searched as text, nor one that is an object be
+    read by its keys; an entry that is a list or an object cannot be looked
+    up. Such a roster names nobody.
+    """
+    if not isinstance(value, list):
+        return []
+    return [entry for entry in value if isinstance(entry, str) and entry]
+
+
+def roster_ids(team_data: Any) -> List[str]:
+    """The player IDs on a team document's roster (see ``id_list``)."""
+    if not isinstance(team_data, dict):
+        return []
+    return id_list(team_data.get('playerIds'))
+
+
+def scan_teams_for_player(player_id: str) -> Tuple[List[str], List[str]]:
+    """Which stored teams have ``player_id`` on the roster, and which only
+    remember having had them: ``(listing, remembering)``. Read from disk.
 
     Source of truth, bypassing the index entirely. O(number of teams).
     """
-    found: List[str] = []
+    listing: List[str] = []
+    remembering: List[str] = []
     if not TEAMS_DIR.exists():
-        return found
+        return listing, remembering
 
-    for team_file in TEAMS_DIR.glob("*.json"):
+    for team_file in sorted(TEAMS_DIR.glob("*.json")):
         try:
             with open(team_file, 'r') as f:
                 team_data = json.load(f)
         except (json.JSONDecodeError, OSError):
             continue
-        if player_id in (team_data.get('playerIds') or []):
-            found.append(team_data.get('id', team_file.stem))
+        if not isinstance(team_data, dict):
+            continue
+        team_id = team_data.get('id')
+        if not isinstance(team_id, str) or not team_id:
+            team_id = team_file.stem
+        if player_id in roster_ids(team_data):
+            listing.append(team_id)
+        elif player_id in id_list(team_data.get(FORMER_ROSTER_FIELD)):
+            remembering.append(team_id)
 
-    return found
+    return listing, remembering
+
+
+def _scan_rosters_for_player(player_id: str) -> List[str]:
+    """Team IDs whose stored roster contains ``player_id``, read from disk."""
+    return scan_teams_for_player(player_id)[0]
 
 
 def get_teams_listing_player(player_id: str) -> List[str]:
@@ -587,7 +631,7 @@ def update_index_for_team(team_id: str, team_data: dict) -> None:
             rebuild_index()
             return
 
-        player_ids = set(team_data.get('playerIds') or [])
+        player_ids = set(roster_ids(team_data))
         player_teams = index.setdefault("playerTeams", {})
 
         # Link every player currently on the roster.

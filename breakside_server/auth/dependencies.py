@@ -13,7 +13,7 @@ Usage:
         ...
 """
 
-from typing import Any, Dict, Callable, Optional
+from typing import Any, Dict, Callable, List, Optional
 from fastapi import Body, Depends, HTTPException, status, Request
 
 from .jwt_validation import get_current_user, get_optional_user
@@ -35,10 +35,13 @@ try:
     from storage.game_storage import game_exists, get_game_current
     from storage.event_storage import event_exists, get_event
     from storage.index_storage import (
-        get_player_teams_verified, get_teams_listing_player, set_player_teams,
+        get_player_teams_verified, get_teams_listing_player, scan_teams_for_player,
+        set_player_teams,
     )
     from storage.player_storage import get_player, player_exists
-    from storage.team_storage import remove_player_from_roster, team_exists
+    from storage.team_storage import (
+        forget_former_player, remove_player_from_roster, team_exists,
+    )
     from storage.erasure import TOMBSTONE_RE
     from storage.tombstones import team_erasure_requested_by
 except ImportError:
@@ -49,11 +52,12 @@ except ImportError:
     from breakside_server.storage.game_storage import game_exists, get_game_current
     from breakside_server.storage.event_storage import event_exists, get_event
     from breakside_server.storage.index_storage import (
-        get_player_teams_verified, get_teams_listing_player, set_player_teams,
+        get_player_teams_verified, get_teams_listing_player, scan_teams_for_player,
+        set_player_teams,
     )
     from breakside_server.storage.player_storage import get_player, player_exists
     from breakside_server.storage.team_storage import (
-        remove_player_from_roster, team_exists,
+        forget_former_player, remove_player_from_roster, team_exists,
     )
     from breakside_server.storage.erasure import TOMBSTONE_RE
     from breakside_server.storage.tombstones import team_erasure_requested_by
@@ -853,7 +857,8 @@ def can_edit_player(user: dict, player_id: str) -> bool:
     return True
 
 
-def admit_roster_entries(user: dict, team_data: dict, stored_roster=()) -> int:
+def admit_roster_entries(user: dict, team_data: dict, stored_roster=(),
+                         former_roster=()) -> List[str]:
     """Drop from an inbound team document the roster entries ``user`` may not add.
 
     A roster entry is a grant: the members of a team that lists a player may
@@ -862,6 +867,9 @@ def admit_roster_entries(user: dict, team_data: dict, stored_roster=()) -> int:
 
     - the team's stored roster already has it (``stored_roster``; a coach
       re-sending the roster adds nothing), or
+    - the team's roster had it before (``former_roster``, which the server
+      keeps and no request can set): two devices do not always agree on the
+      roster, and whichever coach notices may put a player back, or
     - the player has a record and the caller may already edit it: they coach
       a team that lists the player, or the player is on no roster and they
       created the record, or
@@ -875,16 +883,20 @@ def admit_roster_entries(user: dict, team_data: dict, stored_roster=()) -> int:
     request would lose a coach's legitimate changes over one stale entry.
 
     Admins, and a server running with sign-in switched off, store what was
-    sent. Returns how many entries were dropped.
+    sent. Returns the entries that were dropped.
+
+    The roster's shape is the caller's to settle first (a list of IDs:
+    ``routers/teams.py``); one that is not a list is left alone here.
     """
     if not auth_required() or is_admin(user["id"]):
-        return 0
+        return []
 
     incoming = team_data.get("playerIds")
     if not isinstance(incoming, list):
-        return 0
+        return []
 
     already = {entry for entry in stored_roster if isinstance(entry, str)}
+    already |= {entry for entry in former_roster if isinstance(entry, str)}
     decided: Dict[str, bool] = {}
     kept = []
     for entry in incoming:
@@ -897,13 +909,15 @@ def admit_roster_entries(user: dict, team_data: dict, stored_roster=()) -> int:
                 continue
         kept.append(entry)
 
-    dropped = len(incoming) - len(kept)
-    if dropped:
+    dropped = [entry for entry in incoming
+               if isinstance(entry, str) and entry not in already
+               and not decided.get(entry, True)]
+    if len(kept) != len(incoming):
         team_data["playerIds"] = kept
-    return dropped
+    return list(dict.fromkeys(dropped))
 
 
-def release_roster_entries(user: dict, player_id: str) -> int:
+def release_roster_entries(user: dict, player_id: str, keep_teams=()) -> int:
     """End the roster entries a new player's creator has no say over.
 
     Called when ``user`` is about to create the record ``player_id``. A team
@@ -911,22 +925,35 @@ def release_roster_entries(user: dict, player_id: str) -> int:
     accepts that). Once the record exists every listing team's members can
     read it, so the entries on teams the creator does not coach are removed
     first, and the index is reset to the entries that remain: a row left under
-    this ID by an earlier record must not carry over either.
+    this ID by an earlier record must not carry over either. What such a team
+    remembers of having listed the ID goes as well: the record that is being
+    created is a new one, and nobody has a way back to it from an old entry.
+
+    ``keep_teams`` are teams whose entry stays although the creator does not
+    coach them: the team an administrator names when creating a player for it.
+    An administrator is otherwise treated like any other creator, because the
+    entry that would be left standing is somebody else's.
 
     Reads the rosters from disk; the index alone does not decide this.
     Returns how many rosters were changed.
     """
-    if not auth_required() or is_admin(user["id"]):
+    if not auth_required():
         return 0
 
-    mine = coach_team_ids(user["id"])
+    mine = coach_team_ids(user["id"]) | {
+        team for team in keep_teams if isinstance(team, str) and team
+    }
+    listing, remembering = scan_teams_for_player(player_id)
     kept = []
     released = 0
-    for team_id in get_teams_listing_player(player_id):
+    for team_id in listing:
         if team_id in mine:
             kept.append(team_id)
         elif remove_player_from_roster(team_id, player_id):
             released += 1
+    for team_id in remembering:
+        if team_id not in mine:
+            forget_former_player(team_id, player_id)
     set_player_teams(player_id, kept)
     return released
 

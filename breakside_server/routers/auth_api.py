@@ -16,6 +16,7 @@ from ._shared import (
     get_team,
     get_user_memberships,
     import_server_module,
+    roster_ids,
 )
 from ._shared import update_user as update_user_storage
 
@@ -198,7 +199,7 @@ async def get_sync_status(user: dict = Depends(get_current_user)):
                     latest_team_update = team_updated
 
             # Count players and check their update times
-            player_ids = team.get("playerIds", [])
+            player_ids = roster_ids(team)
             total_player_count += len(player_ids)
 
             # Check player update timestamps

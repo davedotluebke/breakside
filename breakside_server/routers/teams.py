@@ -16,6 +16,7 @@ from ._shared import (
     erase_team,
     create_membership,
     delete_membership,
+    former_player_ids,
     get_current_user,
     get_game_current,
     get_optional_user,
@@ -30,13 +31,17 @@ from ._shared import (
     get_user_teams,
     is_admin,
     is_team_erased,
+    is_valid_id,
     list_teams,
     may_claim_team_id,
+    player_exists,
+    roster_ids,
     strip_erased_from_team,
     require_team_access,
     require_team_coach,
     require_team_erase_access,
     save_team,
+    set_former_player_ids,
     team_dependants,
     team_exists,
     update_team,
@@ -47,6 +52,11 @@ from .games import _enrich_game_with_activity
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+# The longest roster a team write may carry. Several times the largest team
+# anyone coaches; it is here so that one request cannot ask about tens of
+# thousands of player IDs.
+MAX_ROSTER_ENTRIES = 500
 
 
 # =============================================================================
@@ -143,22 +153,84 @@ async def remove_team_member(
 # Team endpoints
 # =============================================================================
 
-def _admit_roster(user: dict, team_id: Optional[str], team_data: Dict[str, Any]) -> None:
+def _checked_roster(team_data: Dict[str, Any]) -> None:
+    """Make the roster of an inbound team document a list of player IDs, in
+    place, or refuse the request.
+
+    Everything that follows reads ``playerIds`` entry by entry: who may add a
+    player, which entries an erasure has retired, what the index records. So
+    its shape is settled first, and for everyone, administrators included.
+    A roster that is not a list is a 400. An entry that is not a player ID
+    (not a string, or with a character no ID has) is left out, and so is the
+    second mention of one that is listed twice. No roster, or ``null``, is an
+    empty one, as it always was.
+    """
+    roster = team_data.get("playerIds")
+    if roster is None:
+        team_data["playerIds"] = []
+        return
+    if not isinstance(roster, list):
+        raise HTTPException(status_code=400, detail="playerIds must be a list of player IDs")
+    if len(roster) > MAX_ROSTER_ENTRIES * 4:
+        # Far beyond the limit: not worth walking through.
+        raise HTTPException(
+            status_code=400,
+            detail=f"A roster holds at most {MAX_ROSTER_ENTRIES} players",
+        )
+    kept = list(dict.fromkeys(entry for entry in roster if is_valid_id(entry)))
+    if len(kept) > MAX_ROSTER_ENTRIES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"A roster holds at most {MAX_ROSTER_ENTRIES} players",
+        )
+    team_data["playerIds"] = kept
+
+
+def _admit_roster(user: dict, team_id: Optional[str], team_data: Dict[str, Any]) -> Dict[str, Any]:
     """Apply the roster rule to an inbound team document, in place.
 
     ``team_id`` is the stored team being overwritten, or None for a new team.
     See ``admit_roster_entries``: a roster entry lets the team's members read
     the player, so the caller may add only players they could already edit,
-    or ones that have no record yet.
+    ones the team's roster has or had, or ones that have no record yet.
+
+    Returns what the caller passes on to ``_roster_written`` once the team is
+    stored: the entries that were left off, and the roster as it was.
     """
-    stored = (get_team(team_id).get("playerIds") or []) if team_id else []
-    dropped = admit_roster_entries(user, team_data, stored)
+    stored = roster_ids(get_team(team_id)) if team_id else []
+    former = former_player_ids(team_id) if team_id else []
+    dropped = admit_roster_entries(user, team_data, stored, former)
     if dropped:
         logger.warning(
             "ROSTER: a write to team %s listed %d player(s) the caller may "
             "not add; they were left off and the rest was stored.",
-            team_id or "(new)", dropped,
+            team_id or "(new)", len(dropped),
         )
+    return {"dropped": dropped, "stored": stored, "former": former}
+
+
+def _roster_written(team_id: str, team_data: Dict[str, Any], admitted: Dict[str, Any]) -> None:
+    """After a team write: note which players it took off the roster.
+
+    Those are the ones any coach of the team may put back
+    (``admit_roster_entries``). Only a player who has a record is noted: an
+    entry made before its record existed was never a say over anybody, and
+    must not become one when the record is created later by someone else.
+    """
+    now = set(roster_ids(team_data))
+    taken_off = [entry for entry in admitted["stored"]
+                 if entry not in now and player_exists(entry)]
+    remembered = [entry for entry in admitted["former"] + taken_off if entry not in now]
+    if remembered != admitted["former"]:
+        set_former_player_ids(team_id, remembered)
+
+
+def _team_answer(status: str, team_id: str, admitted: Dict[str, Any]) -> Dict[str, Any]:
+    answer = {"status": status, "team_id": team_id, "team": get_team(team_id)}
+    if admitted["dropped"]:
+        # A write that left players off still answers 200, so it says which.
+        answer["droppedPlayerIds"] = admitted["dropped"]
+    return answer
 
 
 @router.post("/api/teams")
@@ -195,6 +267,7 @@ async def create_team(
     """
     if "name" not in team_data:
         raise HTTPException(status_code=400, detail="Team name is required")
+    _checked_roster(team_data)
 
     # Check if client provided an ID (offline creation)
     provided_id = team_data.get('id')
@@ -237,12 +310,13 @@ async def create_team(
     # If ID was provided and already exists, this is an update/sync
     if provided_id and team_exists(provided_id):
         assert_team_edit_access(user, provided_id)
-        _admit_roster(user, provided_id, team_data)
+        admitted = _admit_roster(user, provided_id, team_data)
         update_team(provided_id, team_data)
-        return {"status": "updated", "team_id": provided_id, "team": get_team(provided_id)}
+        _roster_written(provided_id, team_data, admitted)
+        return _team_answer("updated", provided_id, admitted)
 
     # Create new team
-    _admit_roster(user, None, team_data)
+    admitted = _admit_roster(user, None, team_data)
     team_id = save_team(team_data, provided_id)
 
     # Make the creator a Coach
@@ -256,7 +330,7 @@ async def create_team(
     except ValueError:
         pass  # Membership already exists (shouldn't happen for new teams)
 
-    return {"status": "created", "team_id": team_id, "team": get_team(team_id)}
+    return _team_answer("created", team_id, admitted)
 
 
 @router.get("/api/teams")
@@ -310,10 +384,12 @@ async def update_team_endpoint(
     if not team_exists(team_id):
         raise HTTPException(status_code=404, detail=f"Team {team_id} not found")
 
+    _checked_roster(team_data)
     strip_erased_from_team(team_data, team_id)
-    _admit_roster(user, team_id, team_data)
+    admitted = _admit_roster(user, team_id, team_data)
     update_team(team_id, team_data)
-    return {"status": "updated", "team_id": team_id, "team": get_team(team_id)}
+    _roster_written(team_id, team_data, admitted)
+    return _team_answer("updated", team_id, admitted)
 
 
 @router.delete("/api/teams/{team_id}")

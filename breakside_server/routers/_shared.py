@@ -73,5 +73,6 @@ may_claim_team_id = auth.may_claim_team_id
 
 # Validation + config helpers
 validate_id = validation.validate_id
+is_valid_id = validation.is_valid_id
 auth_required = config.auth_required
 public_listing_enabled = config.public_listing_enabled

@@ -374,6 +374,405 @@ class TestOrdinaryRosterWrites:
 
 
 # =============================================================================
+# What a roster may be
+# =============================================================================
+
+NOT_A_LIST = [{"Alice-7f3a": 1}, "Alice-7f3a", 5, True, 1.5]
+
+
+def _team_file(env, team_id):
+    return env["root"] / "teams" / f"{team_id}.json"
+
+
+class TestTheShapeOfARoster:
+    """A roster is a list of player IDs. The rule about who may add a player
+    is applied entry by entry, so anything else is refused before it is
+    looked at."""
+
+    @pytest.mark.parametrize("roster", NOT_A_LIST, ids=repr)
+    def test_an_update_with_a_roster_that_is_not_a_list_is_refused(self, client, env, roster):
+        own = _own_team(client, NEWCOMER)
+        before = _team_file(env, own).read_bytes()
+
+        response = client.put(f"/api/teams/{own}", json={"name": "Team C", "playerIds": roster})
+
+        assert response.status_code == 400
+        assert _team_file(env, own).read_bytes() == before
+        _assert_no_access_to(client, env, env["alice"])
+        assert client.get(f"/api/teams/{own}/players").json()["players"] == []
+
+    @pytest.mark.parametrize("roster", NOT_A_LIST, ids=repr)
+    def test_the_sync_upsert_refuses_it_too(self, client, env, roster):
+        own = _own_team(client, NEWCOMER)
+        before = _team_file(env, own).read_bytes()
+
+        response = client.post("/api/teams", json={
+            "id": own, "name": "Team C", "playerIds": roster})
+
+        assert response.status_code == 400
+        assert _team_file(env, own).read_bytes() == before
+
+    @pytest.mark.parametrize("roster", NOT_A_LIST, ids=repr)
+    @pytest.mark.parametrize("team_id", [None, "Team-C-cccc"])
+    def test_no_team_is_created_with_one(self, client, env, roster, team_id):
+        before = sorted(path.name for path in (env["root"] / "teams").iterdir())
+        body = {"name": "Team C", "playerIds": roster}
+        if team_id:
+            body["id"] = team_id
+
+        act_as(NEWCOMER)
+        response = client.post("/api/teams", json=body)
+
+        assert response.status_code == 400
+        assert sorted(path.name for path in (env["root"] / "teams").iterdir()) == before
+
+    @pytest.mark.parametrize("roster", NOT_A_LIST, ids=repr)
+    def test_an_administrator_is_refused_as_well(self, client, env, roster):
+        act_as(ADMIN)
+        before = _team_file(env, env["team_a"]).read_bytes()
+        response = client.put(f"/api/teams/{env['team_a']}",
+                              json={"name": "Team A", "playerIds": roster})
+        assert response.status_code == 400
+        assert _team_file(env, env["team_a"]).read_bytes() == before
+
+    def test_no_roster_in_the_request_is_an_empty_one(self, client, env):
+        act_as(COACH_A)
+        response = client.put(f"/api/teams/{env['team_a']}",
+                              json={"name": "Team A", "playerIds": None})
+        assert response.status_code == 200
+        assert _roster(env["team_a"]) == []
+
+    def test_entries_that_are_not_player_ids_are_left_out(self, client, env):
+        act_as(COACH_A)
+        response = client.put(f"/api/teams/{env['team_a']}", json={
+            "name": "Team A",
+            "playerIds": [env["alice"], "./Dana-d4d4", "", 7, None, {"a": 1}, ["x"],
+                          "a/b", "Dana d4d4", "..", env["bob"]]})
+
+        assert response.status_code == 200
+        assert _roster(env["team_a"]) == [env["alice"], env["bob"]]
+        assert response.json()["team"]["playerIds"] == [env["alice"], env["bob"]]
+
+    def test_another_spelling_of_an_id_gives_no_way_to_a_record_made_later(self, client, env):
+        """An entry that only resembles an ID is not kept until the ID has a
+        record."""
+        own = _own_team(client, NEWCOMER, playerIds=["./Dana-d4d4", "Dana-d4d4/"])
+        assert _roster(own) == []
+
+        act_as(COACH_A)
+        assert client.post("/api/players", json={
+            "id": "Dana-d4d4", "name": "Dana", "teamId": env["team_a"]}).status_code == 200
+
+        act_as(NEWCOMER)
+        _assert_no_access_to(client, env, "Dana-d4d4")
+        assert client.get(f"/api/teams/{own}/players").json()["players"] == []
+
+    def test_a_player_listed_twice_is_stored_once(self, client, env):
+        act_as(COACH_A)
+        client.put(f"/api/teams/{env['team_a']}", json={
+            "name": "Team A", "playerIds": [env["alice"], env["bob"], env["alice"]]})
+        assert _roster(env["team_a"]) == [env["alice"], env["bob"]]
+
+    def test_a_roster_has_a_longest_length(self, client, env):
+        from routers import teams as teams_router
+
+        longest = teams_router.MAX_ROSTER_ENTRIES
+        assert 100 <= longest <= 1000
+        act_as(COACH_A)
+        full = [env["alice"], env["bob"]] + [f"Nobody-{n:04x}" for n in range(longest - 2)]
+
+        response = client.put(f"/api/teams/{env['team_a']}",
+                              json={"name": "Team A", "playerIds": full})
+        assert response.status_code == 200
+        assert len(_roster(env["team_a"])) == longest
+
+        before = _team_file(env, env["team_a"]).read_bytes()
+        response = client.put(f"/api/teams/{env['team_a']}",
+                              json={"name": "Team A", "playerIds": full + ["Nobody-ffff"]})
+        assert response.status_code == 400
+        assert _team_file(env, env["team_a"]).read_bytes() == before
+
+    def test_the_answer_names_what_was_left_off(self, client, env):
+        own = _own_team(client, NEWCOMER)
+        response = client.put(f"/api/teams/{own}", json={
+            "name": "Team C", "playerIds": [env["alice"], "Dana-d4d4"]})
+
+        assert response.status_code == 200
+        assert response.json()["droppedPlayerIds"] == [env["alice"]]
+
+    def test_an_answer_with_nothing_left_off_says_nothing_of_it(self, client, env):
+        act_as(COACH_A)
+        response = client.put(f"/api/teams/{env['team_a']}", json={
+            "name": "Team A", "playerIds": [env["alice"], env["bob"]]})
+        assert "droppedPlayerIds" not in response.json()
+
+
+ODD_STORED_ROSTERS = [5, True, 1.5, "Alice-7f3a", {"Alice-7f3a": 1}, [["x"]],
+                      [1, None, {}], [["Alice-7f3a"]], None]
+
+
+class TestAStoredRosterOfAnyShape:
+    """A team file whose roster is not a list of IDs (written by an older
+    server, or by hand) is read as a team with no players. It must not stop
+    anybody else's work."""
+
+    @pytest.fixture
+    def odd(self, env, request):
+        from storage import membership_storage
+
+        path = env["root"] / "teams" / "Odd-0dd0.json"
+        path.write_text(json.dumps({
+            "id": "Odd-0dd0", "name": "Odd", "playerIds": request.param, "lines": []}))
+        membership_storage.create_membership("Odd-0dd0", NEWCOMER["id"], "coach")
+        return "Odd-0dd0"
+
+    @pytest.mark.parametrize("odd", ODD_STORED_ROSTERS, ids=repr, indirect=True)
+    def test_players_can_still_be_created(self, client, env, odd):
+        act_as(COACH_A)
+        response = client.post("/api/players", json={
+            "id": "Dana-d4d4", "name": "Dana", "teamId": env["team_a"]})
+        assert response.status_code == 200, response.text
+        assert client.post("/api/players", json={"name": "Eve"}).status_code == 200
+
+    @pytest.mark.parametrize("odd", ODD_STORED_ROSTERS, ids=repr, indirect=True)
+    def test_the_index_can_still_be_rebuilt(self, client, env, odd):
+        from storage import index_storage
+
+        index = index_storage.rebuild_index()
+        assert all(isinstance(player, str) for player in index["playerTeams"])
+        assert "Odd-0dd0" not in {team for teams in index["playerTeams"].values()
+                                  for team in teams}
+        assert _linked_teams(env["alice"]) == [env["team_a"]]
+
+    @pytest.mark.parametrize("odd", ODD_STORED_ROSTERS, ids=repr, indirect=True)
+    def test_it_gives_its_members_nobody(self, client, env, odd):
+        act_as(NEWCOMER)
+        assert client.get(f"/api/teams/{odd}/players").json()["players"] == []
+        _assert_no_access_to(client, env, env["alice"])
+        assert client.get("/api/players").json()["players"] == []
+
+    @pytest.mark.parametrize("odd", ODD_STORED_ROSTERS, ids=repr, indirect=True)
+    def test_its_coach_can_send_a_proper_roster(self, client, env, odd):
+        """...and what the odd one named is not taken for a roster the team
+        already had."""
+        act_as(NEWCOMER)
+        response = client.put(f"/api/teams/{odd}", json={
+            "name": "Odd", "playerIds": [env["alice"], "Dana-d4d4"]})
+        assert response.status_code == 200
+        assert _roster(odd) == ["Dana-d4d4"]
+
+    @pytest.mark.parametrize("odd", ODD_STORED_ROSTERS, ids=repr, indirect=True)
+    def test_another_teams_write_goes_through(self, client, env, odd):
+        act_as(COACH_A)
+        response = client.put(f"/api/teams/{env['team_a']}",
+                              json={"name": "Team A", "playerIds": [env["alice"]]})
+        assert response.status_code == 200
+        assert _linked_teams(env["bob"]) == []
+
+    @pytest.mark.parametrize("roster", [5, "Alice-7f3a", {"Alice-7f3a": 1}, [["x"]], [1, None]],
+                             ids=repr)
+    def test_storage_itself_never_writes_such_a_roster(self, env, roster):
+        from storage import team_storage
+
+        created = team_storage.save_team({"name": "Team D", "playerIds": roster})
+        assert json.loads(_team_file(env, created).read_text())["playerIds"] == []
+
+        team_storage.update_team(env["team_a"], {"name": "Team A", "playerIds": roster})
+        assert json.loads(_team_file(env, env["team_a"]).read_text())["playerIds"] == []
+
+
+# =============================================================================
+# Putting a player back
+# =============================================================================
+
+class TestPuttingAPlayerBack:
+    """Two coaches, two devices: one sends a roster without a player the
+    other still has. Whoever coaches the team can put that player back, not
+    only the coach who first created the record."""
+
+    def _drop(self, client, env, *kept):
+        act_as(COACH_A)
+        assert client.put(f"/api/teams/{env['team_a']}", json={
+            "name": "Team A", "playerIds": list(kept)}).status_code == 200
+        assert _roster(env["team_a"]) == list(kept)
+
+    def test_a_co_coach_puts_back_a_player_another_device_dropped(self, client, env):
+        self._drop(client, env, env["bob"])
+
+        act_as(COACH_A2)
+        response = client.put(f"/api/teams/{env['team_a']}", json={
+            "name": "Team A", "playerIds": [env["bob"], env["alice"]]})
+
+        assert response.status_code == 200
+        assert "droppedPlayerIds" not in response.json()
+        assert _roster(env["team_a"]) == [env["bob"], env["alice"]]
+        assert client.get(f"/api/players/{env['alice']}").status_code == 200
+
+    def test_the_same_for_a_record_that_names_no_creator(self, client, env):
+        self._drop(client, env, env["alice"])
+
+        act_as(COACH_A2)
+        client.put(f"/api/teams/{env['team_a']}", json={
+            "name": "Team A", "playerIds": [env["alice"], env["bob"]]})
+        assert _roster(env["team_a"]) == [env["alice"], env["bob"]]
+
+    def test_and_through_the_sync_upsert(self, client, env):
+        self._drop(client, env)
+
+        act_as(COACH_A2)
+        client.post("/api/teams", json={
+            "id": env["team_a"], "name": "Team A", "playerIds": [env["alice"], env["bob"]]})
+        assert _roster(env["team_a"]) == [env["alice"], env["bob"]]
+
+    def test_it_still_works_many_writes_later(self, client, env):
+        self._drop(client, env, env["bob"])
+        for name in ("Team A", "Team A!", "Team A"):
+            act_as(COACH_A)
+            client.put(f"/api/teams/{env['team_a']}",
+                       json={"name": name, "playerIds": [env["bob"]]})
+
+        act_as(COACH_A2)
+        client.put(f"/api/teams/{env['team_a']}", json={
+            "name": "Team A", "playerIds": [env["bob"], env["alice"]]})
+        assert _roster(env["team_a"]) == [env["bob"], env["alice"]]
+
+    def test_what_a_team_once_listed_is_the_servers_to_say(self, client, env):
+        """A request cannot claim that its team once listed a player."""
+        own = _own_team(client, NEWCOMER, formerPlayerIds=[env["alice"]])
+        for _ in range(2):
+            response = client.put(f"/api/teams/{own}", json={
+                "name": "Team C", "playerIds": [env["alice"]],
+                "formerPlayerIds": [env["alice"]]})
+            assert response.status_code == 200
+            assert _roster(own) == []
+        client.post("/api/teams", json={
+            "id": own, "name": "Team C", "playerIds": [env["alice"]],
+            "formerPlayerIds": [env["alice"]]})
+        assert _roster(own) == []
+        _assert_no_access_to(client, env, env["alice"])
+
+    def test_the_list_is_not_part_of_what_the_api_returns(self, client, env):
+        self._drop(client, env, env["bob"])
+
+        act_as(VIEWER_A)
+        assert env["alice"] not in client.get(f"/api/teams/{env['team_a']}").text
+        assert env["alice"] not in client.get("/api/teams").text
+        act_as(COACH_A)
+        response = client.put(f"/api/teams/{env['team_a']}",
+                              json={"name": "Team A", "playerIds": [env["bob"]]})
+        assert env["alice"] not in response.text
+
+    def test_an_entry_made_before_the_record_is_not_remembered(self, client, env):
+        """Listed while the ID had no record, taken off again, and then the
+        record is created by another team's coach: nothing of the entry is
+        left to come back through."""
+        own = _own_team(client, NEWCOMER, playerIds=["Dana-d4d4"])
+        assert _roster(own) == ["Dana-d4d4"]
+        client.put(f"/api/teams/{own}", json={"name": "Team C", "playerIds": []})
+
+        act_as(COACH_A)
+        client.post("/api/players", json={
+            "id": "Dana-d4d4", "name": "Dana", "teamId": env["team_a"]})
+
+        act_as(NEWCOMER)
+        response = client.put(f"/api/teams/{own}",
+                              json={"name": "Team C", "playerIds": ["Dana-d4d4"]})
+        assert response.status_code == 200
+        assert _roster(own) == []
+        _assert_no_access_to(client, env, "Dana-d4d4")
+
+    def test_nor_one_that_ended_when_the_record_was_created(self, client, env):
+        own = _own_team(client, NEWCOMER, playerIds=["Dana-d4d4"])
+        act_as(COACH_A)
+        client.post("/api/players", json={
+            "id": "Dana-d4d4", "name": "Dana", "teamId": env["team_a"]})
+        assert _roster(own) == []
+
+        act_as(NEWCOMER)
+        client.put(f"/api/teams/{own}", json={"name": "Team C", "playerIds": ["Dana-d4d4"]})
+        assert _roster(own) == []
+
+    def test_a_record_made_again_under_an_old_id_owes_nothing_to_the_old_team(
+            self, client, env):
+        """Charlie leaves Team B's roster and the record is deleted. The ID is
+        free again; whoever creates a player under it next has a new record,
+        and Team B's memory of the old one is not a way in."""
+        act_as(COACH_B)
+        client.put(f"/api/teams/{env['team_b']}", json={"name": "Team B", "playerIds": []})
+        assert client.delete(f"/api/players/{env['charlie']}").status_code == 200
+
+        act_as(COACH_A)
+        assert client.post("/api/players", json={
+            "id": env["charlie"], "name": "Charlie", "teamId": env["team_a"]}).status_code == 200
+
+        act_as(COACH_B)
+        client.put(f"/api/teams/{env['team_b']}",
+                   json={"name": "Team B", "playerIds": [env["charlie"]]})
+        assert _roster(env["team_b"]) == []
+        _assert_no_access_to(client, env, env["charlie"])
+
+    def test_an_erased_player_is_not_remembered(self, client, env):
+        self._drop(client, env, env["bob"])
+        act_as(COACH_A)
+        assert client.post(f"/api/players/{env['alice']}/erase").status_code == 200
+
+        assert env["alice"] not in _team_file(env, env["team_a"]).read_text()
+
+    def test_a_player_back_on_the_roster_is_no_longer_a_former_one(self, client, env):
+        from storage import team_storage
+
+        self._drop(client, env, env["bob"])
+        assert team_storage.former_player_ids(env["team_a"]) == [env["alice"]]
+
+        act_as(COACH_A2)
+        client.put(f"/api/teams/{env['team_a']}", json={
+            "name": "Team A", "playerIds": [env["bob"], env["alice"]]})
+        assert team_storage.former_player_ids(env["team_a"]) == []
+
+    def test_only_so_many_are_remembered(self, client, env):
+        from storage import player_storage, team_storage
+
+        limit = team_storage.MAX_FORMER_PLAYERS
+        made = [player_storage.save_player({"name": "Nora", "createdBy": COACH_A["id"]},
+                                           f"Nora-{n:04x}") for n in range(limit + 5)]
+        act_as(COACH_A)
+        for start in range(0, len(made), 100):
+            client.put(f"/api/teams/{env['team_a']}",
+                       json={"name": "Team A", "playerIds": made[start:start + 100]})
+        client.put(f"/api/teams/{env['team_a']}", json={"name": "Team A", "playerIds": []})
+
+        remembered = team_storage.former_player_ids(env["team_a"])
+        assert len(remembered) == limit
+        assert remembered[-1] == made[-1]          # the latest are the ones kept
+
+
+class TestARecordCreatedByAnAdministrator:
+    def test_ends_an_earlier_entry_on_a_team_they_do_not_coach(self, client, env):
+        """Who creates the record makes no difference to a roster that listed
+        the ID before there was one."""
+        own = _own_team(client, NEWCOMER, playerIds=["Dana-d4d4"])
+
+        act_as(ADMIN)
+        assert client.post("/api/players", json={"id": "Dana-d4d4", "name": "Dana"}).status_code == 200
+
+        assert _roster(own) == []
+        act_as(NEWCOMER)
+        _assert_no_access_to(client, env, "Dana-d4d4")
+
+    def test_keeps_the_entry_on_the_team_the_record_is_made_for(self, client, env):
+        act_as(COACH_A)
+        client.put(f"/api/teams/{env['team_a']}", json={
+            "name": "Team A", "playerIds": [env["alice"], env["bob"], "Dana-d4d4"]})
+
+        act_as(ADMIN)
+        assert client.post("/api/players", json={
+            "id": "Dana-d4d4", "name": "Dana", "teamId": env["team_a"]}).status_code == 200
+
+        assert "Dana-d4d4" in _roster(env["team_a"])
+        assert _linked_teams("Dana-d4d4") == [env["team_a"]]
+
+
+# =============================================================================
 # Writes to the player record itself
 # =============================================================================
 

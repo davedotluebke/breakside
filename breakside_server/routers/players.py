@@ -127,13 +127,16 @@ async def create_player(
         return {"status": "updated", "player_id": provided_id, "player": get_player(provided_id)}
 
     player_data["createdBy"] = user["id"]
+    # The team the record is created for keeps its entry whoever creates it
+    # (the check above let only its coach, or an administrator, name it).
+    for_team = [claimed_team_id] if claimed_team_id else []
     if provided_id:
         # Before the record exists, so there is no moment at which it can be
         # read through a roster entry its creator never agreed to.
-        release_roster_entries(user, provided_id)
+        release_roster_entries(user, provided_id, for_team)
     player_id = save_player(player_data, provided_id)
     if not provided_id:
-        release_roster_entries(user, player_id)
+        release_roster_entries(user, player_id, for_team)
     if claimed_team_id:
         link_player_to_team(player_id, claimed_team_id)
     return {"status": "created", "player_id": player_id, "player": get_player(player_id)}

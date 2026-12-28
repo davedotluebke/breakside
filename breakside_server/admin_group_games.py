@@ -194,7 +194,8 @@ def _default_roster_ids(team: dict, game_ids: list) -> list:
     only an embedded roster), fall back to everyone who appears in the linked
     games' roster snapshots.
     """
-    ids = list(team.get("playerIds") or [])
+    ids = [p for p in (team.get("playerIds") or []) if isinstance(p, str)] \
+        if isinstance(team.get("playerIds"), list) else []
     if ids:
         return ids
     seen, order = set(), []

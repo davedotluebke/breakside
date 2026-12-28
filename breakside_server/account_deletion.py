@@ -47,7 +47,7 @@ try:  # Both import modes — see routers/_shared.py.
     )
     from storage.file_utils import atomic_write_json
     from storage.game_storage import list_all_games
-    from storage.index_storage import get_team_games, rebuild_index
+    from storage.index_storage import get_team_games, rebuild_index, roster_ids
     from storage.invite_storage import delete_invite, list_team_invites
     from storage.membership_storage import (
         delete_membership,
@@ -65,7 +65,9 @@ except ImportError:  # pragma: no cover - exercised by the package import mode
     )
     from breakside_server.storage.file_utils import atomic_write_json
     from breakside_server.storage.game_storage import list_all_games
-    from breakside_server.storage.index_storage import get_team_games, rebuild_index
+    from breakside_server.storage.index_storage import (
+        get_team_games, rebuild_index, roster_ids,
+    )
     from breakside_server.storage.invite_storage import delete_invite, list_team_invites
     from breakside_server.storage.membership_storage import (
         delete_membership,
@@ -311,7 +313,7 @@ def _loose_player_ids(user_id: str) -> List[str]:
     """The player records this account created that are on no roster."""
     rostered = set()
     for team in list_teams():
-        rostered.update(p for p in team.get("playerIds") or [] if isinstance(p, str))
+        rostered.update(roster_ids(team))
     return sorted(
         player["id"] for player in player_storage.list_players()
         if player.get("createdBy") == user_id
