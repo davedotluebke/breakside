@@ -22,7 +22,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { scriptLines, stylesheetLines } from './sourceText.mjs';
+import { pageCode, scriptLines, stylesheetLines } from './sourceText.mjs';
 
 import { createCaptcha, describeCaptchaError } from '../../auth/captcha.js';
 
@@ -164,55 +164,105 @@ const answerOf = async (request) => {
  * places on a page: read from the served stylesheets, scripts and pages.
  *
  * A stacking order can be weighed only where it is written out as a whole
- * number, so each mention of one is either read or refused:
+ * number, at the place where its name is written. So every place a served
+ * file spells the name (z-index in any case, zIndex) is read, passed over
+ * as one of a short list of harmless forms, or refused:
  *
- *   read      z-index: 5 in a stylesheet or a style attribute; zIndex = 5,
- *             zIndex: 5, 'z-index': '5', ['z-index'] = 5 and
- *             setProperty('z-index', '5') in a script. The number has to be
- *             the whole of what is given: after it, and the quote that
- *             closes it, comes the end of the statement, the declaration,
- *             the list or the line (or !important, or the next attribute)
- *   harmless  auto and the keywords that hand the choice back (inherit,
- *             initial, unset, revert), an empty string (an order taken
- *             off), a comparison, the name handed to a call that only reads
- *             or removes (getPropertyValue, removeProperty), and the name in
- *             running text (followed by a word, as in "transition: z-index
- *             0.2s" or a sentence)
- *   refused   anything else after a colon, a comma or an assignment: a
- *             custom property, a variable, a number written as 1e12 or
- *             0x7fffffff, a compound assignment, and a number that
- *             something follows (10000 + depth, 'z-index:21' + rest)
+ *   read      z-index: 5 in a stylesheet, a style attribute or a string of
+ *             style text; zIndex = 5, zIndex: 5, 'z-index': '5',
+ *             ['z-index'] = 5 and setProperty('z-index', '5') in a script.
+ *             The number has to be the whole of what is given: after it,
+ *             and after its own closing quote, comes the end of the
+ *             statement, the declaration or the list (or !important);
+ *             after the quote that closes the style text it stands in,
+ *             also the end of the tag or the next attribute. A number that
+ *             ends its line counts only if the next line does not go on
+ *             with an operator.
+ *   harmless  where something is given: auto and the keywords that hand
+ *             the choice back (inherit, initial, unset, revert), bare in
+ *             style text and quoted in a script; an empty string (an order
+ *             taken off). Where nothing is given: a comparison; the
+ *             property read (after a dot, or in brackets) and not written
+ *             in the same breath; the name handed alone to
+ *             getPropertyValue, removeProperty or getPropertyPriority; and
+ *             the name in style text with no colon after it ("transition:
+ *             z-index 0.2s", a sentence), unless something is joined on
+ *             right after the name.
+ *   refused   everything else. After a colon, a comma or an assignment: a
+ *             custom property, a variable (one called auto or initial
+ *             too), a number written as 1e12 or 0x7fffffff, a compound
+ *             assignment, a number that something follows (10000 + depth,
+ *             5 > depth ? a : b, 'z-index:21' + rest), a number in an
+ *             attribute without quotes. With nothing given: the quoted
+ *             name kept in a constant or a list, or handed to any other
+ *             call; a name of the app's own called zIndex (a variable, a
+ *             parameter, a shorthand property); a property stepped with
+ *             ++ or --, or given its values by a loop (for (el.style.zIndex
+ *             of list)); and style text that stops at the name and is
+ *             joined to more ('z-index' + rest, a ${ } right after it, or
+ *             in markup a character reference such as &#58;). In a
+ *             stylesheet, any backslash outside a string or an address,
+ *             since a name can be written with an escape.
  *
  * A mention is read a line at a time; where the line ends at the name, or
- * at the colon, comma or assignment after it, the next line is read on
- * with it.
+ * at the colon, comma or assignment after it, the next line with anything
+ * on it is read on with it. A comment between the name and what follows
+ * is skipped.
  *
- * A script is read without its comment lines and a stylesheet without its
- * comments, as ./sourceText.mjs does each; a page is read whole.
+ * A script is read without its comment lines, and a stylesheet and a page
+ * without their comments, as ./sourceText.mjs does each. The design
+ * mockups are left out: they are pages of their own, with no sign-in on
+ * them.
  *
  * The browser's top layer lies above every stacking order and cannot be
- * weighed at all, so each way into it is refused by name, wherever the
- * name stands: showModal, showPopover, togglePopover and the calls for
- * full screen, whether called, called through ?.(), reached through
- * brackets or only handed on; show-modal, the command a button can be
- * given in markup to open a dialog that way with no script; and the
- * popover attribute or property being given (in markup, on whichever line
- * of its tag; by setAttribute or toggleAttribute; by assignment; as a
- * key). The home page's demo video goes full screen; that one place is
- * named below, and nobody signs in under it.
+ * weighed at all, so each way into it is refused by name, in any case and
+ * wherever the name stands: showModal, showPopover, togglePopover and the
+ * calls for full screen (requestFullscreen with its prefixes,
+ * webkitEnterFullscreen, webkitSetPresentationMode), whether called,
+ * called through ?.(), reached through brackets or only handed on;
+ * show-modal, show-popover and toggle-popover, the commands a button can
+ * be given in markup; popovertarget, by which a button opens one with no
+ * script; allowfullscreen, which lets a framed page take the screen; and
+ * the words popover and fullscreen wherever either stands alone, as an
+ * attribute, a property, a key, a quoted name or what an allow attribute
+ * lists. A view
+ * transition is refused with them (startViewTransition, and anything a
+ * stylesheet names view-transition): while one runs, pictures of the page
+ * are painted above even the top layer. The home page's demo video goes
+ * full screen; that one place is named below, and nobody signs in under
+ * it.
  *
- * Where the scan is wrong, it is wrong towards refusing, and a line it
- * refuses has to be written another way or named below. It refuses a
- * comment at the end of a line of a script that spells an order or one of
- * these names, a function of the app's own that happened to be called
- * showModal, a class called show-modal, a variable of the app's own called
- * zIndex that is given
- * anything but a whole number, and words in a page that read like an
- * order. It cannot see a name or an order put together at run time from
- * pieces that do not spell it.
+ * The scan is built to be wrong only towards refusing: what is not one of
+ * the harmless forms above is refused, and a line it refuses has to be
+ * written another way or named below. So it refuses a comment at the end
+ * of a line of a script that spells an order or one of these names, a
+ * function of the app's own that happened to be called showModal, a class
+ * called show-modal or popover, a read of the popover property, the
+ * :fullscreen selector, a list of properties such as "will-change:
+ * z-index, top", and words on a page that read like an order or are one of
+ * the two.
+ *
+ * It is a guard against a slip, and not against someone set on getting
+ * past it. What it cannot see: a name or an order put together from pieces
+ * that do not spell it ('z-' + 'index', an escape in a string of a script,
+ * a character reference inside the name in markup). It follows no value: a
+ * line that gives the order from a variable is refused, and once such a
+ * line is named below as known, nothing tells the scan what number reaches
+ * it. And it weighs numbers only: what a browser paints above the strip
+ * for another reason (an element later in the page with the same order, a
+ * stacking context of its own) is for the browser test of the strip to
+ * show.
  */
-const TOP_LAYER_NAME = /(?<![\w$])(?:showModal|showPopover|togglePopover|(?:webkit|moz|ms)?[rR]equestFull[sS]creen|webkitEnterFull[sS]creen)(?![\w$])|(?<![\w-])show-modal(?![\w-])/g;
-const POPOVER_GIVEN = /\.popover\s*=(?!=)|<[a-zA-Z][^<>]*\spopover(?=[=\s>/])|['"`]popover['"`]\s*[,)\]]|(?<![.\w$-])popover\s*:(?!:)/g;
+const TOP_LAYER_NAME = new RegExp([
+    // What a script calls, and what a tag is given.
+    '(?<![\\w$])(?:showModal|showPopover|togglePopover|(?:webkit|moz|ms)?requestFullscreen|webkitEnterFullscreen|webkitSetPresentationMode|popoverTarget\\w*|(?:webkit|moz)?allowFullscreen)(?![\\w$])',
+    // The commands a button is given in markup.
+    '(?<![\\w-])(?:show-modal|show-popover|toggle-popover|(?:request|toggle)-fullscreen)(?![\\w-])',
+    // The two words themselves, alone.
+    '(?<![\\w$-])(?:popover|fullscreen)(?![\\w$-])',
+    // A view transition, as a script starts one and as a stylesheet names it.
+    '(?<![\\w$])startViewTransition(?![\\w$])|(?<![\\w-])view-transition',
+].join('|'), 'gi');
 const TOP_LAYER_KNOWN = {
     // The Field Mode demo video on the home page: asked whether it can, and told to.
     'landing/landing.js': ['fieldDemoVideo.requestFullscreen', 'fieldDemoVideo.webkitEnterFullscreen'],
@@ -224,9 +274,23 @@ const ORDER_KNOWN = {
     'vendor/xlsx.mini.min.js': ['z-index:10"+(e[1].hidden?";visibility:hidden":"")'],
 };
 
-/** What may follow a whole number for it to be the whole of what is given. */
-const ORDER_ENDS = /^\s*(?:$|[;,)}\]>]|\/>|!important(?![\w-]))/;
-const ORDER_ENDS_AFTER_QUOTE = /^\s*(?:$|[;,)}\]>]|\/>|(?<=\s)[A-Za-z_])/;
+const ORDER_NAME = /z-index|zIndex(?![\w$])/gi;
+/** What stands between the name and what follows it: space, and a comment. */
+const ORDER_GAP = /^(?:\s|\/\*.*?\*\/)+/;
+/** A comparison or an assignment after the name; the compound ones first, so that >>= is not read as >. */
+const ORDER_FOLLOWED_BY = /^((?:>>>?|<<|\*\*|\?\?|\|\||&&|[-+*/%&|^])=|===?|!==?|[<>]=?|[:,=])/;
+const ORDER_KEYWORD = /^(?:auto|inherit|initial|unset|revert|revert-layer)(?![\w-])/i;
+/** What may follow a whole number, or its own closing quote, for it to be the whole of what is given. */
+const ORDER_ENDS = /^(?:$|[;,)}\]])/;
+/** After the quote that closes the style text a number stands in: the end of the tag as well. */
+const ORDER_ENDS_AFTER_TEXT = /^(?:$|[;,)}\]>]|\/>)/;
+/** How a line begins that carries a calculation on from the line before. */
+const ORDER_GOES_ON = /^\s*[-+*/%?|&^<>=!.]/;
+const ORDER_READ_BY = /(?:getPropertyValue|removeProperty|getPropertyPriority)\s*\(\s*$/;
+/** After a property that looks only read: a step, or the word by which a loop gives it its values. */
+const ORDER_STEPPED_AFTER = /^(?:\+\+|--|(?:of|in)(?![\w$]))/;
+/** Before it: a step in front of the names that lead to the property. */
+const ORDER_STEPPED_BEFORE = /(?:\+\+|--)\s*[\w$.?()[\]'"`]*$/;
 
 /**
  * Every stacking order `text` gives, and every mention the scan refuses.
@@ -235,55 +299,99 @@ const ORDER_ENDS_AFTER_QUOTE = /^\s*(?:$|[;,)}\]>]|\/>|(?<=\s)[A-Za-z_])/;
 function stackingOrdersIn(path, text) {
     const orders = [];
     const refused = [];
-    const lines = path.endsWith('.js') ? scriptLines(text)
-        : path.endsWith('.css') ? stylesheetLines(text)
-        : String(text).split('\n');
-    lines.forEach((whole, i) => {
-        const where = `${path}:${i + 1}`;
-        const line = (ORDER_KNOWN[path] || []).reduce((s, place) => s.split(place).join(''), whole);
-        for (const m of line.matchAll(/z-index|zIndex(?![\w$])/g)) {
-            // A quoted name closes its quote, and a bracketed one its bracket.
-            let after = line.slice(m.index + m[0].length).replace(/^['"`]?\s*\]?/, '');
-            // What a line breaks off, the next line goes on with: after the
-            // name here, and after the colon, comma or assignment below.
-            if (!after.trim()) after = lines[i + 1] || '';
-            const sep = after.match(/^\s*(===?|!==?|[<>]=?|[-+*/%&|^?]{1,3}=|[:,=])/);
-            if (!sep) continue;                               // running text, a name handed to a call, the end of a line
-            const op = sep[1];
-            if (/^(===?|!==?|[<>]=?)$/.test(op)) continue;    // a comparison
-            if (op.length > 1) { refused.push(`${where}: ${whole.trim().slice(0, 200)}`); continue; }   // += and its kind
-            let given = after.slice(sep[0].length);
-            if (!given.trim() && after !== lines[i + 1]) given = lines[i + 1] || '';
-            if (/^\s*(['"`])\1\s*([;,)}]|$)/.test(given)) continue;    // '' : an order taken off
-            const value = given.replace(/^\s*['"`]?/, '');
-            if (/^(auto|inherit|initial|unset|revert|revert-layer)(?![\w-])/.test(value)) continue;
+    const isSheet = path.endsWith('.css');
+    const raw = path.endsWith('.js') ? scriptLines(text)
+        : isSheet ? stylesheetLines(text)
+        : pageCode(text).split('\n');
+    const lines = raw.map(line => (ORDER_KNOWN[path] || []).reduce((s, place) => s.split(place).join(''), line));
+    const refuse = (i) => {
+        const entry = `${path}:${i + 1}: ${raw[i].trim().slice(0, 200)}`;
+        if (!refused.includes(entry)) refused.push(entry);
+    };
+    const gapOff = s => s.replace(ORDER_GAP, '');
+    /** The next line with anything on it, without the space it begins with, and its number. */
+    const lineAfter = (i) => {
+        for (let j = i + 1; j < lines.length; j++) if (lines[j].trim()) return [gapOff(lines[j]), j];
+        return ['', lines.length];
+    };
+    lines.forEach((line, i) => {
+        // A property's name can be written with an escape (z-inde\78), which
+        // nothing here would read; a stylesheet has no other use for a
+        // backslash outside a string.
+        if (isSheet && line.replace(/(["'])(?:\\.|(?!\1)[^\\])*\1/g, '').replace(/url\([^)]*\)/gi, '').includes('\\')) refuse(i);
+        for (const m of line.matchAll(ORDER_NAME)) {
+            const front = line.slice(0, m.index);
+            const behind = line.slice(m.index + m[0].length);
+            // 'z-index' as a string of its own, or the name in style text.
+            const quote = /['"`]$/.test(front) && behind.startsWith(front.slice(-1)) ? front.slice(-1) : '';
+            const inStyleText = m[0].includes('-') && !quote;
+            let at = i;
+            let after = gapOff(quote ? behind.slice(1) : behind);
+            const closesCall = after.startsWith(')');
+            // Past the brackets that close around the name: ['z-index'], ('z-index').
+            after = gapOff(after.replace(/^[\s)\]]+/, ''));
+            if (!after) [after, at] = lineAfter(at);
+            const follows = after.match(ORDER_FOLLOWED_BY);
+            if (!follows) {
+                // Nothing is given here: harmless in the forms named above, and in no other.
+                const before = quote ? front.slice(0, -1) : front;
+                // 'z-index' + rest, z-index${rest}, and z-index&#58; in markup, where a character reference stands for the colon.
+                const joinedOn = /^(?:['"`]\s*\+|\$\{|&)/.test(after);
+                // A property that is read and written at once: stepped (zIndex++,
+                // ++el.style.zIndex), or given by a loop (for (el.style.zIndex of list)).
+                const written = !inStyleText && (ORDER_STEPPED_AFTER.test(after) || ORDER_STEPPED_BEFORE.test(before));
+                const harmless = quote
+                    ? (closesCall && ORDER_READ_BY.test(before)) || /(?:[\w$)\]]|\?\.)\[\s*$/.test(before)
+                    : (inStyleText && !joinedOn) || /\.\s*$/.test(before);
+                if (!harmless || written) refuse(i);
+                continue;
+            }
+            const op = follows[1];
+            if (/^(?:===?|!==?|[<>]=?)$/.test(op)) continue;      // a comparison
+            if (op.length > 1) { refuse(i); continue; }           // += and its kind
+            let given = gapOff(after.slice(op.length));
+            if (!given) [given, at] = lineAfter(at);
+            // The value's own quote, where it has one.
+            const own = /^['"`]/.test(given) ? given[0] : '';
+            const value = own ? given.slice(1) : given;
+            if (own && value.startsWith(own) && ORDER_ENDS.test(gapOff(value.slice(1)))) continue;    // '' : an order taken off
+            const keyword = value.match(ORDER_KEYWORD);
+            if (keyword && (own ? value.slice(keyword[0].length).startsWith(own) : inStyleText)) continue;
             const number = value.match(/^-?\d+(?![\w.])/);
-            const rest = number ? value.slice(number[0].length) : '';
-            const quoted = rest.match(/^\s*['"`]/);
-            const isWhole = number && (quoted
-                ? ORDER_ENDS_AFTER_QUOTE.test(rest.slice(quoted[0].length))
-                : ORDER_ENDS.test(rest));
+            if (!number) { refuse(i); continue; }
+            let rest = value.slice(number[0].length);
+            let isWhole;
+            if (own) {
+                // '5': its own quote closes it, and the statement or the list ends.
+                isWhole = rest.trimStart().startsWith(own);
+                rest = gapOff(rest.trimStart().slice(1));
+                isWhole = isWhole && ORDER_ENDS.test(rest);
+            } else if (/^\s*['"`]/.test(rest)) {
+                // z-index:5" : the quote closes the style text the number stands in.
+                const afterQuote = rest.replace(/^\s*['"`]/, '');
+                rest = gapOff(afterQuote);
+                isWhole = ORDER_ENDS_AFTER_TEXT.test(rest) || /^\s+[A-Za-z_]/.test(afterQuote);
+            } else {
+                rest = gapOff(rest);
+                isWhole = ORDER_ENDS.test(rest) || /^!important(?![\w-])/i.test(rest);
+            }
+            // A number that ends its line, and a next line that goes on with it.
+            if (isWhole && !rest && ORDER_GOES_ON.test(lineAfter(at)[0])) isWhole = false;
             if (isWhole) orders.push(Number(number[0]));
-            else refused.push(`${where}: ${whole.trim().slice(0, 200)}`);
+            else refuse(i);
         }
     });
     // The top layer is looked for in the whole text, since a tag may run
     // over lines; a known place is blanked out first, and only where it is
     // the whole of a name.
-    let all = lines.join('\n');
+    let all = raw.join('\n');
     for (const place of TOP_LAYER_KNOWN[path] || []) {
         const exact = new RegExp(`(?<![\\w$.])${place.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w$])`, 'g');
         all = all.replace(exact, found => ' '.repeat(found.length));
     }
-    const seen = new Set();
-    for (const pattern of [TOP_LAYER_NAME, POPOVER_GIVEN]) {
-        for (const m of all.matchAll(pattern)) {
-            // Named by the line the match ends on: for a tag, the line of the attribute.
-            const lineNumber = all.slice(0, m.index + m[0].length).split('\n').length;
-            if (seen.has(lineNumber)) continue;
-            seen.add(lineNumber);
-            refused.push(`${path}:${lineNumber}: ${lines[lineNumber - 1].trim().slice(0, 200)}`);
-        }
+    for (const m of all.matchAll(TOP_LAYER_NAME)) {
+        // Named by the line the match ends on: for a tag, the line of the attribute.
+        refuse(all.slice(0, m.index + m[0].length).split('\n').length - 1);
     }
     return { orders, refused };
 }
@@ -293,7 +401,9 @@ function stackingOrdersIn(path, text) {
  * element, the sign-in check's own two files left out.
  */
 function highestStackingOrderElsewhere() {
-    const skip = new Set(['node_modules', 'tests', 'docs', 'data', 'scripts', 'breakside_server', 'breakside_vision']);
+    // Folders at the top of the tree that are not the app. The mockups are
+    // served, and are pages of their own with no sign-in on them.
+    const skip = new Set(['node_modules', 'tests', 'docs', 'data', 'scripts', 'breakside_server', 'breakside_vision', 'mockups']);
     const own = new Set(['auth/captcha.js', 'landing/captcha.js']);
     let highest = 0;
     let filesRead = 0;
@@ -311,7 +421,7 @@ function highestStackingOrderElsewhere() {
         }
     };
     walk('');
-    assert.deepEqual(refused, [], 'a stacking order the scan cannot weigh, or a way into the top layer');
+    assert.deepEqual(refused, [], 'a stacking order the scan cannot weigh, or a name that is a way into the top layer (the comment above stackingOrdersIn says what is read, and what to do about a line it refuses)');
     assert.ok(filesRead > 100, 'the scan sees the app');
     assert.ok(highest >= 10000, 'and its dialogs and toasts');
     for (const [path, places] of [...Object.entries(TOP_LAYER_KNOWN), ...Object.entries(ORDER_KNOWN)]) {
@@ -327,9 +437,12 @@ test('the stacking-order scan reads each spelling of an order, or refuses it', (
         ['.x { z-index: 2147483647; }', 2147483647, 'x.css'],
         ['.x { position: fixed; z-index:12 !important }', 12, 'x.css'],
         ['.x { z-index: 14 }', 14, 'x.css'],
+        ['.x { position: fixed; Z-INDEX: 2147483641; }', 2147483641, 'x.css'],
+        ['.x { z-index: 23\n}', 23, 'x.css'],
         ['<div style="position:fixed;z-index:9;top:0">', 9, 'x.html'],
         ['<div style="z-index:15" class="x">', 15, 'x.html'],
         ['<div style="z-index:16">', 16, 'x.html'],
+        ['<div STYLE="Z-Index:24"/>', 24, 'x.html'],
         ['el.style.zIndex = 7;', 7],
         ['el.style.zIndex = 17', 17],
         ["el.style.zIndex = '8';", 8],
@@ -337,21 +450,31 @@ test('the stacking-order scan reads each spelling of an order, or refuses it', (
         ["Object.assign(el.style, { zIndex: 18, top: 0 });", 18],
         ["Object.assign(el.style, { 'z-index': '11' });", 11],
         ["el.style['z-index'] = 2147483647;", 2147483647],
+        ["el.style[('z-index')] = 2147483642;", 2147483642],
         ["el.style.setProperty('z-index', '13');", 13],
         ["el.setAttribute('style', 'position:fixed;z-index:19');", 19],
         ['.x { z-index: -1; }', -1, 'x.css'],
-        // Broken over two lines, at the name or after it.
+        // A comment between the name and what follows it.
+        ["el.style.cssText = 'position:fixed;z-index/**/:2147483640';", 2147483640],
+        ['el.style.zIndex /* above the rest */ = 22;', 22],
+        // Broken over lines, at the name or after it; a comment line between.
         ['el.style.zIndex =\n    2147483647;', 2147483647],
         ['el.style.zIndex\n    = 2147483646;', 2147483646],
+        ['el.style.zIndex\n    // above every dialog\n    = 2147483639;', 2147483639],
         ['.x { z-index:\n  2147483645; }', 2147483645, 'x.css'],
         ["el.style.setProperty('z-index'\n    , '2147483644');", 2147483644],
         ["el.style.setProperty('z-index',\n    '2147483643');", 2147483643],
+        ['Object.assign(el.style, {\n    zIndex: 21\n    , top: 0 });', 21],
     ]) {
         assert.deepEqual(scan(text, path), { orders: [order], refused: [] }, text);
     }
     // A stylesheet has no line comments: the browser reads on from a line
     // that begins with //, and so does the scan.
     assert.deepEqual(scan('.x { position: fixed;\n// note; z-index: 2147483647; }', 'x.css'), { orders: [2147483647], refused: [] });
+    // Nor does a slash-star open a comment inside an address or after a backslash.
+    assert.deepEqual(
+        scan('.a { background: url(          //example.com/*.png); }\n.x { z-index: 2147483638; }\n/* end */', 'x.css'),
+        { orders: [2147483638], refused: [] });
     // Refused: an order that is not a whole number written out.
     for (const [text, path] of [
         ['.x { z-index: var(--top); }', 'x.css'],
@@ -359,13 +482,26 @@ test('the stacking-order scan reads each spelling of an order, or refuses it', (
         ["el.style.setProperty('z-index', order);"],
         ["Object.assign(el.style, { 'z-index': order });"],
         ['el.style.zIndex = order;'],
+        ['el.style.zIndex++;'],
+        ['<div style="position:fixed;z-index&#58;2147483647">', 'x.html'],
+        ['host.innerHTML = `<div style="z-index&colon;2147483647">`;'],
+        ['++el.style.zIndex;'],
+        ['--panel.el.style.zIndex;'],
+        ["el.style['z-index']++;"],
+        ['for (el.style.zIndex of [1, 2147483647]) {}'],
+        ["for (el.style['z-index'] in orders) {}"],
         ['el.style.zIndex = 1e12;'],
         ['el.style.zIndex = 0x7fffffff;'],
         ['el.style.zIndex = 2147483647n;'],
         ["el.style.zIndex = '' + order;"],
         ['el.style.zIndex += 5;'],
         ['el.style.zIndex ??= 99999;'],
+        ['el.style.zIndex >>= 1;'],
         ['el.style.zIndex = `${order}`;'],
+        // A variable is one whatever it is called.
+        ['el.style.zIndex = initial;'],
+        ['Object.assign(el.style, { zIndex: auto });'],
+        ["el.style.setProperty('z-index', unset);"],
         // A number that something follows is not the order the page gets.
         ['el.style.zIndex = 10000 + depth;'],
         ['el.style.zIndex = 10000 + depth * 1e9;'],
@@ -374,11 +510,33 @@ test('the stacking-order scan reads each spelling of an order, or refuses it', (
         ['el.style.cssText = `z-index:2${rest}`;'],
         ["el.style.zIndex = '21'.padEnd(10, '4');"],
         ['el.style.zIndex = 5 // and why'],
-        // Given on the next line.
+        ['el.style.zIndex = 5 > depth ? 2147483647 : 0;'],
+        ["el.style.zIndex = '5' > depth ? 2147483647 : 0;"],
+        ['el.style.zIndex = 5 ? 2147483647 : 0;'],
+        ['<div style=z-index:5>', 'x.html'],
+        // Given on the next line, or carried on there.
         ['el.style.zIndex =\n    order;'],
         ['el.style.zIndex\n    = 10000 + depth;'],
+        ['el.style.zIndex = 2147483\n    * 1000 + depth;'],
+        ["el.style.zIndex = '21'\n    + rest;"],
+        ["el.style.cssText = 'z-index:21'\n    + rest;"],
+        ['el.style.zIndex = 5\n    ? 2147483647 : 0;'],
         ['.x { z-index:\n  var(--top); }', 'x.css'],
         ["Object.assign(el.style, {\n    zIndex:\n        topOf(el),\n});"],
+        // The name with nothing given to it, kept or handed on.
+        ["const ORDER = 'z-index';\nel.style.setProperty(ORDER, '2147483647');"],
+        ["for (const name of ['top', 'z-index']) el.style.setProperty(name, values[name]);"],
+        ["for (const name of ['z-index']) el.style.setProperty(name, value);"],
+        ["setStyle(el, 'z-index');"],
+        ["const place = (el, top, zIndex) => Object.assign(el.style, { position: 'fixed', top, zIndex });"],
+        ['Object.assign(el.style, { zIndex });'],
+        ['function raise(el, zIndex) { apply(el, zIndex); }'],
+        // Style text that stops at the name and is joined to the rest.
+        ["el.style.cssText = 'position:fixed;z-index' + ':2147483647';"],
+        ['el.style.cssText = `position:fixed;z-index${colon}2147483647`;'],
+        // A name written with an escape, in a stylesheet.
+        ['.x { position: fixed; z-inde\\78: 2147483647; }', 'x.css'],
+        ['.x { --note: \\/*; position: fixed; }', 'x.css'],
     ]) {
         const found = scan(text, path);
         assert.deepEqual(found.orders, [], text);
@@ -394,24 +552,60 @@ test('the stacking-order scan reads each spelling of an order, or refuses it', (
         'el.showPopover();',
         'el.showPopover?.();',
         "el.popover = 'manual'; el.togglePopover(true);",
+        "el.popover ??= 'auto';",
         "el.setAttribute('popover', 'auto');",
         "el.toggleAttribute('popover');",
         "el['popover'] = 'auto';",
         "Object.assign(el, { popover: 'auto' });",
+        "Object.assign(el, { 'id': 'menu', 'popover': 'auto' });",
+        'Object.assign(el, { id, popover });',
+        "const ATTRIBUTE = 'popover';",
+        "button.setAttribute('popovertarget', 'menu');",
+        'button.popoverTargetElement = menu;',
         'video.requestFullscreen();',
         'video.requestFullscreen?.();',
         'video.webkitRequestFullscreen();',
+        'video.webkitRequestFullScreen();',
         'video.mozRequestFullScreen();',
+        'video.msRequestFullscreen();',
         'video.webkitEnterFullscreen();',
+        "video.webkitSetPresentationMode('fullscreen');",
         'if (video.requestFullscreen) start(video);',
+        'frame.allowFullscreen = true;',
         'const html = `<div class="menu" popover>`;',
+        'const html = `<div id="sort" aria-label="Sort A -> Z" popover>by name</div>`;',
+        'const html = `<button popovertarget="sort">Sort</button>`;',
+        'const html = `<iframe src="${src}" allowfullscreen></iframe>`;',
+        'const html = `<iframe src="${src}" allow="autoplay; fullscreen"></iframe>`;',
+        "frame.allow = 'fullscreen';",
+        "frame.setAttribute('allow', 'fullscreen');",
+        "button.command = 'request-fullscreen';",
         "button.command = 'show-modal';",
+        "button.command = 'toggle-popover';",
+        'document.startViewTransition(() => update());',
+        'document.startViewTransition?.(update);',
         'const html = `<button commandfor="d" command="show-modal">Open</button>`;',
     ]) {
         assert.equal(scan(text).refused.length, 1, text);
     }
-    assert.equal(scan('<div popover id="menu">', 'x.html').refused.length, 1);
-    assert.equal(scan('<button commandfor="d" command="show-modal">Open</button>', 'x.html').refused.length, 1);
+    for (const text of [
+        '<div popover id="menu">',
+        '<div id="menu" POPOVER>menu</div>',
+        '<div id="sort" aria-label="Sort A -> Z" popover>by name</div>',
+        '<button popovertarget="menu">Menu</button>',
+        '<button commandfor="d" command="show-modal">Open</button>',
+        '<button commandfor="d" command="SHOW-POPOVER">Open</button>',
+        '<iframe src="x.html" allowfullscreen></iframe>',
+    ]) {
+        assert.equal(scan(text, 'x.html').refused.length, 1, text);
+    }
+    for (const text of [
+        '@view-transition { navigation: auto; }',
+        '.card { view-transition-name: card; }',
+        '::view-transition-old(root) { animation-duration: 30s; }',
+    ]) {
+        assert.equal(scan(text, 'x.css').refused.length, 1, text);
+    }
     // A tag may run over lines; the line of the attribute is the one named.
     assert.deepEqual(scan('<p>one</p>\n<div id="menu"\n     popover>menu</div>', 'x.html').refused, ['x.html:3: popover>menu</div>']);
     assert.equal(scan('<div id="menu"\n     class="x"\n     popover="auto"></div>', 'x.html').refused.length, 1);
@@ -419,40 +613,74 @@ test('the stacking-order scan reads each spelling of an order, or refuses it', (
     for (const [text, path] of [
         ['.x { z-index: auto; }', 'x.css'],
         ['.x { z-index: inherit }', 'x.css'],
+        ['.x { z-index: AUTO; }', 'x.css'],
         ['.x { transition: z-index 0.2s; will-change: z-index; }', 'x.css'],
+        ['.x { --z-index-toast: 10000; }', 'x.css'],
+        ['.x::after { content: "\\201C"; background: url(a\\ b.png); }', 'x.css'],
         ['/* z-index: above the toast */', 'x.css'],
         ['/*\n * the strip has the highest z-index: see captcha.js\n */', 'x.css'],
         ['.x { color: red; } /* z-index: above the toast */', 'x.css'],
         ['.x { color: red; } /* above what showModal opens */', 'x.css'],
+        ['<div style="z-index:auto">', 'x.html'],
         ["el.style.zIndex = '';"],
+        ["el.style.zIndex = 'auto';"],
+        ["Object.assign(el.style, { zIndex: 'auto' });"],
+        ["el.style.setProperty('z-index', 'initial');"],
+        ["el.style.cssText = 'position:fixed;z-index:auto';"],
+        ["el.style.transition = 'z-index 0.2s';"],
         ["if (el.style.zIndex === '5') {}"],
         ["if (Number(el.style.zIndex) >= 5) {}"],
         ["if (el.style.zIndex\n    === '5') {}"],
         ['const order = el.style.zIndex;\nconst next = order + 1;'],
+        ['count++; const order = el.style.zIndex;'],
+        ['const next = Number(el.style.zIndex) + 1;'],
+        ['const next = el.style.zIndex || 0; index++;'],
+        ['.x { transition: z-index 0.2s ease-in; }', 'x.css'],
+        ['<p>the toast has a z-index of its own, and the strip is above it</p>', 'x.html'],
+        ['const order = getComputedStyle(el)?.zIndex;'],
+        ["const order = el.style['z-index'];"],
         ["const order = getComputedStyle(el).getPropertyValue('z-index');"],
         ["el.style.removeProperty('z-index');"],
         ['// the toast has a z-index of its own', 'x.js'],
         ['// opened with showModal() once, and no longer', 'x.js'],
+        ['// the popover closes on its own', 'x.js'],
         ['const zIndexes = [];'],
-        ["if (el.popover === 'auto') {}"],
-        ['.popover { color: red; }', 'x.css'],
-        ['.popover::after { content: ""; } .menu:popover-open { color: red; }', 'x.css'],
-        ['<p>pick from a popover, or drag</p>', 'x.html'],
+        ['.menu-popover { color: red; } .menu:popover-open { color: red; }', 'x.css'],
+        ['<div class="set-picker-popover popover-anchor">', 'x.html'],
         ['showModalDialogFor(game); const requestFullscreenLater = 1;'],
-        ["el.classList.add('show-modal-open', 'do-not-show-modal');"],
+        ["el.classList.add('show-modal-open', 'do-not-show-modal', 'tab-fullscreen');"],
+        ['.panel.tab-fullscreen { top: 0; }', 'x.css'],
+        ['.review-transition { transition: opacity 0.2s; }', 'x.css'],
+        ['<!-- z-index: above the toast; a popover; fullscreen -->\n<p>text</p>', 'x.html'],
+        ["document.addEventListener('fullscreenchange', onChange); if (document.fullscreenElement) leave();"],
+        ['const startViewTransitionLater = 1; preview-transition();'],
     ]) {
         assert.deepEqual(scan(text, path || 'x.js'), { orders: [], refused: [] }, text);
     }
-    // What the scan gets wrong, it gets wrong towards refusing: a comment
+    // What the scan is known to get wrong, it gets wrong towards refusing: a comment
     // at the end of a line of a script that spells an order or a top-layer
-    // name, a function of the app's own with such a name, a variable of the
-    // app's own called zIndex, and words in a page that read like an order.
-    assert.equal(scan('run(); // z-index: above the toast').refused.length, 1);
-    assert.equal(scan('run(); // no showModal() here').refused.length, 1);
-    assert.equal(scan('panel.showModal(game);').refused.length, 1);
-    assert.equal(scan('.show-modal { display: block; }', 'x.css').refused.length, 1);
-    assert.equal(scan('const zIndex = Number(getComputedStyle(el).zIndex);').refused.length, 1);
-    assert.equal(scan('<p>Give it a z-index: above the toast.</p>', 'x.html').refused.length, 1);
+    // name, a function of the app's own with such a name, a class or a
+    // variable called popover, a read of that property, a variable of the
+    // app's own called zIndex, a list of properties, and words in a page
+    // that read like an order or hold the word.
+    for (const [text, path] of [
+        ['run(); // z-index: above the toast'],
+        ['run(); // no showModal() here'],
+        ['run(); // the popover closes on its own'],
+        ['panel.showModal(game);'],
+        ['.show-modal { display: block; }', 'x.css'],
+        ['.popover { color: red; }', 'x.css'],
+        ["if (el.popover === 'auto') {}"],
+        ['const popover = document.getElementById("menu");'],
+        ['const zIndex = Number(getComputedStyle(el).zIndex);'],
+        ['.x { will-change: z-index, top; }', 'x.css'],
+        ['<p>Give it a z-index: above the toast.</p>', 'x.html'],
+        ['<p>pick from a popover, or drag</p>', 'x.html'],
+        ['<p>Turn your phone for fullscreen.</p>', 'x.html'],
+        ['video:fullscreen { object-fit: contain; }', 'x.css'],
+    ]) {
+        assert.equal(scan(text, path || 'x.js').refused.length, 1, text);
+    }
     // The home page's video is the one way into the top layer there is, and
     // only under its own name.
     assert.deepEqual(scan('if (fieldDemoVideo.requestFullscreen) {\n    fieldDemoVideo.requestFullscreen().catch(() => {});\n}', 'landing/landing.js').refused, []);
