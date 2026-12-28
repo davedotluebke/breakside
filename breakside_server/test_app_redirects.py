@@ -1,12 +1,11 @@
 """
 What the API host answers outside ``/api/``.
 
-The app is served from its own site. This server used to hand out a second
-copy of it, read from its own checkout; it now reads no file at all for a
-request. The addresses people may still hold (a bookmark, an old home-screen
-install, an invite or share link typed against this host) are redirected to
-the app's site, an old install's service worker is told to remove itself, and
-everything else is not found.
+The app is served from its own site, and this server reads no file at all
+for a request. The addresses people may still hold from an install made on
+this host (a bookmark, a home-screen install, an invite or share link typed
+against it) are redirected to the app's site, such an install's service
+worker is told to remove itself, and everything else is not found.
 
 Run: pytest breakside_server/test_app_redirects.py
 """

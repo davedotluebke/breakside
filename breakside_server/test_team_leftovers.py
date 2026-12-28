@@ -1,16 +1,16 @@
 """
 A team ID that still has data stored under it, and who may use that ID.
 
-Deleting a team used to remove its record and nothing else: the games, the
-memberships, the invites, the tournament events, the share links and the email
-lists stayed, all still keyed to the team's ID. Everything keyed to an ID
-belongs to whoever holds that ID, so the server has to decide who that is when
-the record itself is gone:
+A team's record can be gone while games, memberships, invites, tournament
+events, share links or email lists are still stored under its ID. Everything
+keyed to an ID belongs to whoever holds that ID, so the server decides who
+that is when the record itself is gone:
 
 - creating a team under such an ID is for a coach of what is left (their
   membership is still there), or an administrator;
 - so is erasing what is left, and looking at what is left;
-- and a team is no longer deleted out from under its games.
+- and a team that has content is erased, not deleted: a delete takes a team
+  that has nothing but its members.
 
 Run: pytest breakside_server/test_team_leftovers.py
 """
@@ -121,8 +121,8 @@ def world(isolated_data):
 
 @pytest.fixture
 def gone(world):
-    """Team A's record removed and nothing else: what a deleted team used to
-    leave on the server."""
+    """Team A's record removed and nothing else: an ID with data stored under
+    it and no team."""
     from storage import team_storage
     team_storage.delete_team(TEAM_A)
     return world

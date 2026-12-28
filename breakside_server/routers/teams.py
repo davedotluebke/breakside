@@ -425,10 +425,8 @@ async def delete_team_endpoint(team_id: str, user: dict = Depends(require_team_c
     the ID can be used again.
 
     A team that has games, tournament events, share links or email lists is
-    not deleted (409): removing the record would leave all of that on the
-    server with no team, readable by its former members and by nobody who
-    could tidy it up. Erase the team instead (``POST .../erase``, below),
-    which removes them with it.
+    not deleted (409): the record is what says whose they are. Erase the
+    team instead (``POST .../erase``, below), which removes them with it.
 
     Requires: Coach access to the team.
     """
