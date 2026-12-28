@@ -130,6 +130,12 @@ const ADDRESS_SPELLED_ELSEWHERE = {
 
 /** The landing page's address as text: /landing, and no more of a name after it. */
 const ADDRESS_TEXT = /\/landing(?![\w-])/;
+/**
+ * The same address written without its first slash, where it opens a string
+ * ('landing/', 'landing', 'landing#x'). The app runs at the root, so from
+ * there it is the same page.
+ */
+const ADDRESS_TEXT_BARE = /['"`]landing(?=[/'"`#?])/;
 /** The helper's own names for the address, the hop and the mark. */
 const HELPER_PIECES = /\b(?:LANDING_PAGE|landingHopAddress|HOP_MARK)\b/;
 
@@ -142,7 +148,7 @@ function addressLines(path, source, known = []) {
     const found = [];
     scriptLines(source).forEach((line, i) => {
         const rest = known.reduce((text, place) => text.split(place).join(''), line);
-        if (ADDRESS_TEXT.test(rest) || HELPER_PIECES.test(rest)) found.push(`${path}:${i + 1}: ${line.trim()}`);
+        if (ADDRESS_TEXT.test(rest) || ADDRESS_TEXT_BARE.test(rest) || HELPER_PIECES.test(rest)) found.push(`${path}:${i + 1}: ${line.trim()}`);
     });
     return found;
 }
@@ -154,7 +160,8 @@ test('every hop the app makes to the landing page goes through the helper', () =
     // no served script spells the landing page's address, or uses the
     // helper's names for it, anywhere but in the places listed above. That
     // covers an address assigned to the page, to its path, opened as a
-    // window, kept in a variable first, or written without its last slash.
+    // window, kept in a variable first, or written without its last slash
+    // or its first.
     const scripts = shippedScripts();
     for (const path of ['main.js', 'teams/accountDeletion.js', 'landing/join.js', 'service-worker.js']) {
         assert.ok(scripts.includes(path), `the scan sees ${path}`);
@@ -178,6 +185,12 @@ test('every hop the app makes to the landing page goes through the helper', () =
         "window.location.pathname = '/landing/';",
         "const whereTo = '/landing/'; window.location.href = whereTo;",
         "window.location.href = '/landing';",
+        "window.location.href = 'landing/';",
+        'location.assign("landing");',
+        "location.href = 'landing/index.html';",
+        "location.href = new URL('landing/', location.href).href;",
+        'location.href = `landing#${mark}`;',
+        "location.href = './landing/';",
         "window.open('/landing/', '_self');",
         "window.location.href = window.location.origin + '/landing/';",
         'location.href = LANDING_PAGE;',
@@ -197,6 +210,9 @@ test('every hop the app makes to the landing page goes through the helper', () =
         "// the visitor is sent to /landing/ from here",
         "/* '/landing/' */",
         "fetch('/landing-pages.json');",
+        "fetch('landing-pages.json');",
+        "el.classList.add('landingHero');",
+        "const where = 'the landing page';",
         'leaveForLanding(window.location);',
     ]) {
         assert.deepEqual(addressLines('x.js', fine), [], fine);
@@ -207,11 +223,21 @@ test('every hop the app makes to the landing page goes through the helper', () =
     // off line it comes back to the app's page like any address that cannot
     // be had, and the app goes on from there. And the price of reading
     // whole lines: a comment at the end of a line of code may not spell the
-    // address or the helper's names either.
+    // address or the helper's names either, and neither may a message, nor
+    // a string that is the one word "landing" for some other reason.
 
+    // These three have to make the hop, and with the helper. The call counts
+    // only as a statement on a line of its own: the reader keeps a comment
+    // after code on a line, and one that spelled the call would otherwise
+    // stand in for it.
+    const hopStatement = /^[ \t]*leaveForLanding\(window\.location\);[ \t]*$/m;
     for (const path of ['main.js', 'teams/accountDeletion.js', 'auth/auth.js']) {
-        assert.match(code(path), /leaveForLanding\(window\.location\)/, path);
+        assert.match(code(path), hopStatement, path);
     }
+    assert.match(scriptCode('if (signedOut) {\n    leaveForLanding(window.location);\n}'), hopStatement);
+    assert.doesNotMatch(scriptCode('stay(); // leaveForLanding(window.location);'), hopStatement);
+    assert.doesNotMatch(scriptCode('stay(); /* leaveForLanding(window.location); */'), hopStatement);
+    assert.doesNotMatch(scriptCode('// leaveForLanding(window.location);'), hopStatement);
 });
 
 test('main.js reads the mark once, takes it off, and stays when it was there', () => {

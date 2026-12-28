@@ -170,7 +170,10 @@ function namesIn(pattern) {
 }
 
 const MARKED = namesIn(/data-app-action="([^"]*)"/g);
-const REGISTERED = namesIn(/registerAction\(\s*'([^']*)'/g);
+// A registration has to be there, so it counts only where it begins a line:
+// a comment after code on a line is kept by the reader (./sourceText.mjs),
+// and one that named a registration would otherwise stand in for it.
+const REGISTERED = namesIn(/^[ \t]*registerAction\(\s*'([^']*)'/gm);
 
 test('the scan finds the app\'s controls and their registrations', () => {
     // Guards the two patterns: a change in how either is written must not
@@ -178,6 +181,15 @@ test('the scan finds the app\'s controls and their registrations', () => {
     assert.ok(MARKED.size >= 8, `only ${MARKED.size} names found in markup`);
     assert.ok(REGISTERED.size >= 8, `only ${REGISTERED.size} registrations found`);
     assert.ok(MARKED.has('show-connection-info') && REGISTERED.has('show-connection-info'));
+});
+
+test('a registration named only in a comment after code is not one', () => {
+    const pattern = /^[ \t]*registerAction\(\s*'([^']*)'/gm;
+    const names = text => [...scriptCode(text).matchAll(pattern)].map(m => m[1]);
+    assert.deepEqual(names("registerAction('a', () => a());\n    registerAction('b', b);"), ['a', 'b']);
+    assert.deepEqual(names("const later = 1; /* registerAction('c', c) */"), []);
+    assert.deepEqual(names("const later = 1; // registerAction('d', d);"), []);
+    assert.deepEqual(names("// registerAction('e', e);\n/*\n registerAction('f', f);\n*/"), []);
 });
 
 test('every control marked in markup has a registered action', () => {
