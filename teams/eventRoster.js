@@ -236,7 +236,7 @@ async function renderEventRosterTable() {
     // Load the event's games from cloud once (games aren't in local state),
     // then derive every filtered view from that list without re-fetching.
     const event = currentEventRosterEvent;
-    let eventPlayerStats = {};
+    let eventPlayerStats = newIdTable();
     let record = null;
     let teamStats = null;
     let scopedGames = [];

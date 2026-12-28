@@ -281,3 +281,32 @@ test('the other id-keyed tables of the screens are made the same way', () => {
         assert.match(source('teams/teamMail.js'), new RegExp(`const ${table} = toIdTable\\(\\{`), table);
     }
 });
+
+test('an event share page keeps its games and their stamps in tables without a prototype', () => {
+    // Keyed by a game id, and the address can name one (&game=<id>).
+    const guest = source('teams/shareGuest.js');
+    assert.match(guest, /eventShare = \{[^}]*\bgames: newIdTable\(\), stamps: newIdTable\(\) \}/);
+    assert.ok(!/\b(games|stamps): \{\}/.test(guest.replace(/\/\/.*$/gm, '')), 'neither is written as a plain object');
+});
+
+test('where a screen has no stats yet, the stand-in is a table without a prototype too', () => {
+    // Stats are keyed by a player id and read as stats[player.id]: the empty
+    // stand-in must find nothing under any id, like the real table.
+    const cases = [
+        ['game/selectLine.js', /cachedPanelEventStats = stats \|\| newIdTable\(\)/, /cachedPanelEventStats = \{\}/],
+        ['game/selectLine.js', /\.catch\(\(\) => \{ cachedPanelEventStats = newIdTable\(\); \}\)/, /stats \|\| \{\}/],
+        ['teams/eventRoster.js', /let eventPlayerStats = newIdTable\(\)/, /eventPlayerStats = \{\}/],
+        ['teams/gameSummary.js', /\? getGamePlayerStats\(game\) : newIdTable\(\)/, /getGamePlayerStats\(game\) : \{\}/],
+        ['teams/rosterManagement.js', /\? getGamePlayerStats\(currentGame\(\)\) : newIdTable\(\)/, /getGamePlayerStats\(currentGame\(\)\) : \{\}/],
+        ['teams/rosterManagement.js', /renderRosterTable\(scope, newIdTable\(\), true\)/, /renderRosterTable\(scope, \{\}, true\)/],
+        ['teams/rosterManagement.js', /_rosterStatsCache = \{ key: null, byId: newIdTable\(\) \}/, /byId: \{\}/],
+    ];
+    for (const [path, wanted, unwanted] of cases) {
+        assert.match(source(path), wanted, `${path}: ${wanted}`);
+        assert.ok(!unwanted.test(source(path)), `${path}: ${unwanted}`);
+    }
+    assert.ok(!/Promise\.resolve\(\{\}\)/.test(source('teams/rosterManagement.js')));
+    // The stats functions themselves answer with such a table when there is
+    // nothing to count.
+    assert.equal(source('utils/eventStats.js').split('return newStatsMap()').length - 1, 2);
+});

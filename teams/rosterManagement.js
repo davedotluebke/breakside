@@ -63,6 +63,7 @@ import { showSelectTeamScreen } from './teamList.js';
 import { initializeGenderRatioDropdown } from '../game/genderRatioDropdown.js';
 import { showControllerToast } from '../game/controllerState.js';
 import { log } from '../utils/logger.js';
+import { newIdTable } from '../utils/idTable.js';
 
 // Whether developer debug affordances (e.g. the raw player-ID display in the
 // edit-player dialog) should be shown. Off by default in production; enable
@@ -92,9 +93,9 @@ let rosterSortDir = 1; // 1 = ascending, -1 = descending
 // Cache for the async scopes (event/all); keyed by scope+id so switching scope
 // or team invalidates it. Held across scope toggles/sorts within a screen view,
 // and cleared on screen (re)entry so newly-played points are picked up.
-let _rosterStatsCache = { key: null, byId: {} };
+let _rosterStatsCache = { key: null, byId: newIdTable() };
 function invalidateRosterStatsCache() {
-    _rosterStatsCache = { key: null, byId: {} };
+    _rosterStatsCache = { key: null, byId: newIdTable() };
 }
 
 // Screen (re)entry: fresh stats, back to the All Time scope.
@@ -376,7 +377,7 @@ function updateTeamRosterDisplay() {
     if (scope === 'game') {
         // Sync: the current game is in memory.
         const byId = (typeof getGamePlayerStats === 'function' && currentGame())
-            ? getGamePlayerStats(currentGame()) : {};
+            ? getGamePlayerStats(currentGame()) : newIdTable();
         renderRosterTable(scope, byId, false);
         return;
     }
@@ -394,10 +395,10 @@ function updateTeamRosterDisplay() {
         return;
     }
 
-    renderRosterTable(scope, {}, true);
+    renderRosterTable(scope, newIdTable(), true);
     const statsPromise = (scope === 'event')
-        ? (typeof getEventPlayerStats === 'function' ? getEventPlayerStats(currentEvent) : Promise.resolve({}))
-        : (typeof getTeamPlayerStats === 'function' ? getTeamPlayerStats(currentTeam) : Promise.resolve({}));
+        ? (typeof getEventPlayerStats === 'function' ? getEventPlayerStats(currentEvent) : Promise.resolve(newIdTable()))
+        : (typeof getTeamPlayerStats === 'function' ? getTeamPlayerStats(currentTeam) : Promise.resolve(newIdTable()));
     statsPromise.then(byId => {
         _rosterStatsCache = { key, byId };
         if (effectiveRosterScope() === scope) {

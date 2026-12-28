@@ -64,7 +64,9 @@ let playerIdToName = newIdTable();
 
 // Event mode (the hash opened an event). `games` holds the hydrated games
 // fetched so far, keyed by id; `stamps` the version each was fetched at.
-let eventShare = null;   // { event, cards, games: {}, stamps: {} }
+// Both are keyed by a game id, which the address can supply (&game=<id>):
+// tables without a prototype, as above.
+let eventShare = null;   // { event, cards, games, stamps }
 let currentGameId = null; // the event's game on screen, or null = the event screen
 let eventLoadInFlight = false;
 let popstateWired = false;
@@ -317,7 +319,7 @@ function handleShareDead(status) {
  */
 async function applyEventPayload(body) {
     if (!eventShare) {
-        eventShare = { event: body.event, cards: body.games || [], games: {}, stamps: {} };
+        eventShare = { event: body.event, cards: body.games || [], games: newIdTable(), stamps: newIdTable() };
         document.body.classList.add('share-event-guest');
         wirePopstate();
     } else {

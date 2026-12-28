@@ -978,6 +978,24 @@ const EVENT_PLAYER_REFS = [['thrower', 'throwerId'], ['receiver', 'receiverId'],
     ['hockeyAssist', 'hockeyAssistId']];
 
 /**
+ * Copy the fields of a serialized event onto a model event. A field is
+ * whatever the document names it, so a name that is not a field's is left
+ * out: one spelled like a method of the event (summarize, constructor,
+ * toString, ...) or "__proto__". The event keeps its class and its methods
+ * whatever the document holds. `type` is the constructor's business.
+ * @param {Event} event - a freshly constructed model event
+ * @param {object} raw - its serialized form
+ * @returns {Event} the same event
+ */
+function assignEventFields(event, raw) {
+    for (const key of Object.keys(raw)) {
+        if (key === 'type' || key === '__proto__' || typeof event[key] === 'function') continue;
+        event[key] = raw[key];
+    }
+    return event;
+}
+
+/**
  * Build a model event from its serialized form. Player refs become
  * `{ name, id }` objects (never roster Players); `resolveName(id, name)`
  * may supply a display name when the JSON carries only an id. Unknown
@@ -986,9 +1004,9 @@ const EVENT_PLAYER_REFS = [['thrower', 'throwerId'], ['receiver', 'receiverId'],
  */
 function hydrateEvent(raw, resolveName) {
     if (!raw || typeof raw !== 'object') return null;
-    const Cls = EVENT_CLASSES[raw.type];
+    const Cls = Object.prototype.hasOwnProperty.call(EVENT_CLASSES, raw.type) ? EVENT_CLASSES[raw.type] : null;
     const ev = Cls ? new Cls({}) : new Event(String(raw.type || 'Unknown'));
-    Object.keys(raw).forEach(k => { if (k !== 'type') ev[k] = raw[k]; });
+    assignEventFields(ev, raw);
     if (ev.dump_flag) ev.reset_flag = true;      // legacy alias, as deserializeEvent
     delete ev.dump_flag;
     EVENT_PLAYER_REFS.forEach(([field, idField]) => {
@@ -1028,6 +1046,6 @@ export {
     createRosterSnapshot, eventSnapshotPlayers, mergeRosterSnapshot, captureCurrentMode,
     generateShortId, generatePlayerId, generateTeamId, generateEventId,
     isTestName, isTestTeam, isTestGame,
-    hydrateEvent, hydrateGame,
+    hydrateEvent, hydrateGame, assignEventFields,
 };
 
