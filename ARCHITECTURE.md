@@ -53,7 +53,7 @@ Breakside uses a hybrid architecture with a Progressive Web App (PWA) frontend h
 
 Staging uses the same production API. For development the API endpoint can be overridden with the `?api=<url>` query parameter (saved to localStorage, cleared with `?api=reset`).
 
-**What the override honours** ([utils/apiOrigin.js](utils/apiOrigin.js); `landing/apiOrigin.js` is its twin for the landing pages). The API base is where every request goes, a signed-in user's token attached, so the value is never used as typed:
+**What the override honours** ([utils/apiOrigin.js](utils/apiOrigin.js); `landing/apiOrigin.js` is its twin for the landing pages). The API base is where the app's requests go, a signed-in user's token attached, so the value is never used as typed (one older call does not follow the override at all: `syncUserToBackend()` in `auth/auth.js` always asks the configured API):
 
 - Only its **origin** (scheme, host, port) is saved and used. A path, query, fragment or user name in the value is dropped, so a request is always `<origin>/api/…`.
 - The production API is honoured from any page.
@@ -161,22 +161,45 @@ ships to S3 as-is and runs directly in the browser.
   `supabase`/`XLSX` globals), and `/boot.js` (next bullet). The page has no
   inline `<script>` block at all (§ Content security policy).
 - **`/boot.js` is what has to happen before the first paint**, and so cannot
-  wait for a deferred module: the short-link bounce (`/join/<code>`,
-  `/view/<hash>`), the staging flag (`window._isStaging`), the theme
+  wait for a deferred module: the bounce of every address that is not the
+  app's own (the short links `/join/<code>` and `/view/<hash>` to where they
+  live, any other path to `/`; next bullet), the staging flag
+  (`window._isStaging`, and the class `staging` on `<html>`), the theme
   (`data-theme` on `<html>`, § Theming), the icon, manifest and
-  wordmark-preload links, and, as the body is parsed, the `staging` class on
-  `<body>` and the dark wordmark on the splash. It is a classic script in
-  `<head>`, ahead of every stylesheet, named by its **absolute** path:
-  `index.html` is also what a static origin answers `/view/<hash>` and
-  `/join/<code>` with, and a relative path would be looked up under those.
-  The head runs before `<body>` exists, so the two body changes are made from
-  a `MutationObserver`: its callback runs once the parser has added nodes and
-  before the browser next paints, which is when the inline scripts that used
-  to sit in the body ran. The observer is disconnected at `DOMContentLoaded`.
-  The file reaches everything through `window` and `document` and keeps no
-  globals of its own besides the two flags, so `tests/unit/boot.test.mjs` runs
-  the shipped file against a stand-in page. It is in the service worker's
-  precache like any other script (the list is built from the deployed files).
+  wordmark-preload links, and, as the body is parsed, the dark wordmark on the
+  splash. It is a classic script in `<head>`, ahead of every stylesheet, named
+  by its **absolute** path: `index.html` is also what a static origin answers
+  `/view/<hash>` and `/join/<code>` with, and a relative path would be looked
+  up under those. Everything but the wordmark is set on `<html>`, which exists
+  when the script runs, so it is in place before any stylesheet applies. The
+  wordmark is an `<img>` in a `<body>` that does not exist yet, so it is
+  swapped from a `MutationObserver` as the parser adds it (disconnected at
+  `DOMContentLoaded`). By the HTML standard that callback runs before the
+  browser next paints; the page does not lean on it: `css/base.css` does not
+  show a two-tone image in the dark theme until it carries `data-light-src`,
+  the mark `/boot.js` and `utils/theme.js` leave on one they have handled, so
+  the worst case is a wordmark one frame late, never the wrong one. The file
+  reaches everything through `window` and `document` and keeps no globals of
+  its own besides the two flags, so `tests/unit/boot.test.mjs` runs the
+  shipped file against a stand-in page, and runs its theme step side by side
+  with `utils/theme.js` (the two are copies of one decision and must agree).
+  It is in the service worker's precache like any other script (the list is
+  built from the deployed files).
+- **The app runs at one address: `/` (or `/index.html`).** A static origin
+  answers a path it has no file for with `index.html`, so without a rule the
+  app would start wherever it was opened: at `/app/`, at a mistyped path, at
+  anything. It must not, because that answer comes without the site's
+  response headers (§ Content security policy, "One address"). Two guards,
+  either of which is enough: `/boot.js` sends any such path to `/`, query and
+  fragment kept; and `utils/appAddress.js`, **the first module `main.js`
+  imports**, does the same and then throws. A module that throws while it is
+  evaluated stops every module after it from being evaluated, so no code of
+  the app runs anywhere else, whether or not `/boot.js` arrived and however
+  long the browser takes to leave. Keep that import first and the module free
+  of imports of its own (`tests/unit/appAddress.test.mjs` does). A short link
+  never reaches the module: `main.js` is named relatively and is not a file
+  under `/view/` or `/join/`, which is also why `/boot.js` must stay the one
+  that handles them.
 - `main.js` is the entry point. Its top import block lists every module in the
   order the old `<script>` tags used, so top-level side effects (state init,
   DOM wiring) keep their historical relative order. Modules import what they
@@ -435,40 +458,58 @@ When CLAUDE finds a *new* gotcha worth remembering across sessions, add it here 
 
 ### Markup and text
 
-Much of the UI is built as HTML strings (a template literal assigned to `innerHTML`). The rule for that code: **every value in the string that is not itself markup goes through `escapeHtml()` from [utils/escapeHtml.js](utils/escapeHtml.js) at the point it is interpolated.** A value is anything that is not a constant in the source: a team, opponent, squad or player name, a jersey number, a symbol, a score, an id, a URL, an error string, anything read from a synced document or a server reply. It then shows as typed, whatever characters it holds.
+Much of the UI is built as HTML strings (a template literal assigned to `innerHTML`). The rule for that code: **every value in the string that is not itself markup goes through `escapeHtml()` from [utils/escapeHtml.js](utils/escapeHtml.js), or through one of the narrower helpers below, at the point it is interpolated.** A value is anything that is not a constant in the source: a team, opponent, squad or player name, a jersey number, a symbol, a score, a count, an id, a URL, an error string, anything read from a synced document or a server reply. It then shows as typed, whatever characters it holds.
 
-- **One escaper.** `escapeHtml` escapes `& < > " '`, so the same call is right for element content and for a quoted attribute value; `escapeAttr` is the same function under the name that reads well inside an attribute. Attribute values in templates are always quoted. No module defines an escaper of its own (`tests/unit/escapeHtml.test.mjs` fails if one appears). The two exceptions are the QR encoder (`utils/qrCode.js`, a self-contained leaf with no imports) and `landing/publicGames.js` (a classic script, which cannot import).
-- **Numbers are written as numbers.** A count or a score that comes from a document goes through `safeNumber()`: a string where a number belongs becomes 0 rather than text in the page.
+- **One escaper.** `escapeHtml` escapes `& < > " '`, so the same call is right for element content and for a quoted attribute value; `escapeAttr` is the same function under the name that reads well inside an attribute. Attribute values in templates are always quoted. A value that cannot be turned into text at all (a record where a name belongs) is written as nothing, so the screen is still drawn. No module defines an escaper of its own: `tests/unit/escapeHtml.test.mjs` looks for the usual ways of writing one, by name and by shape, which catches a copy but cannot prove there is none. The two exceptions are the QR encoder (`utils/qrCode.js`, a self-contained leaf with no imports) and `landing/publicGames.js` (a classic script, which cannot import).
+- **Comparing markup.** Markup read back from an element is not the string that was written: a quote is written as an entity and read back as the character. Code that asks "has this changed?" compares what it would write with what it wrote last time, never with `innerHTML` (the Log tab, `updateGameLogEvents()` in `game/gameScreenSync.js`, which must not redraw and scroll when nothing is new).
+- **Numbers are written as numbers.** A count or a score that comes from a document or a server reply goes through `safeNumber()`: a string where a number belongs becomes 0 rather than text in the page.
 - **Team icons** are drawn only from the inline `data:image/…;base64,` form the server's image proxy returns (`safeIconUrl()`). Any other address is not fetched, and the team's symbol or name shows instead.
 - **Links** whose address comes from outside the app (the Google Sheets link after an export) are drawn only for an `https:` address (`safeHttpsUrl()`).
 - **Nodes where that is no harder.** The game header's team identities (`game/gameScreenPanels.js`) are built with `createElement` and `textContent` and take only strings, so nothing there can be read as markup.
-- **No handlers in markup.** Inline `onclick="…"` attributes are not used anywhere, in the pages or in generated markup: a content security policy that does not allow inline script does not run them. A control inside generated markup is marked `data-app-action="<name>"`, and the module that owns the behaviour registers the function once, `registerAction('show-connection-info', () => showConnectionInfo())` ([utils/actions.js](utils/actions.js)). One click listener on `document` does the dispatch, so it keeps working however often the markup is rebuilt, and inside toasts. A screen that delegates clicks within its own container (the mail tab, Advanced Settings) keeps its own `data-action` attribute; the two never see each other's controls. Code that builds elements one by one calls `addEventListener` as usual.
-- **Tables keyed by an id from a document** (the per-player stats map in `utils/statAccumulator.js`, the connections matrix, the name resolver in `utils/helpers.js`) are objects without a prototype, so an id is only ever a key, however it is spelled.
+- **No handlers in markup.** Inline `onclick="…"` attributes are not used anywhere, in the pages or in generated markup: a content security policy that does not allow inline script does not run them. A control inside generated markup is marked `data-app-action="<name>"`, and the module that owns the behaviour registers the function once, `registerAction('show-connection-info', () => showConnectionInfo())` ([utils/actions.js](utils/actions.js)). One click listener on `document` does the dispatch, so it keeps working however often the markup is rebuilt, and inside toasts. A name nobody registered does nothing but a console warning, and `tests/unit/actions.test.mjs` holds the names in markup and the registered ones to each other. iOS Safari passes a tap on an element that is not a button or a link up to `document` only if the element looks clickable, so [css/base.css](css/base.css) gives every `[data-app-action]` element `cursor: pointer`. A screen that delegates clicks within its own container (the mail tab, Advanced Settings) keeps its own `data-action` attribute; the two never see each other's controls. Code that builds elements one by one calls `addEventListener` as usual.
+- **Tables keyed by an id from a document are objects without a prototype**, so an id is only ever a key, however it is spelled: an ordinary object answers to `toString`, `constructor` and a handful of other names it was never given, and a team, game, event or player id is whatever the document says. [utils/idTable.js](utils/idTable.js) makes them: `newIdTable()`, `toIdTable(parsed)` for one read from storage or a reply, `groupById(items, keyOf)`. Made this way today: the per-player stats map (`newStatsMap()` in `utils/statAccumulator.js`), the connections matrix, the name resolver in `utils/helpers.js`, the team list's games-by-team, games-by-event and events-by-team tables, the sync layer's offline copies of players, teams and games, the icon cache, the event roster's overrides, the share viewer's id-to-name table and the mail tab's directory and label tables. A `Map` or a `Set` does as well. A new table keyed by an id is made the same way, never as `{}`; the server refusing such ids is the other half and belongs to it.
 
 Toasts have their own rule (next section): text by default, markup on request.
 
-Tests: `tests/unit/escapeHtml.test.mjs`, `tests/unit/actions.test.mjs`, `tests/unit/idKeyedTables.test.mjs`, `tests/unit/fieldRender.test.mjs` (chips and replay icons), and `tests/scenarios/31-shown-as-typed.spec.ts` (Field tab, replay field, game header, event share screen, pending-sync dialog, connections matrix).
+Tests: `tests/unit/escapeHtml.test.mjs`, `tests/unit/actions.test.mjs`, `tests/unit/idKeyedTables.test.mjs`, `tests/unit/gameLogRenderer.test.mjs` (log lines), `tests/unit/fieldRender.test.mjs` (chips and replay icons), `tests/scenarios/31-shown-as-typed.spec.ts` (Field tab, Log tab, replay field, game header, event share screen, pending-sync dialog, connections matrix), `tests/scenarios/36-ids-like-built-in-names.spec.ts` (the Teams screen) and `tests/scenarios/37-named-controls.spec.ts` (controls wired by name answer a click). Not every screen has a test of its own: the mail tab, Team Settings, the export dialog and the two erasure dialogs follow the rule above and are covered by reading, not by a browser test.
 
 ### Content security policy
 
 The static sites are served with a content security policy: a response header
 that tells the browser where a page may take script, frames, styles, fonts and
 images from, and which hosts its script may connect to. Whatever ends up in a
-page, the browser runs no script that is not one of the site's own files (or
-one of the two outside scripts named below), and sends nothing to a host that
-is not on the list.
+page, the browser runs no script that is not one of the site's own files or
+from one of the two outside places named below, and script on the page can
+make no request (a fetch, a socket, a form post) to a host that is not on the
+list. It does not decide where a link, or `window.open`, may take the
+visitor.
 
 **Where it lives.** [scripts/cloudfront-csp-function.js](scripts/cloudfront-csp-function.js)
 is the policy: a CloudFront Function on the viewer-response event that adds
-the header to every response, pages and the service worker script alike. It is
-published by hand and is part of no deploy (steps in `breakside-ops`).
-`scripts/cloudfront-security-headers.json` carries the same value for a
-deployment that would rather use a response-headers policy; a unit test keeps
-the two identical. **A local server sends no policy at all**, so a page the
-policy would break looks fine on localhost. Two tests stand in for that:
-`tests/unit/contentSecurityPolicy.test.mjs` (what the pages and the shipped
-code may contain and name) and `tests/scenarios/35-content-security-policy.spec.ts`
-(the working tree served under the policy, enforced, and used).
+the header to every response that is not an error, pages and the service
+worker script alike. It is published by hand and is part of no deploy (steps
+in `breakside-ops`). `scripts/cloudfront-security-headers.json` carries the
+same value for a deployment that would rather use a response-headers policy; a
+unit test keeps the two identical. **A local server sends no policy at all**,
+so a page the policy would break looks fine on localhost. Two tests stand in
+for that: `tests/unit/contentSecurityPolicy.test.mjs` (what the pages and the
+shipped code may contain and name) and
+`tests/scenarios/35-content-security-policy.spec.ts` (the working tree served
+under the policy, enforced, and used).
+
+**One address.** CloudFront runs no response function on an error answer, and
+the static origin answers a path it has no file for with the app's page and
+status 404 (the fallback that lets a short link reach `/boot.js` on an origin
+without the edge redirect). So the app's page can arrive *without* the policy:
+at any path that is not a file. The answer to that is in the app, not in the
+header: the app runs only at `/` (§ Module Loading, "one address"), and
+nothing of it is evaluated on a page opened anywhere else; such a page is
+sent to `/`, which is a file and comes with the policy. The landing, join,
+docs and privacy pages are files too. The scenario spec serves unknown paths
+the way such an origin does and has a test for each half of the guard. A
+deployment can also see to it at the origin (an error page with no script in
+it, or the policy carried by a response-headers policy, which CloudFront adds
+to error answers as well); the app assumes neither.
 
 **What it allows.**
 
@@ -494,10 +535,24 @@ code may contain and name) and `tests/scenarios/35-content-security-policy.spec.
   timer).
 - **A new outside host is added to the policy in the same change as the code
   that uses it**: under the right directive in `POLICY`, and in the JSON copy.
-  The unit test fails if shipped code names a host the policy does not, and
-  also if the policy names one nothing uses, so the list cannot drift either
-  way. The function then has to be published again, and for a host the new
-  code depends on, before that code is deployed.
+  The unit test writes out the hosts of every directive, so any change to a
+  list is a change to the test; it holds each outside address a script writes
+  out against a stated use (the directive, by host and path); it checks each
+  page's tags against the directive for that kind of tag; and it fails if the
+  policy names a host nothing mentions any more. It reads source text and
+  follows no value to where it is used: an address put together at run time,
+  a constant reused for a second purpose, and what a vendored or outside
+  script does once loaded are beyond it. What a browser actually refuses is
+  the scenario spec's to show, for the flows it drives. After a change to the
+  policy the function has to be published again, and for a host new code
+  depends on, before that code is deployed.
+- **No object addresses as sources, and no worker but the service worker.**
+  `blob:` is in no directive, so an image, a clip, a script or a worker whose
+  source is an object address is refused; the three places that make one use
+  it for a download (a link with `download`, clicked), which the policy does
+  not govern. The vendored Supabase client's realtime socket and its optional
+  worker are not used, and would be refused: using them means adding to the
+  policy first.
 - **Prefer the site's own copy.** The app page loads nothing from outside:
   fonts, icons and the Supabase client are vendored. Each outside host is one
   more thing the policy has to trust.
@@ -513,25 +568,50 @@ Google Fonts or the sign-in check's script, passed through the worker, would
 be refused unless that host were also on the list of hosts script may send
 data to, which is the list the policy most needs to keep short. Left to the
 browser, each is checked as what it is. The price is that such a request no
-longer gets the worker's five-second cap; the pages that make one (landing,
-docs, privacy, and the two on-demand scripts in the app) all need the network
-for what they are doing anyway. The scenario spec has a test that fails
-against a worker that passes them through.
+longer gets the worker's five-second cap. In the app nothing waits on one:
+the sign-in check gives up on its script after ten seconds of its own, and the
+export dialog does not wait for Google's. The landing, join, docs and privacy
+pages do: each loads a Google Fonts stylesheet from `<head>`, which holds the
+page's first paint until it arrives or fails. For a visitor on a device where
+the app's worker is installed, a stalled connection used to end that wait
+after five seconds; now it ends when the browser's own patience does. (A
+first-time visitor, with no worker, was always in that position.) Serving
+that font from the site, as the app's own fonts are, would end the wait and
+take two hosts off the policy; it is not done yet. The scenario spec has a
+test that fails against a worker that passes outside requests through.
 
 **Report-only, then enforced, host by host.** The function sends the policy as
 `Content-Security-Policy-Report-Only` (the browser logs what it would refuse
 in the console, and refuses nothing) except on the hosts listed in its
 `ENFORCE_ON`, where it sends `Content-Security-Policy`. The list is empty as
-committed. Three things to know before adding a host to it:
+committed. Publishing the function report-only is harmless at any time. What
+to know before adding a host to the list:
 
-- The policy allows no inline script, so it can be published only **after**
-  the frontend without inline script is live on that host; a page from before
-  that change breaks under it.
+- The policy allows no inline script, so it can be **enforced on a host only
+  after** the frontend without inline script is live there; a page from
+  before that change breaks under it.
+- That holds for every later deploy to that host too. **A branch cut before
+  2.34.0 does not work on a host that enforces**: its inline start-up scripts
+  and `onclick` attributes are refused, so the page comes up without its
+  theme and with dead buttons, and the only clue is in the console. Staging
+  deploys whatever checkout runs the script, so once staging enforces, rebase
+  a branch onto `main` before deploying it there (AGENTS.md § Staging
+  deployment says the same).
 - Once enforced on a host, a page there can reach only the API the policy
   names. The `?api=` override to a backend on `localhost` (§ Live URLs) then
   works only from a locally served page, which has no policy.
+- **Taking a host off the list again does not reach everyone at once.** A
+  browser that holds a copy of a page and revalidates it gets "not modified",
+  and that answer can add a header to the stored copy but cannot take one
+  away: the page stays enforced in that browser until the page itself
+  changes. That is the landing, join, docs and privacy pages for a visitor
+  without the app's worker (the worker fetches the app's own files afresh).
+  And a service worker keeps the policy it was installed under until a deploy
+  replaces it. So a rollback is "take the host off the list, publish, **then
+  deploy a change to the pages**"; the steps are in `breakside-ops`.
 - What the local tests cannot show: Google's real consent window, the real
-  narration socket, and iOS Safari. Those are checked on staging, in the
+  narration socket, iOS Safari, an installed Home Screen app, and the
+  function on CloudFront itself. Those are checked on staging, in the
   console, while the policy is still report-only there.
 
 ### Toasts (`showControllerToast`)
@@ -2442,7 +2522,8 @@ the testing recipe are in [docs/dev-notes/password-change.md](docs/dev-notes/pas
 - **Never redirect to `/app/`.** It is not a route: S3's 404 fallback serves
   `index.html` there, whose relative asset URLs then resolve under `/app/` and
   break. Every redirect and link targets `/`;
-  `tests/unit/noAppPathRedirect.test.mjs` pins that.
+  `tests/unit/noAppPathRedirect.test.mjs` pins that. (Since 2.34.0 `/boot.js`
+  sends a page opened there on to `/`, § Module Loading; the rule stands.)
 - **Landing page twin.** The *My Account* modal on `/landing/` has its own,
   smaller change-password form (`landing/landing.js`): same current-password
   check against the GoTrue grant, same `updateUser`, no extras. `landing/` is
@@ -2457,7 +2538,11 @@ the testing recipe are in [docs/dev-notes/password-change.md](docs/dev-notes/pas
   is repeated where a module cannot reach, in the `minlength` and placeholder
   of the inputs and in `landing/supabaseInit.js` for the landing scripts;
   `tests/unit/passwordRules.test.mjs` holds every copy to the module's, and
-  `tests/scenarios/33-password-minimum.spec.ts` drives each form. The floor
+  `tests/scenarios/33-password-minimum.spec.ts` drives the forms in a
+  browser: the three sign-ups, the landing page's reset-link form, both
+  change-password forms, and sign-in in the app and on the landing page. The
+  app's own reset-link form (the change-password dialog in its recovery mode)
+  and the join page's sign-in are held by the unit test only. The floor
   that counts is the Supabase project's own minimum (*Authentication → Sign
   In / Providers → Email*): set it to the same number, since the forms are
   only a courtesy in front of it. A stricter answer from Supabase comes back
@@ -2497,33 +2582,59 @@ from Cloudflare Turnstile, and to ship before that switch is turned on.
   doc })` returns `getToken()` and `prepare()`. The first use loads
   Cloudflare's script from
   `https://challenges.cloudflare.com/turnstile/v0/api.js` (Cloudflare requires
-  that address, so it cannot be vendored; it is the one script the app takes
-  from another origin, and only where someone is about to sign in) and draws
-  one widget in *execute* mode into `#signInCheck`, a strip across the foot of
-  the page that takes no room and lets clicks through. Each `getToken()` is a
-  fresh run of that widget, since a token is good for one request; the widget
-  is reset after every run. Most runs need nothing from the person. When
-  Cloudflare does want a tick, the widget shows itself in the strip with a
-  one-line caption, above any dialog. `prepare()` is called when a sign-in
-  form comes up (`showAuthScreen()`, the change-password dialog, the landing
-  page's sign-in modal, the join page's sign-in form), so the first submit
-  only waits for the challenge itself, about two seconds.
-- **Never in the way.** If no token can be had (the script is blocked, the
-  widget reports an error, it neither answers nor asks within 20 seconds, or
-  a tick it asked for does not come within two minutes), `getToken()` answers
-  `undefined` and the request goes out without one. With the switch off that
-  changes nothing. With it on, Supabase refuses the request with
-  `captcha_failed`, and `describeCaptchaError()` turns that into one sentence
-  for every form; a refused current-password check is not reported as a wrong
-  password.
+  that address, so it cannot be vendored; it is one of the two scripts the app
+  takes from another origin, Google's for the Sheets export being the other,
+  and it is loaded only where someone is about to sign in) and draws one
+  widget in *execute* mode into `#signInCheck`, a strip across the foot of
+  the page that takes no room and lets clicks through; once drawn it stays
+  for the life of the page. Each `getToken()` is a fresh run of that widget,
+  since a token is good for one request; the widget is reset after every run.
+  Most runs need nothing from the person. `prepare()` is called when a
+  sign-in form comes up (`showAuthScreen()`, the change-password dialog, the
+  landing page's sign-in modal, the join page's sign-in form), so the first
+  submit only waits for the challenge itself, about two seconds.
+- **When Cloudflare wants a tick.** The widget shows itself in the strip,
+  above any dialog, under a one-line caption. The caption is a live region
+  that is always in the page and empty at rest; putting the text into it is
+  what a screen reader announces. The focus goes from the field the person
+  was typing in to the panel (a group labelled "Security check", focusable
+  from script only): on a phone that closes the keyboard, which would
+  otherwise cover the strip, and for a keyboard the next Tab is the box. The
+  focus goes to the panel and not to the widget's frame because Turnstile
+  keeps its frame in a closed shadow tree, out of the page's reach. When the
+  run is over, focus that is still in the panel or the widget goes back to
+  the field it came from. The person has two minutes, counted once: the
+  widget asking again (a token that ran out before the tick) does not start
+  the count over, and the widget is told not to restart itself when its own
+  time for the tick runs out; it reports that instead, which ends the wait.
+- **Never in the way.** If no token can be had, `getToken()` answers
+  `undefined` and the request goes out without one. That is: the script is
+  blocked or has not arrived within ten seconds (its tag is left to finish,
+  and until it has, later requests go without a token at once rather than
+  wait ten seconds each or add a second tag); the widget reports an error; it
+  neither answers nor asks within 20 seconds; or the tick does not come in
+  time. With the switch off none of that changes anything. With it on,
+  Supabase refuses the request with `captcha_failed`, and
+  `describeCaptchaError()` turns that into one sentence for every form; a
+  refused current-password check is not reported as a wrong password. A page
+  that has no site key at all when that refusal comes (an open tab, or an
+  installed copy from before the key was set) says instead that the page is
+  out of date and to reload it, which is the only thing that helps there.
 - **Two copies.** `landing/` cannot import a module, so `landing/captcha.js`
   holds the same two functions word for word and exposes
   `window.BREAKSIDE_CAPTCHA`. Change `auth/captcha.js` first, then copy the
   two functions across. `tests/unit/captcha.test.mjs` runs both copies through
   the same cases against a stand-in widget, and fails if the two texts or the
   two site keys differ. `tests/scenarios/34-sign-in-check.spec.ts` drives
-  every form with and without a key, against stand-ins for the widget and for
-  the sign-in service (`tests/helpers/authService.ts`).
+  every form with and without a key, the tick, and the out-of-date page,
+  against stand-ins for the widget and for the sign-in service
+  (`tests/helpers/authService.ts`). The stand-in is built as the real widget
+  is (its frame in a closed shadow tree); a stand-in with a plain frame once
+  passed a focus move that did nothing against the real one. Outside the
+  suite, the module was run against Cloudflare's own script with its
+  published test keys (a token, a failure, and a box left unticked until the
+  wait ran out). A run that ends in a tick is for a person to do on staging
+  once a key is set.
 - **Hostnames, and local development.** A Turnstile widget answers only on the
   hostnames listed for it at Cloudflare (listing a domain covers its
   subdomains). On any other host, a localhost preview included unless
@@ -3022,7 +3133,7 @@ Always pass a short version description (e.g. `"test audio narration v2"`) so te
 4. Syncs viewer to S3
 5. Invalidates the CloudFront cache
 
-Staging has a purple header (vs production orange) via `body.staging` CSS class. The deploy stamp lets the PWA detect redeploys without a commit — tap Online/About to check for updates. The label appears in the version toast as `[label]`, making it the easiest way to confirm "am I actually on the build I just deployed?"
+Staging has a purple header (vs production orange) via the `staging` class that `/boot.js` sets on `<html>` (css: `html.staging`). The deploy stamp lets the PWA detect redeploys without a commit — tap Online/About to check for updates. The label appears in the version toast as `[label]`, making it the easiest way to confirm "am I actually on the build I just deployed?"
 
 **Claude Desktop PATH issue** — Claude Code Desktop strips the shell PATH to a minimal `/usr/bin:/bin:/usr/sbin:/sbin`, so tools like `aws` at `/usr/local/bin` aren't found. This is a [known bug](https://github.com/anthropics/claude-code/issues/3991) — the `env.PATH` key in `settings.json` and shell dotfiles (`.zshenv`, `.zprofile`, `.zshrc`) are all ignored for Bash tool commands. The deploy script works around this by sourcing `~/.zshenv` at the top, which sets the full PATH including `/usr/local/bin` and `/opt/homebrew/bin`. Any new scripts that need tools outside the minimal PATH should do the same: `[[ -f "$HOME/.zshenv" ]] && source "$HOME/.zshenv"`.
 
