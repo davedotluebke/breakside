@@ -188,10 +188,15 @@ class JsonEntityStore:
 
         Returns:
             True if deleted, False if it didn't exist
+
+        Under the lock ``update`` holds from its read to its write, so an
+        update that is under way finishes first and what it wrote is
+        deleted: it cannot put the record back afterwards.
         """
         entity_file = self._file(entity_id)
-        if not entity_file.exists():
-            return False
+        with entity_lock(f"{self.key}:{entity_id}"):
+            if not entity_file.exists():
+                return False
 
-        entity_file.unlink()
-        return True
+            entity_file.unlink()
+            return True

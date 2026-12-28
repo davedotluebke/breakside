@@ -124,12 +124,14 @@ Spreadsheet and JSON exports that have already been downloaded still contain
 the original name. Breakside cannot reach them, and the privacy policy has to
 say so.
 """
+import contextlib
 import json
 import logging
 import os
 import re
 import shutil
 import secrets
+import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -1065,7 +1067,8 @@ def _quiet_game_dirs(needles: Iterable[bytes]) -> frozenset:
 
 def _iter_candidate_files(needles: List[bytes],
                           teams: Optional[Iterable[str]] = None,
-                          quiet_dirs: frozenset = frozenset()
+                          quiet_dirs: frozenset = frozenset(),
+                          since: Optional[float] = None,
                           ) -> Iterable[Tuple[Path, str]]:
     """Yield (path, kind) for every stored document that mentions the player.
 
@@ -1083,6 +1086,13 @@ def _iter_candidate_files(needles: List[bytes],
     ``quiet_dirs`` are game directories already known to hold none of
     ``needles`` (``_quiet_game_dirs``); they are not read again.
 
+    With ``since`` (a ``time.time()``), only files written at or after that
+    moment are read. A game's folders are opened only if something was put
+    into them since (``_written_since``), so this costs a few looks per game
+    and not one per backup. It is for looking again at what was stored while
+    an erasure was at work, and is called without ``quiet_dirs``: what was
+    true of a directory before says nothing about a file stored since.
+
     Directories are read from the storage modules at call time, never captured
     at import, so the per-module ``*_DIR`` patching the test suite relies on
     keeps working.
@@ -1093,6 +1103,8 @@ def _iter_candidate_files(needles: List[bytes],
 
     def mentions(path: Path) -> bool:
         try:
+            if since is not None and path.stat().st_mtime < since:
+                return False
             blob = path.read_bytes()
         except OSError:
             return False
@@ -1104,6 +1116,8 @@ def _iter_candidate_files(needles: List[bytes],
             if not game_dir.is_dir():
                 continue
             if game_dir in quiet_dirs:
+                continue
+            if since is not None and not _written_since(game_dir, since):
                 continue
             if only is not None and _game_dir_team(game_dir) not in only:
                 continue
@@ -1130,6 +1144,24 @@ def _iter_candidate_files(needles: List[bytes],
 
 def _game_dir_of(path: Path) -> Path:
     return path.parent if path.name == "current.json" else path.parent.parent
+
+
+def _written_since(game_dir: Path, since: float) -> bool:
+    """Whether a document was stored in this game's folders at or after
+    ``since``. A document is stored by writing a new file and moving it into
+    place (``atomic_write_json``), which changes the folder's own time."""
+    for folder in (game_dir, game_dir / "versions", game_dir / "conflicts"):
+        try:
+            if folder.stat().st_mtime >= since:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+# How far back "written since" reaches beyond the moment it names: file
+# times and the clock need not agree to the millisecond.
+_CLOCK_SLACK = 2.0
 
 
 def _find_references(player_id: str, teams: Optional[Iterable[str]] = None,
@@ -1263,6 +1295,22 @@ class _PlayerErasure:
             self._rosters[team] = _team_roster_ids(team)
         return self._rosters[team]
 
+    def _lock_for(self, path: Path, kind: str):
+        """The lock whoever else reads this file and writes it back holds
+        meanwhile. Without it a sync, a game joining an event or a roster
+        save that read the file just before this rewrote it would write its
+        own copy afterwards, and the player with it. A backup has no other
+        writer; a dry run writes nothing."""
+        if self.dry_run:
+            return contextlib.nullcontext()
+        if kind == "game" and path.name == "current.json":
+            return tombstones.write_gate()
+        if kind == "event":
+            return event_storage.event_lock(path.stem)
+        if kind == "team":
+            return team_storage.team_lock(path.stem)
+        return contextlib.nullcontext()
+
     def scrub(self, path: Path, kind: str) -> bool:
         """Load, scrub, and (unless a dry run) rewrite one stored document.
 
@@ -1270,6 +1318,10 @@ class _PlayerErasure:
         rewritten. The traversal is identical in both modes; a dry run only
         skips the write.
         """
+        with self._lock_for(path, kind):
+            return self._scrub(path, kind)
+
+    def _scrub(self, path: Path, kind: str) -> bool:
         document = _load_json(path)
         if document is None:
             # A corrupt or unreadable file cannot be scrubbed. It cannot be
@@ -1609,7 +1661,8 @@ def erase_player(player_id: str, *, dry_run: bool = False,
                  tombstone_id: Optional[str] = None,
                  allowed_teams: Optional[Iterable[str]] = None,
                  requested_by: Optional[str] = None,
-                 quiet_dirs: frozenset = frozenset()) -> Dict[str, Any]:
+                 quiet_dirs: frozenset = frozenset(),
+                 quiet_since: Optional[float] = None) -> Dict[str, Any]:
     """Erase one player everywhere, or report what erasing them would touch.
 
     Deletes the player record and rewrites every reference to them — in team
@@ -1658,6 +1711,10 @@ def erase_player(player_id: str, *, dry_run: bool = False,
     allowed = None if allowed_teams is None else {
         team for team in allowed_teams if isinstance(team, str) and team
     }
+    # Everything stored from here on is looked at once more after the erasure
+    # is written down (below). With ``quiet_dirs`` that has to reach back to
+    # when they were worked out; a little further does no harm.
+    looked_from = (time.time() if quiet_since is None else quiet_since) - _CLOCK_SLACK
 
     # The name comes from the player record. On a retry after a partial
     # failure the record is still there (it is deleted last, deliberately), so
@@ -1767,6 +1824,15 @@ def erase_player(player_id: str, *, dry_run: bool = False,
             # below are still being rewritten (see storage/tombstones.py).
             remember(reach, {})
 
+            # ...and one that landed between the search above and this
+            # moment was stored as it came. Whatever has been written since
+            # the search began is looked at again.
+            listed = {path for path, _ in targets}
+            targets.extend(
+                (path, kind) for path, kind in _iter_candidate_files(
+                    scrubber.needles(), search, since=looked_from)
+                if path not in listed)
+
         for path, kind in targets:
             if not run.scrub(path, kind):
                 continue
@@ -1816,15 +1882,23 @@ def erase_player(player_id: str, *, dry_run: bool = False,
             # them.
             if allowed is None:
                 index_storage.replace_player_in_index(player_id, tombstone)
+                cleaned = set(run.games)
             else:
+                # The games this run rewrote, and the caller's teams' games
+                # that somebody else cleaned first: a sync that landed while
+                # this was at work was scrubbed as it was stored, and left
+                # this run nothing to rewrite in that game.
+                cleaned = set(run.games) | {
+                    game_id for game_id in index_storage.get_player_games(player_id)
+                    if _game_dir_team(Path(game_storage.GAMES_DIR) / game_id) in allowed}
                 index_storage.replace_player_in_index(
                     player_id, tombstone,
-                    game_ids=run.games, team_ids=run.team_files,
+                    game_ids=cleaned, team_ids=run.team_files,
                 )
-            # ...and whatever else the rewritten games no longer list. The
-            # index takes a lineup entry with a hyphen in it for an ID, so a
+            # ...and whatever else those games no longer list. The index
+            # takes a lineup entry with a hyphen in it for an ID, so a
             # hyphenated display name can be in that file as well.
-            index_storage.reindex_games(run.games)
+            index_storage.reindex_games(cleaned)
 
         # Mailing lists (storage/mail_storage.py): the player's own alias
         # address, their guardians' links (a guardian left with no player goes
@@ -1960,6 +2034,7 @@ def erase_players(player_ids: Iterable[str], *,
     """
     ordered = list(dict.fromkeys(p for p in player_ids if isinstance(p, str) and p))
     quiet_dirs: frozenset = frozenset()
+    quiet_since = time.time()
     if len(ordered) > 1:
         needles: List[bytes] = []
         for player_id in ordered:
@@ -1980,7 +2055,8 @@ def erase_players(player_ids: Iterable[str], *,
     for player_id in ordered:
         try:
             result = erase_player(player_id, allowed_teams=allowed_teams,
-                                  requested_by=requested_by, quiet_dirs=quiet_dirs)
+                                  requested_by=requested_by, quiet_dirs=quiet_dirs,
+                                  quiet_since=quiet_since)
         except ErasureNotPermitted:
             held.append(player_id)
             continue
@@ -2084,7 +2160,8 @@ def delete_team_and_members(team_id: str) -> Dict[str, int]:
     Not an erasure. The ID is not retired, the players keep their records,
     and nothing is rewritten; the caller has checked (``team_dependants``)
     that the team has no games, events, share links or email lists, which is
-    what an erasure is for.
+    what an erasure is for. ``delete_team_if_empty`` is that check and this
+    in one step.
 
     Returns how many memberships and invites went with it.
     """
@@ -2098,6 +2175,84 @@ def delete_team_and_members(team_id: str) -> Dict[str, int]:
         team_storage.delete_team(team_id)
     index_storage.remove_team_from_index(team_id, [])
     return {"memberships": len(memberships), "invites": len(invites)}
+
+
+def team_has_content(left: Dict[str, int]) -> bool:
+    """Whether what ``team_dependants`` found is more than members: games,
+    tournament events, share links or email lists."""
+    return bool(left["games"] or left["events"] or left["shares"] or left["mail"])
+
+
+def delete_team_if_empty(team_id: str) -> Optional[Dict[str, int]]:
+    """Delete ``team_id`` if it has nothing but members; otherwise change
+    nothing and return what it has (``team_dependants``).
+
+    The ID takes no writes while this looks and deletes
+    (``tombstones.close_team_for_delete``): a game that syncs in the meantime
+    is refused, and so is not left behind with no team. A game that got in
+    just before is found by the look. Slow for the same reason as
+    ``team_dependants``: call it off the event loop.
+    """
+    tombstones.close_team_for_delete(team_id)
+    try:
+        left = team_dependants(team_id)
+        if team_has_content(left):
+            return left
+        delete_team_and_members(team_id)
+        return None
+    finally:
+        tombstones.reopen_team(team_id)
+
+
+def _stored_under_team(team_id: str,
+                       games_by_team: Optional[Dict[str, Optional[str]]] = None
+                       ) -> Dict[str, Any]:
+    """What is stored under ``team_id`` besides the team record and the email
+    lists, as IDs: what an erase of the team deletes.
+
+    ``games_by_team`` saves reading every game again; pass ``{}`` to leave
+    the games out.
+    """
+    if games_by_team is None:
+        games_by_team = _games_by_team()
+    games = sorted(g for g, t in games_by_team.items() if t == team_id)
+
+    # Shares are found two ways: by game (the index) and by the denormalized
+    # teamId on the share itself, which catches shares whose game has already
+    # gone missing.
+    shares: set = set()
+    live: set = set()
+    for game_id in games:
+        for share in share_storage.list_game_shares(game_id):
+            shares.add(share["id"])
+            if share_storage.is_share_valid(share):
+                live.add(game_id)
+    for share in share_storage.list_all_shares():
+        if share.get("teamId") == team_id:
+            shares.add(share["id"])
+
+    return {
+        "games": games,
+        "shares": shares,
+        "gamesWithLiveLinks": live,
+        "invites": {invite["id"] for invite in invite_storage.list_team_invites(team_id)},
+        "memberships": {m["id"] for m in membership_storage.get_team_memberships(team_id)},
+        "events": {event["id"] for event in event_storage.list_team_events(team_id)},
+    }
+
+
+def _delete_stored_under_team(team_id: str, held: Dict[str, Any]) -> None:
+    """Delete what ``_stored_under_team`` listed, memberships aside (they go
+    last: until then a coach of the team can ask for the erase again)."""
+    for game_id in held["games"]:
+        game_storage.delete_game(game_id)
+    for share_id in sorted(held["shares"]):
+        share_storage.delete_share(share_id)
+    for invite_id in sorted(held["invites"]):
+        invite_storage.delete_invite(invite_id)
+    for event_id in sorted(held["events"]):
+        event_storage.delete_event(event_id)
+    mail_storage.delete_mail_directory(team_id)
 
 
 def _count_versions(game_id: str) -> int:
@@ -2153,41 +2308,30 @@ def erase_team(team_id: str, *, dry_run: bool = False,
     team = team_storage.get_team(team_id) if exists else {}
 
     games_by_team = _games_by_team()
-    game_ids = sorted(g for g, t in games_by_team.items() if t == team_id)
+    held = _stored_under_team(team_id, games_by_team)
+    game_ids = held["games"]
     counts["games"] = len(game_ids)
     counts["versions"] = sum(_count_versions(gid) for gid in game_ids)
 
-    # Shares are found two ways: by game (the index) and by the denormalized
-    # teamId on the share itself, which catches shares whose game has already
-    # gone missing.
     # "Shared publicly" means a currently-valid share link: anyone holding
     # one can view the game with no account. (It used to count the
     # ``listed`` flag — the landing-page listing — which has been disabled;
     # see ``config.public_listing_enabled``.)
-    share_ids = set()
-    games_with_live_links = set()
-    for game_id in game_ids:
-        for share in share_storage.list_game_shares(game_id):
-            share_ids.add(share["id"])
-            if share_storage.is_share_valid(share):
-                games_with_live_links.add(game_id)
-    for share in share_storage.list_all_shares():
-        if share.get("teamId") == team_id:
-            share_ids.add(share["id"])
+    share_ids = held["shares"]
     counts["shares"] = len(share_ids)
-    listed_public = len(games_with_live_links)
+    listed_public = len(held["gamesWithLiveLinks"])
 
-    invites = invite_storage.list_team_invites(team_id)
+    invites = held["invites"]
     counts["invites"] = len(invites)
 
-    memberships = membership_storage.get_team_memberships(team_id)
+    memberships = held["memberships"]
     counts["memberships"] = len(memberships)
 
     # Tournament events belong to exactly one team. The spec's cascade omits
     # them, but leaving them behind orphans a document whose ``teamId`` points
     # at nothing and whose roster is a list of this team's player IDs — i.e.
     # names, in a file nothing can now reach through the UI.
-    events = event_storage.list_team_events(team_id)
+    events = held["events"]
     counts["events"] = len(events)
 
     counts["teams"] = 1 if exists else 0
@@ -2271,17 +2415,36 @@ def erase_team(team_id: str, *, dry_run: bool = False,
         }
 
     # --- destructive from here -------------------------------------------
-    for game_id in game_ids:
-        game_storage.delete_game(game_id)
-    for share_id in share_ids:
-        share_storage.delete_share(share_id)
-    for invite in invites:
-        invite_storage.delete_invite(invite["id"])
-    for event in events:
-        event_storage.delete_event(event["id"])
-    mail_storage.delete_mail_directory(team_id)
+    #
+    # The order is what makes this safe to interrupt and safe to run beside
+    # other requests:
+    #
+    # 1. The ID is retired first. From then on nothing more is stored under
+    #    it (storage/tombstones.py, "A team ID that takes no writes"), so
+    #    what is found next is all there will ever be. Only when there was
+    #    something to erase: an ID nothing was ever stored under is not
+    #    retired by asking.
+    # 2. What is stored under the ID is listed again, and deleted.
+    # 3. The record, then the memberships, last: until they are gone a coach
+    #    of the team can ask for the erase again and finish one that stopped
+    #    partway (and so can whoever asked, afterwards).
+    if anything_stored:
+        tombstones.record_team_erasure(team_id, requested_by=requested_by)
+        held = _stored_under_team(team_id)
+        late_games = [g for g in held["games"] if g not in game_ids]
+        counts["versions"] += sum(_count_versions(g) for g in late_games)
+        game_ids = sorted(set(game_ids) | set(held["games"]))
+        held["games"] = game_ids
+        for kind in ("shares", "invites", "events", "memberships"):
+            held[kind] = set(held[kind]) | {
+                "shares": share_ids, "invites": invites,
+                "events": events, "memberships": memberships}[kind]
+            counts[kind] = len(held[kind])
+        counts["games"] = len(game_ids)
 
-    # Orphaned players before the memberships go, so erase_player's scan runs
+    _delete_stored_under_team(team_id, held)
+
+    # Orphaned players before the record goes, so erase_player's scan runs
     # while the data dir is otherwise settled. Their games are already gone, so
     # this reduces to deleting each record and its index rows.
     survivors = list(orphans)
@@ -2295,20 +2458,30 @@ def erase_team(team_id: str, *, dry_run: bool = False,
         if refused:
             warnings.insert(0, held_warning.format(n=len(refused)))
 
-    for membership in memberships:
-        membership_storage.delete_membership(membership["id"])
-
-    # Before the record goes, so a client reconnecting mid-cascade cannot
-    # re-POST the team and undo it. Only when there was something to erase:
-    # an ID nothing was ever stored under is not retired by asking.
-    if anything_stored:
-        tombstones.record_team_erasure(team_id, requested_by=requested_by)
-
-    if exists:
+    if team_storage.team_exists(team_id):
         team_storage.delete_team(team_id)
+
+    for membership_id in sorted(held["memberships"]):
+        membership_storage.delete_membership(membership_id)
+
+    # Once more, for what a request that was past its checks before the ID
+    # was retired stored while the rest was going. A game cannot be among
+    # it (the save asks under the lock the ID was retired under).
+    if anything_stored:
+        late = _stored_under_team(team_id, {})
+        _delete_stored_under_team(team_id, late)
+        for membership_id in sorted(late["memberships"]):
+            membership_storage.delete_membership(membership_id)
 
     index_storage.remove_team_from_index(team_id, game_ids)
 
+    return {
+        "teamId": team_id,
+        "dryRun": False,
+        "counts": counts,
+        "orphanedPlayerIds": survivors,
+        "warnings": warnings,
+    }
     return {
         "teamId": team_id,
         "dryRun": False,

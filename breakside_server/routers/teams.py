@@ -11,7 +11,7 @@ from fastapi.concurrency import run_in_threadpool
 from ._shared import (
     admit_roster_entries,
     assert_team_edit_access,
-    delete_team_and_members,
+    delete_team_if_empty,
     erase_scope,
     erase_team,
     create_membership,
@@ -35,6 +35,7 @@ from ._shared import (
     list_teams,
     may_claim_team_id,
     player_exists,
+    refuse_if_closed,
     roster_ids,
     strip_erased_from_team,
     require_team_access,
@@ -42,10 +43,13 @@ from ._shared import (
     require_team_erase_access,
     save_team,
     set_former_player_ids,
+    team_closed_error,
     team_dependants,
     team_exists,
+    TeamClosed,
     update_team,
     validate_id,
+    write_gate,
 )
 from .games import _enrich_game_with_activity
 
@@ -307,30 +311,40 @@ async def create_team(
                 ),
             )
 
-    # If ID was provided and already exists, this is an update/sync
-    if provided_id and team_exists(provided_id):
-        assert_team_edit_access(user, provided_id)
-        admitted = _admit_roster(user, provided_id, team_data)
-        update_team(provided_id, team_data)
-        _roster_written(provided_id, team_data, admitted)
-        return _team_answer("updated", provided_id, admitted)
-
-    # Create new team
-    admitted = _admit_roster(user, None, team_data)
-    team_id = save_team(team_data, provided_id)
-
-    # Make the creator a Coach
+    # The ID was looked at above, before the await. An erase of what was left
+    # under it can have run to its end since, so it is asked again, with the
+    # lock held that an ID is closed under: the answer then holds until the
+    # record and the creator's membership are both written.
     try:
-        create_membership(
-            team_id=team_id,
-            user_id=user["id"],
-            role="coach",
-            invited_by=None  # Creator, not invited
-        )
-    except ValueError:
-        pass  # Membership already exists (shouldn't happen for new teams)
+        with write_gate():
+            refuse_if_closed(provided_id)
 
-    return _team_answer("created", team_id, admitted)
+            # If ID was provided and already exists, this is an update/sync
+            if provided_id and team_exists(provided_id):
+                assert_team_edit_access(user, provided_id)
+                admitted = _admit_roster(user, provided_id, team_data)
+                update_team(provided_id, team_data)
+                _roster_written(provided_id, team_data, admitted)
+                return _team_answer("updated", provided_id, admitted)
+
+            # Create new team
+            admitted = _admit_roster(user, None, team_data)
+            team_id = save_team(team_data, provided_id)
+
+            # Make the creator a Coach
+            try:
+                create_membership(
+                    team_id=team_id,
+                    user_id=user["id"],
+                    role="coach",
+                    invited_by=None  # Creator, not invited
+                )
+            except ValueError:
+                pass  # Membership already exists (shouldn't happen for new teams)
+
+            return _team_answer("created", team_id, admitted)
+    except TeamClosed as closed:
+        raise team_closed_error(closed)
 
 
 @router.get("/api/teams")
@@ -386,10 +400,19 @@ async def update_team_endpoint(
 
     _checked_roster(team_data)
     strip_erased_from_team(team_data, team_id)
-    admitted = _admit_roster(user, team_id, team_data)
-    update_team(team_id, team_data)
-    _roster_written(team_id, team_data, admitted)
-    return _team_answer("updated", team_id, admitted)
+    try:
+        # As for a create: the write happens only if the ID still takes
+        # writes at that moment, and the record is still there.
+        with write_gate():
+            refuse_if_closed(team_id)
+            admitted = _admit_roster(user, team_id, team_data)
+            update_team(team_id, team_data)
+            _roster_written(team_id, team_data, admitted)
+            return _team_answer("updated", team_id, admitted)
+    except TeamClosed as closed:
+        raise team_closed_error(closed)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Team {team_id} not found")
 
 
 @router.delete("/api/teams/{team_id}")
@@ -412,8 +435,10 @@ async def delete_team_endpoint(team_id: str, user: dict = Depends(require_team_c
     if not team_exists(team_id):
         raise HTTPException(status_code=404, detail=f"Team {team_id} not found")
 
-    left = await run_in_threadpool(team_dependants, team_id)
-    if left["games"] or left["events"] or left["shares"] or left["mail"]:
+    # One step: the team takes no writes from the look at what it has until
+    # it is gone, so a game that syncs in between is not left with no team.
+    left = await run_in_threadpool(delete_team_if_empty, team_id)
+    if left is not None:
         raise HTTPException(
             status_code=409,
             detail=(
@@ -423,7 +448,6 @@ async def delete_team_endpoint(team_id: str, user: dict = Depends(require_team_c
             ),
         )
 
-    delete_team_and_members(team_id)
     return {"status": "deleted", "team_id": team_id}
 
 

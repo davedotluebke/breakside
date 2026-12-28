@@ -42,6 +42,12 @@ _store = JsonEntityStore(
 )
 
 
+def team_lock(team_id: str):
+    """The lock an update of this team's file holds from its read to its
+    write. For anything else that reads the file and writes it back."""
+    return entity_lock(f"{_store.key}:{team_id}")
+
+
 def generate_team_id(name: str) -> str:
     """
     Generate a short, human-readable team ID.

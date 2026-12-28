@@ -51,6 +51,12 @@ _store = JsonEntityStore(
 )
 
 
+def event_lock(event_id: str):
+    """The lock every read-and-write-back of this event's file holds
+    (``update_event``, ``add_game_to_event``, ``remove_game_from_event``)."""
+    return entity_lock(f"{_store.key}:{event_id}")
+
+
 def generate_event_id(name: str) -> str:
     """
     Generate a short, human-readable event ID.

@@ -317,8 +317,16 @@ def team_has_mail(team_id: str) -> bool:
 
 def delete_mail_directory(team_id: str) -> bool:
     """Remove everything mail-related for a team (team erasure). Returns
-    whether anything existed."""
-    with entity_lock(f"mail:{team_id}"):
+    whether anything existed.
+
+    A team's folder is made by ``create_mail_directory`` and by nothing
+    else. The log, the delivery records and the held mail are written only
+    while it is there, each under a lock this takes too, so a message being
+    relayed at this moment, or a delivery report that comes in days later,
+    is written before the folder goes (and goes with it) or not at all.
+    """
+    with entity_lock(f"mail:{team_id}"), entity_lock(f"mail-log:{team_id}"), \
+            entity_lock(f"mail-delivery:{team_id}"), entity_lock(f"mail-held:{team_id}"):
         existed = _team_dir(team_id).exists()
         with _slugs.update() as index:
             previous = index["byTeam"].pop(team_id, None)
@@ -327,6 +335,8 @@ def delete_mail_directory(team_id: str) -> bool:
             _sync_event_locals(index, team_id, previous or "", [])
         if existed:
             _rmtree(_team_dir(team_id))
+        for provider_id in [p for p, team in _send_teams.items() if team == team_id]:
+            _send_teams.pop(provider_id, None)
         return existed
 
 
@@ -335,7 +345,7 @@ def _rmtree(path: Path) -> None:
         if child.is_dir():
             child.rmdir()
         else:
-            child.unlink()
+            child.unlink(missing_ok=True)
     path.rmdir()
 
 
@@ -1108,13 +1118,20 @@ def attach_bounces(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 # ==========================================================================
 
 def append_mail_log(team_id: str, entry: Dict[str, Any]) -> Dict[str, Any]:
-    """Append one line to this month's log. Adds ``id`` and ``at``."""
+    """Append one line to this month's log. Adds ``id`` and ``at``.
+
+    A team with no mail folder (it has no email lists, or was erased while
+    the message was on its way) keeps no log: the entry is returned and
+    nothing is written (``delete_mail_directory``).
+    """
     record = {"id": _new_id("ml"), "at": _now()}
     record.update(entry)
     log_dir = _log_dir(team_id)
-    log_dir.mkdir(parents=True, exist_ok=True)
     path = log_dir / f"{record['at'][:7]}.jsonl"
     with entity_lock(f"mail-log:{team_id}"):
+        if not _team_dir(team_id).is_dir():
+            return record
+        log_dir.mkdir(exist_ok=True)
         with open(path, "a") as f:
             f.write(json.dumps(record) + "\n")
     return record
@@ -1223,15 +1240,34 @@ def _remember_send(provider_id: str, team_id: str) -> None:
     _send_teams[provider_id] = team_id
 
 
-def _append_delivery(team_id: str, record: Dict[str, Any]) -> Dict[str, Any]:
+def _append_delivery(team_id: str, record: Dict[str, Any], *,
+                     only_if=None) -> Optional[Dict[str, Any]]:
+    """Add one line to this month's delivery file. Returns the line, or None
+    when nothing was written: the team has no mail folder (as for the log,
+    ``append_mail_log``), or ``only_if``, asked under the lock a scrub of
+    these files holds, said no."""
     record = {"at": _now(), **record}
     directory = _delivery_dir(team_id)
-    directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{record['at'][:7]}.jsonl"
     with entity_lock(f"mail-delivery:{team_id}"):
+        if not _team_dir(team_id).is_dir():
+            return None
+        if only_if is not None and not only_if():
+            return None
+        directory.mkdir(exist_ok=True)
         with open(path, "a") as f:
             f.write(json.dumps(record) + "\n")
     return record
+
+
+def _sent_to(team_id: str, provider_id: str, email: str) -> bool:
+    """Whether this send is on record as having gone to this address. An
+    address erased since is no longer among its recipients
+    (``scrub_mail_delivery``)."""
+    return any(
+        record.get("event") == "sent" and record.get("providerId") == provider_id
+        and email in (record.get("to") or [])
+        for record in _read_delivery(team_id))
 
 
 def _read_delivery(team_id: str) -> List[Dict[str, Any]]:
@@ -1270,7 +1306,9 @@ def record_mail_sends(team_id: str, batches: Iterable[Dict[str, Any]], *,
         to = [_addresses.normalize_email(a) for a in (batch.get("recipients") or []) if a]
         if provider_id in _UNTRACKED_IDS or not to:
             continue
-        _append_delivery(team_id, {"event": "sent", "providerId": provider_id, "to": to, "lists": lists})
+        if _append_delivery(team_id, {"event": "sent", "providerId": provider_id,
+                                      "to": to, "lists": lists}) is None:
+            continue
         _remember_send(provider_id, team_id)
         recorded += 1
     if recorded:
@@ -1307,8 +1345,11 @@ def record_mail_delivery(provider_id: Optional[str], email: str, event: str, *,
 
     ``event`` is one of ``DELIVERY_EVENTS``; ``when`` is the provider's own
     timestamp, ``seconds`` how long the delivery took from the send. Returns
-    the team it was recorded under, or None when the send is not a tracked
-    one (nothing is written then).
+    the team it was recorded under, or None when nothing was written: the
+    send is not a tracked one, its team's mail is gone, or the address is
+    not (or, erased since, no longer) one of the send's recipients. Reports
+    come in for days after a send, and one must not write back an address
+    that was erased in between.
     """
     if event not in DELIVERY_EVENTS:
         raise ValueError(f"Unknown delivery event: {event}")
@@ -1323,8 +1364,10 @@ def record_mail_delivery(provider_id: Optional[str], email: str, event: str, *,
         record["detail"] = str(detail)[:300]
     if seconds is not None:
         record["seconds"] = round(float(seconds), 1)
-    _append_delivery(team_id, record)
-    return team_id
+    written = _append_delivery(
+        team_id, record,
+        only_if=lambda: _sent_to(team_id, record["providerId"], email))
+    return team_id if written is not None else None
 
 
 def _delivery_index(records: Iterable[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
@@ -1479,14 +1522,21 @@ def scrub_mail_delivery(team_id: str, emails: Iterable[str], *, dry_run: bool = 
 
 def add_mail_quarantine(team_id: str, item: Dict[str, Any], raw: bytes) -> Dict[str, Any]:
     """Hold a message. ``item`` is the metadata (list, from, subject, reason…);
-    ``raw`` the full MIME. Returns the stored metadata with id/at."""
+    ``raw`` the full MIME. Returns the stored metadata with id/at.
+
+    Nothing is held for a team with no mail folder (``append_mail_log``):
+    the metadata is returned and nothing is written.
+    """
     qdir = _quarantine_dir(team_id)
-    qdir.mkdir(parents=True, exist_ok=True)
     record = {"id": _new_id("mq"), "at": _now(), "size": len(raw)}
     record.update(item)
-    with open(qdir / f"{record['id']}.eml", "wb") as f:
-        f.write(raw)
-    atomic_write_json(qdir / f"{record['id']}.json", record)
+    with entity_lock(f"mail-held:{team_id}"):
+        if not _team_dir(team_id).is_dir():
+            return record
+        qdir.mkdir(exist_ok=True)
+        with open(qdir / f"{record['id']}.eml", "wb") as f:
+            f.write(raw)
+        atomic_write_json(qdir / f"{record['id']}.json", record)
     return record
 
 

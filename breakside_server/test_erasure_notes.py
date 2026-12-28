@@ -14,6 +14,8 @@ Run: pytest breakside_server/test_erasure_notes.py
 import copy
 import json
 import logging
+import os
+import time
 from pathlib import Path
 
 import pytest
@@ -628,7 +630,30 @@ class TestSeveralPlayersAtOnce:
             for path in (Path(world["root"]) / "games" / game_id).rglob("*.json")
         ]
         assert len(documents) > len(OTHER_GAMES)
+        # Stored a while ago, as another team's games are. (What is stored
+        # while an erasure runs is looked at again: test_erase_interleaving.)
+        an_hour_ago = time.time() - 3600
+        for game_id in OTHER_GAMES:
+            game_dir = Path(world["root"]) / "games" / game_id
+            for path in [*documents, game_dir, game_dir / "versions"]:
+                if game_id in str(path):
+                    os.utime(path, (an_hour_ago, an_hour_ago))
 
+        reads = self._count_reads(monkeypatch)
+        opened = self._count_opened(monkeypatch)
+        dated = self._count_dated(monkeypatch)
+        result = self._erase_team_c_with_its_players()
+
+        assert result["counts"]["players"] == 3
+        assert set(reads) == {str(path) for path in documents}, "each was looked at"
+        assert set(reads.values()) == {1}, "and only once"
+        # ...nor is any of them opened to see whose game it is, or any backup
+        # asked when it was written, player after player.
+        assert opened == {}
+        assert dated == {}
+
+    def _count_reads(self, monkeypatch):
+        """How often each of the other team's documents is read whole."""
         reads = {}
         real_read_bytes = Path.read_bytes
 
@@ -638,11 +663,63 @@ class TestSeveralPlayersAtOnce:
             return real_read_bytes(path)
 
         monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
-        result = self._erase_team_c_with_its_players()
+        return reads
+
+    def _count_dated(self, monkeypatch):
+        """How often each of their backups is asked for its date."""
+        dated = {}
+        real_stat = Path.stat
+
+        def counting_stat(path, **kwargs):
+            if path.parent.name == "versions" and any(g in str(path) for g in OTHER_GAMES):
+                dated[str(path)] = dated.get(str(path), 0) + 1
+            return real_stat(path, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", counting_stat)
+        return dated
+
+    def _count_opened(self, monkeypatch):
+        """How often the search for a player opens and parses each of them."""
+        from storage import erasure
+        opened = {}
+        real_load = erasure._load_json
+
+        def counting_load(path):
+            if any(game_id in str(path) for game_id in OTHER_GAMES):
+                opened[str(path)] = opened.get(str(path), 0) + 1
+            return real_load(path)
+
+        monkeypatch.setattr(erasure, "_load_json", counting_load)
+        return opened
+
+    def test_a_game_synced_a_moment_ago_does_not_have_its_old_backups_read_again(
+        self, world, monkeypatch
+    ):
+        """One of the coach's other games is in use while the players are
+        erased. What was just stored is looked at again for each player; the
+        backups from before are not."""
+        from storage import game_storage, membership_storage
+
+        membership_storage.create_membership(OTHER_TEAM, COACH["id"], "coach")
+        game_id = OTHER_GAMES[0]
+        game_dir = Path(world["root"]) / "games" / game_id
+        for _ in range(3):
+            game_storage.save_game_version(game_id, other_teams_game(game_id))
+        old = sorted(game_dir.rglob("*.json"))
+        an_hour_ago = time.time() - 3600
+        for path in old:
+            os.utime(path, (an_hour_ago, an_hour_ago))
+        old_backups = [path for path in old if path.parent.name == "versions"]
+        game_storage.save_game_version(game_id, other_teams_game(game_id))
+        fresh = [path for path in game_dir.rglob("*.json") if path not in old_backups]
+        assert len(old_backups) == 3 and len(fresh) == 2
+
+        reads = self._count_reads(monkeypatch)
+        result = self._erase_team_c_with_its_players(coach_of=(TEAM, OTHER_TEAM))
 
         assert result["counts"]["players"] == 3
-        assert set(reads) == {str(path) for path in documents}, "each was looked at"
-        assert set(reads.values()) == {1}, "and only once"
+        assert {reads[str(path)] for path in old_backups} == {1}
+        assert {reads[str(path)] for path in fresh} == {1 + 3}
 
     def test_a_game_that_does_mention_one_of_them_is_still_rewritten(self, world):
         """The coach also coaches Team D, where Alice once played: her name

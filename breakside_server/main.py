@@ -23,6 +23,8 @@ try:
     from auth.jwt_validation import assert_auth_configured, start_loading_signing_keys
     from auth import signing_keys
     from storage.file_utils import assert_data_dir_writable
+    from storage.tombstones import TeamClosed
+    from auth.dependencies import team_closed_error
     from narration import router as narration_router
     from narration_lineup import router as narration_lineup_router
     from narration_squads import router as narration_squads_router
@@ -36,6 +38,8 @@ except ImportError:
     )
     from breakside_server.auth import signing_keys
     from breakside_server.storage.file_utils import assert_data_dir_writable
+    from breakside_server.storage.tombstones import TeamClosed
+    from breakside_server.auth.dependencies import team_closed_error
     from breakside_server.narration import router as narration_router
     from breakside_server.narration_lineup import router as narration_lineup_router
     from breakside_server.narration_squads import router as narration_squads_router
@@ -180,6 +184,15 @@ def _cors_headers_for_error(request: Request, allowed_origins=None) -> dict:
         headers["Access-Control-Allow-Origin"] = origin
         headers["Vary"] = "Origin"
     return headers
+
+
+@app.exception_handler(TeamClosed)
+async def team_closed_handler(request: Request, exc: TeamClosed):
+    """A write under a team ID that takes none (erased, or being deleted)
+    is a 410 or a 409 from whichever route reached storage with it. The
+    routes that expect it answer it themselves; this is for the rest."""
+    error = team_closed_error(exc)
+    return JSONResponse(status_code=error.status_code, content={"detail": error.detail})
 
 
 @app.exception_handler(Exception)

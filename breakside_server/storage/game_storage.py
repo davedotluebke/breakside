@@ -8,9 +8,10 @@ import subprocess
 import threading
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 import shutil
 
+from . import tombstones
 from ._config import config
 from .file_utils import atomic_write_json
 from .game_conflict import play_token, resolve_divergence
@@ -35,8 +36,11 @@ MAX_CONFLICT_BACKUPS = int(os.getenv("BREAKSIDE_MAX_CONFLICT_BACKUPS", "100"))
 
 
 # Serializes the read-merge-write of current.json so two coaches syncing at
-# the same instant can't interleave and lose each other's edits.
-_SAVE_LOCK = threading.Lock()
+# the same instant can't interleave and lose each other's edits. It is the
+# same lock a team ID is closed under (storage/tombstones.py, "A team ID that
+# takes no writes"), so a save and the closing of its team never overlap: the
+# save is over before the ID is closed, or it is refused.
+_SAVE_LOCK = tombstones.write_gate()
 
 
 def _safe_game_dir(game_id: str) -> Path:
@@ -211,7 +215,8 @@ def save_game_version(game_id: str, game_data: dict,
                       authoritative_game_data: bool = True,
                       merge_pending_lines: bool = True,
                       base_play: Optional[str] = None,
-                      outcome: Optional[dict] = None) -> str:
+                      outcome: Optional[dict] = None,
+                      guard: Optional[Callable[[dict, Optional[dict]], None]] = None) -> str:
     """
     Save game with versioning.
 
@@ -256,6 +261,13 @@ def save_game_version(game_id: str, game_data: dict,
             (False = write game_data verbatim; implies authoritative)
         base_play: The writer's base play token (None: an old client; no
             divergence check)
+        guard: Called as ``guard(game_data, existing)`` with the save lock
+            held, after the stored copy is read and before anything is
+            derived from either or written. What a caller decided before it
+            got here (may this user write to this team; who has been erased)
+            can have changed by now, and this is where it asks again: the
+            guard may change either document in place, or raise, and then
+            nothing is written. ``existing`` is None for a new game.
         outcome: If given, filled in place with what the save did:
             ``play`` (the stored play token, set only when the writer's
             play was stored, so a client may adopt it as its base),
@@ -268,18 +280,13 @@ def save_game_version(game_id: str, game_data: dict,
         backup write failed (unwritable versions dir), the path's file does
         not exist but the save of current.json still succeeded — see
         _write_game_version.
+
+    Raises:
+        tombstones.TeamClosed: The game's team has been erased, or is being
+            deleted. Nothing is written, not even the game's directory.
     """
     game_dir = _safe_game_dir(game_id)
-    game_dir.mkdir(parents=True, exist_ok=True)
     versions_dir = game_dir / "versions"
-    try:
-        versions_dir.mkdir(exist_ok=True)
-    except OSError:
-        # Unwritable game dir (e.g. root-owned). Don't fail the sync here:
-        # the version-backup write below degrades gracefully, and if the
-        # game dir truly can't be written the current.json write will raise
-        # the real error.
-        pass
     current_file = game_dir / "current.json"
 
     with _SAVE_LOCK:
@@ -290,6 +297,24 @@ def save_game_version(game_id: str, game_data: dict,
                     existing = json.load(f)
             except (json.JSONDecodeError, OSError):
                 existing = None
+
+        if guard is not None:
+            guard(game_data, existing)
+        # Asked here and not by the caller: the answer has to hold until the
+        # write below is done, and it does only under this lock.
+        for document in (existing, game_data):
+            if isinstance(document, dict):
+                tombstones.refuse_if_closed(document.get("teamId"))
+
+        game_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            versions_dir.mkdir(exist_ok=True)
+        except OSError:
+            # Unwritable game dir (e.g. root-owned). Don't fail the sync here:
+            # the version-backup write below degrades gracefully, and if the
+            # game dir truly can't be written the current.json write will raise
+            # the real error.
+            pass
 
         decision = None
         if existing is not None and merge_pending_lines and authoritative_game_data:
@@ -535,10 +560,12 @@ def _write_game_version(game_dir: Path, versions_dir: Path, current_file: Path,
                 check=False,
                 capture_output=True
             )
-    
-    # Update the index
+
+    # Update the index. Still under the save lock (_write_game_version is
+    # called with it held): an erasure that begins after this save must find
+    # the index as this save left it, not have it written over afterwards.
     update_index_for_game(game_id, game_data)
-    
+
     return str(version_file)
 
 
@@ -640,6 +667,7 @@ def update_game_metadata(game_id: str, updates: dict) -> dict:
 
     Raises:
         FileNotFoundError: If game doesn't exist
+        tombstones.TeamClosed: as ``save_game_version``; nothing is written.
     """
     current_file = _safe_game_dir(game_id) / "current.json"
     if not current_file.exists():
@@ -649,18 +677,28 @@ def update_game_metadata(game_id: str, updates: dict) -> dict:
     # and write atomically so a concurrent sync can't be clobbered or read a
     # torn file.
     with _SAVE_LOCK:
-        with open(current_file, 'r') as f:
-            game_data = json.load(f)
+        game_data = _stored_for_change(current_file)
 
         game_data.update(updates)
 
         atomic_write_json(current_file, game_data)
+        update_index_for_game(game_id, game_data)
 
-    update_index_for_game(game_id, game_data)
     return game_data
 
 
-def update_squad_definition(game_id: str, updates: dict) -> dict:
+def _stored_for_change(current_file: Path) -> dict:
+    """The stored game, for a change made to it in place. Called with the
+    save lock held, where the answer to "does this game's team still take
+    writes" holds until the change is written (``save_game_version``)."""
+    with open(current_file, 'r') as f:
+        game_data = json.load(f)
+    tombstones.refuse_if_closed(game_data.get("teamId"))
+    return game_data
+
+
+def update_squad_definition(game_id: str, updates: dict, *,
+                            guard: Optional[Callable[[dict, dict], None]] = None) -> dict:
     """
     Replace the squad definition of an intrasquad scrimmage half: any of
     rosterSnapshot (the squad), team / opponent (the squad names) and
@@ -676,6 +714,10 @@ def update_squad_definition(game_id: str, updates: dict) -> dict:
     Args:
         game_id: Unique game identifier
         updates: Fields to replace, already validated by the caller
+        guard: Called as ``guard(updates, stored_game)`` with the save lock
+            held, before anything is written: as for ``save_game_version``,
+            the place to take out of ``updates`` whoever has been erased by
+            now. It may change ``updates`` in place, or raise.
 
     Returns:
         The stored squad definition: rosterSnapshot, team, opponent,
@@ -683,14 +725,16 @@ def update_squad_definition(game_id: str, updates: dict) -> dict:
 
     Raises:
         FileNotFoundError: If game doesn't exist
+        tombstones.TeamClosed: as ``save_game_version``; nothing is written.
     """
     current_file = _safe_game_dir(game_id) / "current.json"
     if not current_file.exists():
         raise FileNotFoundError(f"Game {game_id} not found")
 
     with _SAVE_LOCK:
-        with open(current_file, 'r') as f:
-            game_data = json.load(f)
+        game_data = _stored_for_change(current_file)
+        if guard is not None:
+            guard(updates, game_data)
 
         snapshot = updates.get("rosterSnapshot")
         if isinstance(snapshot, dict):
@@ -702,8 +746,8 @@ def update_squad_definition(game_id: str, updates: dict) -> dict:
 
         game_data.update(updates)
         atomic_write_json(current_file, game_data)
+        update_index_for_game(game_id, game_data)
 
-    update_index_for_game(game_id, game_data)
     return {key: game_data.get(key) for key in ("rosterSnapshot",) + _SQUAD_NAME_KEYS}
 
 
@@ -728,20 +772,20 @@ def end_game(game_id: str, game_end_timestamp: str) -> str:
 
     Raises:
         FileNotFoundError: If game doesn't exist
+        tombstones.TeamClosed: as ``save_game_version``; nothing is written.
     """
     current_file = _safe_game_dir(game_id) / "current.json"
     if not current_file.exists():
         raise FileNotFoundError(f"Game {game_id} not found")
 
     with _SAVE_LOCK:
-        with open(current_file, 'r') as f:
-            game_data = json.load(f)
+        game_data = _stored_for_change(current_file)
 
         if not game_data.get("gameEndTimestamp"):
             game_data["gameEndTimestamp"] = game_end_timestamp
             atomic_write_json(current_file, game_data)
+        update_index_for_game(game_id, game_data)
 
-    update_index_for_game(game_id, game_data)
     return game_data["gameEndTimestamp"]
 
 

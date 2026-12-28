@@ -187,6 +187,7 @@ from .erasure import (
     TOMBSTONE_PREFIX,
     TOMBSTONE_RE,
     delete_team_and_members,
+    delete_team_if_empty,
     erase_player,
     erase_team,
     mint_tombstone_id,
@@ -197,8 +198,12 @@ from .erasure import (
 )
 
 from .tombstones import (
+    TeamClosed,
     is_player_erased,
+    is_team_closed,
     is_team_erased,
+    refuse_if_closed,
+    write_gate,
 )
 from .tombstones import clear_player as clear_erased_player
 from .tombstones import clear_team as clear_erased_team
@@ -287,6 +292,11 @@ __all__ = [
     "TOMBSTONE_PREFIX",
     "TOMBSTONE_RE",
     "delete_team_and_members",
+    "delete_team_if_empty",
+    "TeamClosed",
+    "is_team_closed",
+    "refuse_if_closed",
+    "write_gate",
     "erase_player",
     "erase_team",
     "mint_tombstone_id",

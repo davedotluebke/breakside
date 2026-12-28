@@ -569,9 +569,12 @@ def remove_team_from_index(team_id: str, game_ids: List[str]) -> bool:
     """Drop an erased team and its games from every index bucket.
 
     ``game_ids`` are the games deleted with the team; their ``gameRoster`` rows
-    and their appearances in ``playerGames`` go too. Players themselves are not
-    removed — one may still be on another team — they simply lose this team and
-    these games.
+    and their appearances in ``playerGames`` go too, and so do those of every
+    game the index itself lists under the team: an erase that stopped partway
+    and is asked for again no longer finds the games it deleted the first
+    time, and their rows are still here. Players themselves are not removed
+    — one may still be on another team — they simply lose this team and these
+    games.
 
     Idempotent. Returns True if the index changed.
     """
@@ -580,8 +583,10 @@ def remove_team_from_index(team_id: str, game_ids: List[str]) -> bool:
         index = _load_index()
         changed = False
 
-        if index.setdefault("teamGames", {}).pop(team_id, None) is not None:
+        listed = index.setdefault("teamGames", {}).pop(team_id, None)
+        if listed is not None:
             changed = True
+            doomed.update(g for g in id_list(listed))
 
         game_roster = index.setdefault("gameRoster", {})
         for game_id in list(game_roster):

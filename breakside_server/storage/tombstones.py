@@ -81,6 +81,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional, Tuple
@@ -262,11 +263,16 @@ def record_player_erasure(player_id: str, tombstone_id: str,
     Idempotent, and a repeat only ever adds: the first tombstone's date and
     requester are kept and the teams are merged, so finishing an interrupted
     erasure cannot narrow what the first attempt recorded.
+
+    Taken under ``write_gate()``, which a game save holds from reading the
+    stored game to writing the new one. So every save is wholly before this
+    (and what it wrote is on disk for the erasure to find) or wholly after
+    it (and is cleaned as it is stored).
     """
     teams = sorted({t for t in team_ids if isinstance(t, str) and t})
     display_names = {n for n in (player_name, player_nickname, *names)
                      if recordable_name(n)}
-    with entity_lock(_LOCK_KEY):
+    with _GATE, entity_lock(_LOCK_KEY):
         data = _load_for_update()
         key = _digest(data, "player", player_id)
         previous = data["players"].get(key)
@@ -294,8 +300,12 @@ def record_player_erasure(player_id: str, tombstone_id: str,
 
 
 def record_team_erasure(team_id: str, requested_by: Optional[str] = None) -> None:
-    """Remember that ``team_id`` was erased. Idempotent."""
-    with entity_lock(_LOCK_KEY):
+    """Remember that ``team_id`` was erased. Idempotent.
+
+    Taken under ``write_gate()``: from the moment this returns nothing more
+    is stored under the ID (see "A team ID that takes no writes", below).
+    """
+    with _GATE, entity_lock(_LOCK_KEY):
         data = _load_for_update()
         key = _digest(data, "team", team_id)
         previous = data["teams"].get(key)
@@ -327,6 +337,80 @@ def is_player_erased(player_id: str) -> bool:
 def is_team_erased(team_id: str) -> bool:
     data = _load()
     return _digest(data, "team", team_id) in data["teams"]
+
+
+# ==========================================================================
+# A team ID that takes no writes
+# ==========================================================================
+#
+# An erase or a delete of a team does not have the server to itself: a game
+# syncs, a coach saves the roster. Whatever is stored under the ID after the
+# erase has looked would be left there with no team. So the ID is closed
+# first, and what stores under a team ID asks at the moment it writes:
+#
+# - erased: on the list above, for good. ``erase_team`` puts it there before
+#   it deletes anything.
+# - being deleted: only for as long as ``delete_team_if_empty`` is at work,
+#   and only in this process (there is one). A delete that finds the team has
+#   content after all opens it again.
+#
+# Closing and the writes that ask are serialised by ``write_gate()``. A
+# writer holds it from the question to the end of its write, and whoever
+# closes an ID holds it while closing. So a write either finished before the
+# ID was closed, and whoever closed it then finds what was written, or it
+# starts afterwards and is refused. Nothing is held for long: the erase and
+# the delete do their own work outside it.
+
+_GATE = threading.RLock()
+# Team ID -> how many deletes of it are at work.
+_being_deleted: Dict[str, int] = {}
+
+
+class TeamClosed(Exception):
+    """A write under a team ID that takes none: erased, or being deleted."""
+
+    def __init__(self, team_id: str, erased: bool):
+        self.team_id = team_id
+        self.erased = erased
+        super().__init__(
+            f"team {team_id!r} " + ("was erased" if erased else "is being deleted"))
+
+
+def write_gate() -> "threading.RLock":
+    """The lock described above. Re-entrant; take it before any other."""
+    return _GATE
+
+
+def is_team_closed(team_id: Any) -> bool:
+    if not isinstance(team_id, str) or not team_id:
+        return False
+    return team_id in _being_deleted or is_team_erased(team_id)
+
+
+def refuse_if_closed(team_id: Any) -> None:
+    """Raise ``TeamClosed`` if nothing may be stored under ``team_id`` now.
+    For the answer to hold until the write is done, call it with
+    ``write_gate()`` held."""
+    if not isinstance(team_id, str) or not team_id:
+        return
+    if team_id in _being_deleted:
+        raise TeamClosed(team_id, erased=False)
+    if is_team_erased(team_id):
+        raise TeamClosed(team_id, erased=True)
+
+
+def close_team_for_delete(team_id: str) -> None:
+    with _GATE:
+        _being_deleted[team_id] = _being_deleted.get(team_id, 0) + 1
+
+
+def reopen_team(team_id: str) -> None:
+    with _GATE:
+        left = _being_deleted.get(team_id, 0) - 1
+        if left > 0:
+            _being_deleted[team_id] = left
+        else:
+            _being_deleted.pop(team_id, None)
 
 
 def team_erasure_requested_by(team_id: str, user_id: Optional[str]) -> bool:

@@ -33,12 +33,15 @@ from ._shared import (
     list_all_games,
     list_game_versions,
     play_token,
+    recheck_game_recorder,
     remove_game_from_event,
     require_game_sync_recorder,
     require_game_team_access,
     require_game_team_coach,
     save_game_version,
     scrub_erased_from_game,
+    team_closed_error,
+    TeamClosed,
     update_game_metadata,
     update_squad_definition,
     validate_id,
@@ -83,42 +86,6 @@ async def sync_game(
     # it. Current clients strip it; this is for any that don't.
     game_data.pop("basePlay", None)
 
-    # Erasure guard. This body is a whole game document from a client that may
-    # not have synced since a player was erased — its event log and roster
-    # snapshot would otherwise reinstate the name, and since every sync writes
-    # a version backup, into a brand-new permanent file as well. Scrub before
-    # storing rather than rejecting: the rest of the sync is legitimate play
-    # data, and refusing it would lose a live game's points.
-    # Only erasures that reached this game's team apply. The team is the one
-    # the body names, which is the team the document is stored under (the
-    # dependency has checked it against the stored game's). A body that names
-    # none is judged by the stored game's; that read is kept off the ordinary
-    # path, where a third parse of the game per sync would buy nothing.
-    guard_team_id = game_data.get("teamId")
-    if not (isinstance(guard_team_id, str) and guard_team_id) and game_exists(game_id):
-        guard_team_id = get_game_current(game_id).get("teamId")
-    scrub_erased_from_game(game_data, guard_team_id)
-
-    # If game has an eventId, add game to event's gameIds (idempotent). Only
-    # an event of the game's own team: an event's list is what its share link
-    # shows, and what the team's event screens add up.
-    event_id = game_data.get('eventId')
-    if isinstance(event_id, str) and event_id and event_exists(event_id):
-        try:
-            if get_event(event_id).get("teamId") == guard_team_id:
-                add_game_to_event(event_id, game_id)
-            else:
-                logger.warning(
-                    "Game %s names event %s, which is another team's; "
-                    "it was not added to that event", game_id, event_id,
-                )
-        except Exception:
-            # Non-fatal: log but don't fail the sync
-            logger.warning(
-                "Could not add game %s to event %s", game_id, event_id,
-                exc_info=True,
-            )
-
     # Determine whether this writer owns the game's play data. The Active
     # Coach owns points/scores/events; a Line Coach (or any other coach)
     # syncing while someone else holds the Active Coach role may only
@@ -133,16 +100,75 @@ async def sync_game(
     except Exception:
         authoritative = True
 
+    stored: Dict[str, Any] = {}
+
+    def at_the_write(incoming: Dict[str, Any], existing: Optional[Dict[str, Any]]) -> None:
+        """Runs with the save lock held, just before the game is written
+        (``save_game_version``'s ``guard``). What was settled when the
+        request came in is settled again here, because only here does the
+        answer still hold when the write happens."""
+        stored_team_id = existing.get("teamId") if isinstance(existing, dict) else None
+        claimed = incoming.get("teamId")
+        if not (isinstance(claimed, str) and claimed) and stored_team_id:
+            # A stored game keeps its team, whatever a later sync leaves out.
+            incoming["teamId"] = stored_team_id
+        team_id = incoming.get("teamId")
+        stored["team"] = team_id
+
+        # May this caller still record for the team? It can have been
+        # deleted since the dependency looked, and their membership with it.
+        recheck_game_recorder(user, stored_team_id or team_id)
+
+        # Erasure guard. This body is a whole game document from a client
+        # that may not have synced since a player was erased — its event log
+        # and roster snapshot would otherwise reinstate the name, and since
+        # every sync writes a version backup, into a brand-new permanent file
+        # as well. Scrub before storing rather than rejecting: the rest of
+        # the sync is legitimate play data, and refusing it would lose a live
+        # game's points. Only erasures that reached this game's team apply.
+        # The stored copy is scrubbed too: an erasure that began a moment ago
+        # may not have reached this game yet, and what is written next is
+        # made from both.
+        scrub_erased_from_game(incoming, team_id)
+        if isinstance(existing, dict):
+            scrub_erased_from_game(existing, team_id)
+
     # Save with versioning. Run off the event loop: the storage write does
     # fsync'd file I/O (and optional blocking git subprocess calls) that would
     # otherwise stall the whole single-worker server during every sync.
     outcome: Dict[str, Any] = {}
-    version_file = await run_in_threadpool(
-        save_game_version, game_id, game_data,
-        authoritative_game_data=authoritative,
-        base_play=x_base_play or None,
-        outcome=outcome,
-    )
+    try:
+        version_file = await run_in_threadpool(
+            save_game_version, game_id, game_data,
+            authoritative_game_data=authoritative,
+            base_play=x_base_play or None,
+            outcome=outcome,
+            guard=at_the_write,
+        )
+    except TeamClosed as closed:
+        raise team_closed_error(closed)
+
+    # If game has an eventId, add game to event's gameIds (idempotent). Only
+    # an event of the game's own team: an event's list is what its share link
+    # shows, and what the team's event screens add up. After the save, so
+    # that a game that was refused is on no event's list.
+    event_id = game_data.get('eventId')
+    if isinstance(event_id, str) and event_id and event_exists(event_id):
+        try:
+            if get_event(event_id).get("teamId") == stored.get("team"):
+                add_game_to_event(event_id, game_id)
+            else:
+                logger.warning(
+                    "Game %s names event %s, which is another team's; "
+                    "it was not added to that event", game_id, event_id,
+                )
+        except Exception:
+            # Non-fatal: log but don't fail the sync
+            logger.warning(
+                "Could not add game %s to event %s", game_id, event_id,
+                exc_info=True,
+            )
+
     version_timestamp = Path(version_file).stem
 
     return {
@@ -272,7 +298,10 @@ async def patch_game_phase(
     phase = body.get("phase")
     if phase is not None and not isinstance(phase, str):
         raise HTTPException(status_code=400, detail="phase must be a string or null")
-    updated = update_game_metadata(game_id, {"phase": phase})
+    try:
+        updated = update_game_metadata(game_id, {"phase": phase})
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Game {game_id} not found")
     return {"status": "updated", "game_id": game_id, "phase": updated.get("phase")}
 
 
@@ -348,10 +377,15 @@ async def patch_scrimmage_squad(
         raise HTTPException(status_code=400, detail="Nothing to update")
 
     # Erasure guard, as on /sync: a squad built from a stale roster could
-    # carry an erased player's name back into the game document.
-    scrub_erased_from_game(updates, stored_game.get("teamId"))
+    # carry an erased player's name back into the game document. Asked at
+    # the write, as there, so that an erasure cannot come in between.
+    def at_the_write(incoming: Dict[str, Any], stored_now: Dict[str, Any]) -> None:
+        scrub_erased_from_game(incoming, stored_now.get("teamId"))
 
-    stored = update_squad_definition(game_id, updates)
+    try:
+        stored = update_squad_definition(game_id, updates, guard=at_the_write)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Game {game_id} not found")
     return {"status": "updated", "game_id": game_id, **stored}
 
 
@@ -390,7 +424,10 @@ async def patch_game_end(
         except ValueError:
             raise HTTPException(status_code=400, detail="gameEndTimestamp must be an ISO timestamp")
         stamp = raw
-    stored = end_game(game_id, stamp)
+    try:
+        stored = end_game(game_id, stamp)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Game {game_id} not found")
     return {"status": "ended", "game_id": game_id, "gameEndTimestamp": stored}
 
 

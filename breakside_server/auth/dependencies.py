@@ -43,6 +43,7 @@ try:
         forget_former_player, remove_player_from_roster, team_exists,
     )
     from storage.erasure import TOMBSTONE_RE
+    from storage import tombstones
     from storage.tombstones import team_erasure_requested_by
 except ImportError:
     from breakside_server.storage.user_storage import get_user, user_exists
@@ -60,6 +61,7 @@ except ImportError:
         forget_former_player, remove_player_from_roster, team_exists,
     )
     from breakside_server.storage.erasure import TOMBSTONE_RE
+    from breakside_server.storage import tombstones
     from breakside_server.storage.tombstones import team_erasure_requested_by
 
 
@@ -122,14 +124,55 @@ COACH_ONLY_DETAIL = "Coach access required for this team"
 RECORDER_DETAIL = "Coach or stat keeper access required for this team"
 
 
+TEAM_ERASED_DETAIL = "This team was permanently erased."
+TEAM_BEING_DELETED_DETAIL = "This team is being deleted. Try again in a moment."
+
+
+def team_closed_error(closed: "tombstones.TeamClosed") -> HTTPException:
+    """The answer to a write under a team ID that takes none."""
+    if closed.erased:
+        return HTTPException(status_code=status.HTTP_410_GONE, detail=TEAM_ERASED_DETAIL)
+    return HTTPException(status_code=status.HTTP_409_CONFLICT,
+                         detail=TEAM_BEING_DELETED_DETAIL)
+
+
+def refuse_closed_team(team_id: Any) -> None:
+    """Raise 410 when ``team_id`` has been erased or its erase is under way
+    (409 while a delete of it is at work).
+
+    For a caller who has just been found to hold the role a write needs, and
+    for nobody else: what everyone else is told about an ID does not change
+    with its state. From the moment an erase begins nothing more is to be
+    stored under the team's ID, and its coaches still pass every role check
+    until the erase deletes their memberships, which it does last. The erase
+    routes do not ask this; they are how an erase that stopped partway is
+    finished.
+    """
+    try:
+        tombstones.refuse_if_closed(team_id)
+    except tombstones.TeamClosed as closed:
+        raise team_closed_error(closed)
+
+
 def _assert_role(user_id: str, team_id: str, allowed: frozenset, detail: str) -> None:
     """Raise 403 unless ``user_id`` is an admin or holds one of ``allowed`` on
-    ``team_id``."""
-    if is_admin(user_id):
+    ``team_id``; then 410 if the team takes no writes (``refuse_closed_team``).
+    Every caller is a write."""
+    if not is_admin(user_id):
+        role = get_user_team_role(user_id, team_id)
+        if role not in allowed:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+    refuse_closed_team(team_id)
+
+
+def recheck_game_recorder(user: dict, team_id: Any) -> None:
+    """What ``require_game_sync_recorder`` asked when the request came in,
+    asked again at the moment the game is written (``save_game_version``'s
+    ``guard``): the team can have been deleted, or the caller removed from
+    it, in between."""
+    if not auth_required() or not (isinstance(team_id, str) and team_id):
         return
-    role = get_user_team_role(user_id, team_id)
-    if role not in allowed:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+    assert_team_recorder(user["id"], team_id)
 
 
 def assert_team_coach(user_id: str, team_id: str) -> None:
@@ -192,19 +235,20 @@ def require_team_coach(team_id_param: str = "team_id") -> Callable:
         validate_id(team_id, "team_id")
 
         # Admins have coach access to all teams
-        if is_admin(user["id"]):
-                return user
+        if not is_admin(user["id"]):
+            # Check team membership
+            role = get_user_team_role(user["id"], team_id)
+            if role != "coach":
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Coach access required for this team"
+                )
 
-        # Check team membership
-        role = get_user_team_role(user["id"], team_id)
-        if role != "coach":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Coach access required for this team"
-            )
-        
+        # Everything behind this dependency is team administration, and none
+        # of it is for a team that is being erased.
+        refuse_closed_team(team_id)
         return user
-    
+
     return dependency
 
 
@@ -266,14 +310,12 @@ def assert_team_edit_access(user: dict, team_id: str) -> None:
     if not auth_required():
         return
 
-    if is_admin(user["id"]):
-        return
-
-    if get_user_team_role(user["id"], team_id) != "coach":
+    if not is_admin(user["id"]) and get_user_team_role(user["id"], team_id) != "coach":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Coach access required for this team"
         )
+    refuse_closed_team(team_id)
 
 
 def _stored_game_team_id(request: Request) -> str:
@@ -569,6 +611,7 @@ async def require_event_team_coach(
 
     # Admin bypass (also covers legacy events with no teamId: admin-only)
     if is_admin(user["id"]):
+        refuse_closed_team(team_id)
         return user
 
     if not team_id:
@@ -584,6 +627,7 @@ async def require_event_team_coach(
             detail="Coach access required for this team"
         )
 
+    refuse_closed_team(team_id)
     return user
 
 
@@ -616,16 +660,15 @@ async def require_body_team_coach(
     validate_id(team_id, "team_id")
 
     # Admin bypass
-    if is_admin(user["id"]):
-        return user
+    if not is_admin(user["id"]):
+        role = get_user_team_role(user["id"], team_id)
+        if role != "coach":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Coach access required for this team"
+            )
 
-    role = get_user_team_role(user["id"], team_id)
-    if role != "coach":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Coach access required for this team"
-        )
-
+    refuse_closed_team(team_id)
     return user
 
 
@@ -1127,8 +1170,9 @@ async def require_team_erase_access(
 
     One more caller is answered: the one who had this team erased. Erasing a
     team deletes its memberships, theirs included, so without this a retry of
-    the request they just made would be refused. It finds nothing left and
-    changes nothing.
+    the request they just made would be refused. After an erase that finished
+    it finds nothing left and changes nothing; after one that stopped partway
+    it finishes it, whatever was left.
 
     Everyone else gets the same 403 whether the team exists, is gone or never
     was, so the answer says nothing about the ID.
@@ -1151,7 +1195,7 @@ async def require_team_erase_access(
     if get_user_team_role(user["id"], team_id) == "coach":
         return user
 
-    if not team_exists(team_id) and team_erasure_requested_by(team_id, user["id"]):
+    if team_erasure_requested_by(team_id, user["id"]):
         return user
 
     raise HTTPException(
