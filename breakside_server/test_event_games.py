@@ -10,9 +10,12 @@ what gets onto the list, and checks again when it reads it:
 - a new event starts with no games, whatever the request says;
 - a synced game joins an event only if the event is its own team's;
 - an event share shows only the games that belong to the event's team;
-- an event holds a limited number of games;
-- polling a shared event reads no game, and the full view reads a game again
-  only after it changed.
+- an event holds a limited number of games, and a sync says whether its game
+  is on the list;
+- a game that is synced into another event, or into none, leaves the list of
+  the one it was in;
+- a game stored in an odd shape does not break the link for the others;
+- watching a shared event reads a game again only after it changed.
 
 Run: pytest breakside_server/test_event_games.py
 """
@@ -175,6 +178,100 @@ class TestJoiningAnEvent:
         assert game_ids(world["event_a"]) == listed
 
 
+    def test_a_sync_says_whether_its_game_is_on_the_events_list(
+            self, client, world, monkeypatch):
+        from storage import event_storage
+        monkeypatch.setattr(event_storage, "MAX_EVENT_GAMES", 3)
+        act_as(COACH_A)
+
+        def sync(number, event_id):
+            game = f"2026-10-0{number}_Team-A_vs_Team-I_179100000002{number}"
+            response = client.post(f"/api/games/{game}/sync", json=game_body(
+                TEAM_A, "Team A", "Team I", event_id))
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        third = sync(5, world["event_a"])
+        fourth = sync(6, world["event_a"])
+        another_teams = sync(7, world["event_b"])
+        in_no_event = sync(8, None)
+
+        assert third["eventListed"] is True and "eventFull" not in third
+        assert fourth["eventListed"] is False and fourth["eventFull"] is True
+        assert another_teams["eventListed"] is False and "eventFull" not in another_teams
+        assert "eventListed" not in in_no_event and "eventFull" not in in_no_event
+
+    def test_neither_a_game_nor_an_event_without_a_team_makes_a_match(self, client, world):
+        """Two documents that both name no team are not of the same team. A
+        sync refuses a game without a team before it gets this far; the rule
+        is the list's own all the same."""
+        from routers import games
+        from storage import event_storage
+        teamless_event = event_storage.save_event({"name": "Summer Cup"})
+        teamless_game = "2019-05-04_Team-C_vs_Team-I_1556000000001"
+
+        for team in (None, ""):
+            assert games._list_in_event(teamless_game, teamless_event, team) == {
+                "eventListed": False}
+        assert game_ids(teamless_event) == []
+
+    def test_a_game_taken_out_of_its_event_leaves_the_list(self, client, world):
+        act_as(COACH_A)
+        body = game_body(TEAM_A, "Team A", "Team G", None,
+                         started="2026-10-04T10:00:00Z")
+
+        assert client.post(f"/api/games/{GAME_A2}/sync", json=body).status_code == 200
+
+        assert game_ids(world["event_a"]) == [GAME_A1]
+
+    def test_a_game_moved_to_another_event_is_on_one_list(self, client, world):
+        from storage import event_storage
+        second = event_storage.save_event({"name": "Winter Cup", "teamId": TEAM_A})
+        act_as(COACH_A)
+        body = game_body(TEAM_A, "Team A", "Team G", second,
+                         started="2026-10-04T10:00:00Z")
+
+        assert client.post(f"/api/games/{GAME_A2}/sync", json=body).status_code == 200
+
+        assert game_ids(world["event_a"]) == [GAME_A1]
+        assert game_ids(second) == [GAME_A2]
+
+    def test_a_sync_that_does_not_own_the_play_leaves_the_event_as_it_is(
+            self, client, world):
+        """While another coach holds the play, a sync contributes line
+        selections only. What it says about the event is not stored, so the
+        lists do not follow it either."""
+        from storage import controller_storage, membership_storage
+        other = {"id": "evg-coach-a2", "email": "coach-a2@test", "role": "authenticated"}
+        membership_storage.create_membership(TEAM_A, other["id"], "coach")
+        controller_storage._controller_states.clear()
+        act_as(COACH_A)
+        assert client.post(
+            f"/api/games/{GAME_A2}/claim-active").status_code == 200
+        act_as(other)
+        body = game_body(TEAM_A, "Team A", "Team G", None,
+                         started="2026-10-04T10:00:00Z")
+
+        try:
+            response = client.post(f"/api/games/{GAME_A2}/sync", json=body)
+        finally:
+            controller_storage._controller_states.clear()
+
+        assert response.status_code == 200, response.text
+        assert game_ids(world["event_a"]) == [GAME_A1, GAME_A2]
+
+    def test_an_update_cannot_move_an_event_to_another_team(self, client, world):
+        from storage import event_storage, membership_storage
+        membership_storage.create_membership(TEAM_B, COACH_A["id"], "coach")
+        act_as(COACH_A)
+
+        response = client.put(f"/api/events/{world['event_a']}", json={
+            "name": "Fall Cup", "teamId": TEAM_B})
+
+        assert response.status_code == 200
+        assert event_storage.get_event(world["event_a"])["teamId"] == TEAM_A
+
+
 # =============================================================================
 # What a share link to an event shows
 # =============================================================================
@@ -231,6 +328,96 @@ class TestWhatAnEventShareShows:
         assert client.get(f"/api/share/{link}/games/{orphan}").status_code == 404
 
 
+    def test_an_event_and_a_game_that_both_name_no_team_do_not_match(self, client, world):
+        from storage import event_storage, game_storage, share_storage
+        teamless_event = event_storage.save_event({"name": "Summer Cup"})
+        teamless_game = "2019-05-04_Team-C_vs_Team-I_1556000000002"
+        game_storage.save_game_version(teamless_game, {
+            "id": teamless_game, "team": "Team C", "opponent": "Team I", "points": []})
+        list_directly(teamless_event, teamless_game)
+        link = share_storage.create_event_share_link(
+            teamless_event, None, COACH_A["id"])["hash"]
+
+        payload = client.get(f"/api/share/{link}")
+
+        assert payload.status_code == 200
+        assert payload.json()["games"] == []
+        assert client.get(f"/api/share/{link}/games/{teamless_game}").status_code == 404
+
+    def test_a_list_longer_than_the_limit_shows_its_newest_games(
+            self, client, world, monkeypatch):
+        """A list from before there was a limit can be longer than it. What
+        does not fit is the oldest, not the game being played today."""
+        from routers import shares
+        from storage import game_storage
+        newest = "2026-10-05_Team-A_vs_Team-I_1791000000005"
+        game_storage.save_game_version(newest, {
+            "id": newest, **game_body(TEAM_A, "Team A", "Team I", world["event_a"],
+                                      started="2026-10-05T10:00:00Z")})
+        list_directly(world["event_a"], newest)
+        monkeypatch.setattr(shares, "MAX_EVENT_GAMES", 2)
+        link = share_of(client, COACH_A, world["event_a"])
+
+        cards = client.get(f"/api/share/{link}").json()["games"]
+
+        assert [card["id"] for card in cards] == [GAME_A2, newest]
+        assert client.get(f"/api/share/{link}/games/{newest}").status_code == 200
+        assert client.get(f"/api/share/{link}/games/{GAME_A1}").status_code == 404
+
+    def test_the_limit_is_the_one_the_documentation_gives(self):
+        from storage import event_storage
+        assert event_storage.MAX_EVENT_GAMES == 200
+
+    @pytest.mark.parametrize("oddity", [
+        {"scores": []},
+        {"scores": "3-2"},
+        {"scores": {"team": "five", "opponent": None}},
+        {"gameStartTimestamp": 1791000000},
+        {"gameStartTimestamp": {"at": "noon"}, "gameEndTimestamp": ["x"]},
+        {"team": ["Team A"], "opponent": {"name": "Team I"}, "phase": 3},
+    ])
+    def test_a_game_stored_in_an_odd_shape_does_not_break_the_link(
+            self, client, world, oddity):
+        from storage import game_storage
+        odd = "2026-10-05_Team-A_vs_Team-I_1791000000006"
+        game_storage.save_game_version(odd, {
+            "id": odd, **game_body(TEAM_A, "Team A", "Team I", world["event_a"]),
+            **oddity})
+        list_directly(world["event_a"], odd)
+        link = share_of(client, COACH_A, world["event_a"])
+
+        payload = client.get(f"/api/share/{link}")
+
+        assert payload.status_code == 200, payload.text
+        cards = {card["id"]: card for card in payload.json()["games"]}
+        assert GAME_A1 in cards and GAME_A2 in cards
+        card = cards[odd]
+        assert all(type(card["scores"][side]) is int for side in ("team", "opponent"))
+        assert all(isinstance(card[key], str) for key in ("team", "opponent"))
+        assert all(card[key] is None or isinstance(card[key], str)
+                   for key in ("phase", "gameStartTimestamp", "gameEndTimestamp"))
+        assert client.get(f"/api/share/{link}/poll").json() == {
+            "version": payload.json()["version"]}
+
+    def test_a_card_that_cannot_be_made_is_left_out(self, client, world, monkeypatch):
+        from routers import shares
+        real = shares._card_of
+
+        def _fails_for_one(game_id, game, stamp):
+            if game_id == GAME_A2:
+                raise TypeError("unhashable type: 'dict'")
+            return real(game_id, game, stamp)
+
+        monkeypatch.setattr(shares, "_card_of", _fails_for_one)
+        link = share_of(client, COACH_A, world["event_a"])
+
+        payload = client.get(f"/api/share/{link}")
+
+        assert payload.status_code == 200
+        assert [card["id"] for card in payload.json()["games"]] == [GAME_A1]
+        assert client.get(f"/api/share/{link}/poll").status_code == 200
+
+
 # =============================================================================
 # What watching a shared event costs the server
 # =============================================================================
@@ -285,6 +472,48 @@ class TestWatchingASharedEvent:
         card = next(c for c in changed["games"] if c["id"] == GAME_A1)
         assert card["scores"] == {"team": 5, "opponent": 1}
         assert client.get(f"/api/share/{link}/poll").json() == {"version": changed["version"]}
+
+    def test_a_poll_before_any_full_view_loads_each_game_once(self, client, world, reads):
+        """As after a restart: the poll has to learn whose each game is, and
+        then knows until the game changes."""
+        from routers import shares
+        link = share_of(client, COACH_A, world["event_a"])
+        shares._card_cache.clear()
+        reads.clear()
+
+        first = client.get(f"/api/share/{link}/poll").json()
+        again = client.get(f"/api/share/{link}/poll").json()
+
+        assert sorted(reads) == [GAME_A1, GAME_A2]
+        assert again == first
+
+    def test_a_stray_game_on_the_list_does_not_move_the_events_version(self, client, world):
+        """A game of another team on an event's list is not shown. Neither
+        is it told when that game changes."""
+        list_directly(world["event_b"], GAME_A1, GAME_B1)
+        link = share_of(client, COACH_B, world["event_b"])
+        before = client.get(f"/api/share/{link}/poll").json()["version"]
+        assert client.get(f"/api/share/{link}").json()["version"] == before
+
+        act_as(COACH_A)
+        body = game_body(TEAM_A, "Team A", "Team F", world["event_a"])
+        body["scores"] = {"team": 9, "opponent": 1}
+        assert client.post(f"/api/games/{GAME_A1}/sync", json=body).status_code == 200
+        act_as(None)
+
+        assert client.get(f"/api/share/{link}/poll").json()["version"] == before
+        assert client.get(f"/api/share/{link}").json()["version"] == before
+
+    def test_only_so_many_cards_are_remembered(self, client, world, monkeypatch):
+        from routers import shares
+        monkeypatch.setattr(shares, "_CARD_CACHE_MAX", 1)
+        shares._card_cache.clear()
+        link = share_of(client, COACH_A, world["event_a"])
+
+        cards = client.get(f"/api/share/{link}").json()["games"]
+
+        assert [card["id"] for card in cards] == [GAME_A1, GAME_A2]
+        assert len(shares._card_cache) == 1
 
     def test_the_version_moves_when_a_game_joins_or_leaves(self, client, world):
         link = share_of(client, COACH_A, world["event_a"])

@@ -15,9 +15,10 @@ GET /api/share/{hash}/games/{game_id}, which serves the same public
 projection a game share does.
 """
 import hashlib
+import logging
 from collections import OrderedDict
 from datetime import datetime, timezone
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
@@ -52,6 +53,8 @@ from ._shared import (
 )
 
 router = APIRouter()
+
+logger = logging.getLogger(__name__)
 
 
 def share_url(hash: str) -> str:
@@ -430,11 +433,13 @@ def _public_tournament_view(event: dict) -> dict:
 # never made.
 
 def _listed_game_ids(event: dict) -> List[str]:
-    """The game IDs on an event's list, at most ``MAX_EVENT_GAMES`` of them."""
+    """The game IDs on an event's list, at most ``MAX_EVENT_GAMES`` of them.
+    A list from before there was a limit can be longer: the newest are kept,
+    since a game joins at the end."""
     listed = event.get("gameIds")
     if not isinstance(listed, list):
         return []
-    return [g for g in listed[:MAX_EVENT_GAMES] if isinstance(g, str) and g]
+    return [g for g in listed[-MAX_EVENT_GAMES:] if isinstance(g, str) and g]
 
 
 def _game_stamp(game_id: str) -> Optional[int]:
@@ -445,29 +450,52 @@ def _game_stamp(game_id: str) -> Optional[int]:
         return None
 
 
-def _event_game_stamps(event: dict) -> List[Tuple[str, int]]:
-    """``(game id, change stamp)`` for each game on the event's list that is
-    stored, in list order. One ``stat`` per game and no game is opened: this
-    is all the poll does, and a guest's page polls every few seconds."""
-    stamps = []
-    for game_id in _listed_game_ids(event):
-        stamp = _game_stamp(game_id)
-        if stamp is not None:
-            stamps.append((game_id, stamp))
-    return stamps
-
-
 # A game's card, remembered with the stamp of the game it was built from and
 # the team that game belongs to. A card changes only when its game does, so
-# the full view opens a game again only after a sync moved its stamp; without
-# this every guest's refresh parsed every game of the event. Bounded, oldest
-# out first; lost on restart, when the first view of each event rebuilds it.
+# a game is opened again only after a sync moved its stamp; without this
+# every guest's refresh parsed every game of the event. Bounded, oldest out
+# first; lost on restart, when the first look at each event rebuilds it.
 _CARD_CACHE_MAX = 2048
-_card_cache: "OrderedDict[str, Tuple[int, Optional[str], dict]]" = OrderedDict()
+_card_cache: "OrderedDict[str, Tuple[int, Optional[str], Optional[dict]]]" = OrderedDict()
 
 
-def _game_card(game_id: str, stamp: int) -> Optional[Tuple[Optional[str], dict]]:
-    """``(team id, public card)`` of a stored game, or None when it is gone."""
+def _text(value: Any, otherwise: Optional[str] = None) -> Optional[str]:
+    return value if isinstance(value, str) else otherwise
+
+
+def _count(value: Any) -> int:
+    """A score as stored, if it is a whole number (and not ``True``)."""
+    return value if type(value) is int else 0
+
+
+def _card_of(game_id: str, game: dict, stamp: int) -> dict:
+    """The public card of a stored game. A stored game is whatever a client
+    sent, so every field is taken only in the shape a card has."""
+    scores = game.get("scores")
+    scores = scores if isinstance(scores, dict) else {}
+    return {
+        "id": game_id,
+        "phase": _text(game.get("phase")),
+        "team": _text(game.get("team"), "Unknown"),
+        "opponent": _text(game.get("opponent"), "Unknown"),
+        "scores": {
+            "team": _count(scores.get("team")),
+            "opponent": _count(scores.get("opponent")),
+        },
+        "gameStartTimestamp": _text(game.get("gameStartTimestamp")),
+        "gameEndTimestamp": _text(game.get("gameEndTimestamp")),
+        # Per-game change stamp (= that game's poll version), so a guest
+        # refetches only the games that moved when the event stamp does.
+        "version": str(stamp),
+        "updatedAt": datetime.fromtimestamp(
+            stamp / 1e9, tz=timezone.utc
+        ).isoformat().replace("+00:00", "Z"),
+    }
+
+
+def _game_card(game_id: str, stamp: int) -> Optional[Tuple[Optional[str], Optional[dict]]]:
+    """``(team id, public card)`` of a stored game, or None when it is gone.
+    The card is None for a game no card could be made of."""
     cached = _card_cache.get(game_id)
     if cached is not None and cached[0] == stamp:
         _card_cache.move_to_end(game_id)
@@ -481,27 +509,15 @@ def _game_card(game_id: str, stamp: int) -> Optional[Tuple[Optional[str], dict]]
     if not isinstance(game, dict):
         return None
 
-    scores = game.get("scores") or {}
-    card = {
-        "id": game_id,
-        "phase": game.get("phase"),
-        "team": game.get("team", "Unknown"),
-        "opponent": game.get("opponent", "Unknown"),
-        "scores": {
-            "team": scores.get("team", 0),
-            "opponent": scores.get("opponent", 0),
-        },
-        "gameStartTimestamp": game.get("gameStartTimestamp"),
-        "gameEndTimestamp": game.get("gameEndTimestamp"),
-        # Per-game change stamp (= that game's poll version), so a guest
-        # refetches only the games that moved when the event stamp does.
-        "version": str(stamp),
-        "updatedAt": datetime.fromtimestamp(
-            stamp / 1e9, tz=timezone.utc
-        ).isoformat().replace("+00:00", "Z"),
-    }
     team_id = game.get("teamId")
     team_id = team_id if isinstance(team_id, str) and team_id else None
+    try:
+        card = _card_of(game_id, game, stamp)
+    except Exception:
+        # One game in a shape nobody foresaw must not take the whole event's
+        # link down with it.
+        logger.warning("No public card could be made of game %s", game_id, exc_info=True)
+        card = None
 
     _card_cache[game_id] = (stamp, team_id, card)
     _card_cache.move_to_end(game_id)
@@ -517,22 +533,42 @@ def _is_events_team(team_id: Optional[str], event: dict) -> bool:
     return isinstance(event_team, str) and bool(event_team) and team_id == event_team
 
 
-def _event_game_cards(event: dict, stamps: List[Tuple[str, int]]) -> list:
-    """One public card per game of the event, chronological.
+def _event_games(event: dict) -> List[Tuple[str, int, dict]]:
+    """``(game id, change stamp, public card)`` for each game a share link
+    to the event shows, in list order: on the list, stored, the event's
+    team's, and with a card.
+
+    Both the poll and the full view are made from this, so they agree, and a
+    game that is not shown does not move the event's version either. It
+    costs one ``stat`` per listed game; a game is opened only if it changed
+    since it was last looked at (a guest's page polls every few seconds).
 
     A game that no longer exists is skipped rather than failing the whole
     payload: the event's gameIds are kept by the server on game delete, but
-    a half-finished delete or a restore can leave a dangling id. So is a
-    game that is not the event's team's.
+    a half-finished delete or a restore can leave a dangling id.
     """
-    cards = []
-    for game_id, stamp in stamps:
-        known = _game_card(game_id, stamp)
-        if known is None or not _is_events_team(known[0], event):
+    shown = []
+    for game_id in _listed_game_ids(event):
+        stamp = _game_stamp(game_id)
+        known = _game_card(game_id, stamp) if stamp is not None else None
+        if known is None or known[1] is None or not _is_events_team(known[0], event):
             continue
-        cards.append(dict(known[1], scores=dict(known[1]["scores"])))
+        shown.append((game_id, stamp, known[1]))
+    return shown
+
+
+def _event_game_stamps(event: dict) -> List[Tuple[str, int]]:
+    """``(game id, change stamp)`` for each game the event's link shows."""
+    return [(game_id, stamp) for game_id, stamp, _card in _event_games(event)]
+
+
+def _event_game_cards(event: dict) -> Tuple[list, List[Tuple[str, int]]]:
+    """One public card per game of the event, chronological, and the stamps
+    they were made from (for the version)."""
+    shown = _event_games(event)
+    cards = [dict(card, scores=dict(card["scores"])) for _id, _stamp, card in shown]
     cards.sort(key=lambda c: (c["gameStartTimestamp"] is None, c["gameStartTimestamp"] or "", c["id"]))
-    return cards
+    return cards, [(game_id, stamp) for game_id, stamp, _card in shown]
 
 
 def _event_version(event_id: str, stamps: List[Tuple[str, int]]) -> str:
@@ -622,10 +658,10 @@ async def get_game_by_share(hash: str):
 
     if share_kind(share) == "event":
         event = _shared_event_or_raise(share)
-        stamps = _event_game_stamps(event)
+        cards, stamps = _event_game_cards(event)
         return {
             "event": _public_tournament_view(event),
-            "games": _event_game_cards(event, stamps),
+            "games": cards,
             "version": _event_version(share["eventId"], stamps),
             "viewerStatsLevel": _viewer_stats_level(event.get("teamId")),
             "shareInfo": _share_info(share),

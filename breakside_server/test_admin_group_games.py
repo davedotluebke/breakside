@@ -226,3 +226,31 @@ def test_unlink_and_delete(data):
     assert read_game_event(data, "g1") is None
     assert read_game_event(data, "g2") is None
     assert not list((data / "events").glob("*.json"))
+
+
+def test_group_refuses_what_an_event_has_no_room_for(data):
+    """An event's list has a limit (storage/event_storage.py). A game that
+    does not fit is not linked, and its own record is not changed either."""
+    listed = [f"2026-01-01_Team-B_vs_Team-I_{n:04d}" for n in range(199)]
+    (data / "events").mkdir(parents=True, exist_ok=True)
+    (data / "events" / "Fall-Cup-f4c0.json").write_text(json.dumps({
+        "id": "Fall-Cup-f4c0", "name": "Fall Cup", "teamId": "Team-B-abcd",
+        "gameIds": listed, "phases": [], "roster": {"playerIds": []},
+    }))
+
+    r = run(data, "group", "--team", "Team-B-abcd", "--event-id", "Fall-Cup-f4c0",
+            "--games", "g1", "g2", "--yes")
+
+    assert r.returncode != 0, r.stdout
+    assert "200" in r.stderr
+    assert read_event(data, "Fall-Cup-f4c0")["gameIds"] == listed
+    assert read_game_event(data, "g1") is None
+    assert read_game_event(data, "g2") is None
+
+    # One game fits.
+    r = run(data, "group", "--team", "Team-B-abcd", "--event-id", "Fall-Cup-f4c0",
+            "--games", "g1", "--yes")
+    assert r.returncode == 0, r.stderr
+    assert read_event(data, "Fall-Cup-f4c0")["gameIds"] == listed + ["g1"]
+    assert read_game_event(data, "g1") == "Fall-Cup-f4c0"
+

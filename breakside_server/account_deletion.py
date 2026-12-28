@@ -56,13 +56,13 @@ try:  # Both import modes — see routers/_shared.py.
     from storage.file_utils import atomic_write_json
     from storage.game_storage import list_all_games
     from storage.index_storage import get_team_games, rebuild_index, roster_ids
-    from storage.invite_storage import delete_invite, list_team_invites
+    from storage.invite_storage import delete_invite, list_all_invites
     from storage.membership_storage import (
         delete_membership,
         get_team_memberships,
         get_user_memberships,
     )
-    from storage.share_storage import list_game_shares
+    from storage.share_storage import is_share_valid, list_all_shares
     from storage.team_storage import get_team, list_teams, team_exists
     from storage.user_storage import delete_user, get_user
 except ImportError:  # pragma: no cover - exercised by the package import mode
@@ -76,13 +76,13 @@ except ImportError:  # pragma: no cover - exercised by the package import mode
     from breakside_server.storage.index_storage import (
         get_team_games, rebuild_index, roster_ids,
     )
-    from breakside_server.storage.invite_storage import delete_invite, list_team_invites
+    from breakside_server.storage.invite_storage import delete_invite, list_all_invites
     from breakside_server.storage.membership_storage import (
         delete_membership,
         get_team_memberships,
         get_user_memberships,
     )
-    from breakside_server.storage.share_storage import list_game_shares
+    from breakside_server.storage.share_storage import is_share_valid, list_all_shares
     from breakside_server.storage.team_storage import get_team, list_teams, team_exists
     from breakside_server.storage.user_storage import delete_user, get_user
 
@@ -640,7 +640,7 @@ def plan_account_deletion(user_id: str) -> Dict[str, Any]:
         m["teamId"] for m in memberships if m["teamId"] not in cascaded
     ]
     counts["memberships"] += len(surviving_team_ids)
-    counts["invites"] += len(_surviving_invites(user_id, surviving_team_ids))
+    counts["invites"] += len(_invites_made_by(user_id, going=cascade_team_ids))
 
     warnings: List[str] = []
     if counts["players"]:
@@ -682,7 +682,7 @@ def plan_account_deletion(user_id: str) -> Dict[str, Any]:
             "continue keeps the messages you sent to its lists, with your "
             "address."
         )
-    surviving_shares = _surviving_share_count(surviving_team_ids, user_id)
+    surviving_shares = _live_shares_made_by(user_id, going=cascade_team_ids)
     if surviving_shares:
         warnings.append(
             f"{surviving_shares} public share link{'s' if surviving_shares != 1 else ''} "
@@ -736,36 +736,39 @@ def _public_user(user_id: str) -> Optional[Dict[str, Any]]:
     }
 
 
-def _surviving_invites(user_id: str, team_ids: List[str]) -> List[Dict[str, Any]]:
-    """Invites this user minted on teams that outlive them.
+def _invites_made_by(user_id: str, going=()) -> List[Dict[str, Any]]:
+    """Every invite this account made, on whatever team, but for the teams
+    in ``going``, whose invites go with them.
 
     They are deleted along with the account: an invite is a live credential
     granting membership on the authority of a coach who no longer exists. The
-    remaining coaches can issue a new one in two taps.
+    remaining coaches can issue a new one in two taps. That holds as much for
+    a team the account has left since as for one it is still on.
     """
-    invites = []
-    for team_id in team_ids:
-        for invite in list_team_invites(team_id):
-            if invite.get("createdBy") == user_id:
-                invites.append(invite)
-    return invites
+    going = set(going)
+    return [invite for invite in list_all_invites()
+            if invite.get("createdBy") == user_id and invite.get("teamId") not in going]
 
 
-def _surviving_share_count(team_ids: List[str], user_id: str) -> int:
-    """Public share links this user created on games that outlive them.
+def _live_shares_made_by(user_id: str, going=()) -> int:
+    """Public share links this account made, to a game or to an event, that
+    still work and whose team carries on.
 
     Counted for the warning only. Revoking them would break live viewing for
     parents and players of a team that is carrying on without this user, and
     the share exposes the *team's* game rather than this user's identity.
     """
-    count = 0
-    grouped = _games_by_team()   # one scan for all of team_ids, not one each
-    for team_id in team_ids:
-        for game_id in _team_game_ids(team_id, grouped):
-            for share in list_game_shares(game_id):
-                if share.get("createdBy") == user_id and not share.get("revokedAt"):
-                    count += 1
-    return count
+    going = set(going)
+    grouped = _games_by_team()   # one scan for all of the teams, not one each
+    going_games = {game_id for team_id in going
+                   for game_id in _team_game_ids(team_id, grouped)}
+    return sum(
+        1 for share in list_all_shares()
+        if share.get("createdBy") == user_id
+        and is_share_valid(share)
+        and share.get("teamId") not in going
+        and share.get("gameId") not in going_games
+    )
 
 
 # =============================================================================
@@ -968,11 +971,9 @@ def _delete_local_data(user_id: str, plan: Dict[str, Any]) -> Dict[str, Any]:
         for key, value in team_counts.items():
             erased[key] += value
 
-    # Step 3 — invites minted by this user on teams that survive.
-    surviving_team_ids = [
-        m["teamId"] for m in get_user_memberships(user_id)
-    ]
-    for invite in _surviving_invites(user_id, surviving_team_ids):
+    # Step 3 — the invites this account made on teams that carry on. Those
+    # of the teams erased above went with them.
+    for invite in _invites_made_by(user_id):
         if delete_invite(invite["id"]):
             erased["invites"] += 1
 

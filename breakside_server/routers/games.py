@@ -114,6 +114,7 @@ async def sync_game(
             incoming["teamId"] = stored_team_id
         team_id = incoming.get("teamId")
         stored["team"] = team_id
+        stored["event"] = existing.get("eventId") if isinstance(existing, dict) else None
 
         # May this caller still record for the team? It can have been
         # deleted since the dependency looked, and their membership with it.
@@ -148,26 +149,30 @@ async def sync_game(
     except TeamClosed as closed:
         raise team_closed_error(closed)
 
-    # If game has an eventId, add game to event's gameIds (idempotent). Only
-    # an event of the game's own team: an event's list is what its share link
-    # shows, and what the team's event screens add up. After the save, so
-    # that a game that was refused is on no event's list.
-    event_id = game_data.get('eventId')
-    if isinstance(event_id, str) and event_id and event_exists(event_id):
-        try:
-            if get_event(event_id).get("teamId") == stored.get("team"):
-                add_game_to_event(event_id, game_id)
-            else:
-                logger.warning(
-                    "Game %s names event %s, which is another team's; "
-                    "it was not added to that event", game_id, event_id,
-                )
-        except Exception:
-            # Non-fatal: log but don't fail the sync
-            logger.warning(
-                "Could not add game %s to event %s", game_id, event_id,
-                exc_info=True,
-            )
+    # Keep the events' lists of games in step with the game as it is stored
+    # now. After the save, so that a game that was refused is on no list.
+    #
+    # Which event the stored game names: this body's, if this writer's play
+    # was stored (``outcome`` then carries its token); otherwise the stored
+    # copy was kept (another coach holds the play, or it had the more recent
+    # play) and names what it named before.
+    event_id = game_data.get('eventId') if "play" in outcome else stored.get("event")
+    previous_event = stored.get("event")
+    listing: Dict[str, Any] = {}
+    try:
+        if isinstance(event_id, str) and event_id:
+            listing = _list_in_event(game_id, event_id, stored.get("team"))
+        if (isinstance(previous_event, str) and previous_event
+                and previous_event != event_id):
+            # Taken out of an event, or moved to another: off the old list,
+            # which is what that event's share link shows.
+            remove_game_from_event(previous_event, game_id)
+    except Exception:
+        # Non-fatal: log but don't fail the sync
+        logger.warning(
+            "Could not bring the event lists in step for game %s", game_id,
+            exc_info=True,
+        )
 
     version_timestamp = Path(version_file).stem
 
@@ -177,7 +182,36 @@ async def sync_game(
         "version": version_timestamp,
         "timestamp": datetime.now().isoformat(),
         **outcome,
+        **listing,
     }
+
+
+def _list_in_event(game_id: str, event_id: str, team_id: Any) -> Dict[str, Any]:
+    """Put a stored game on the list of the event it names, and say how that
+    went, for the sync's answer: ``eventListed``, and ``eventFull`` when the
+    event has no room.
+
+    Only an event of the game's own team: an event's list is what its share
+    link shows, and what the team's event screens add up. A game and an event
+    that both name no team are not of the same team.
+    """
+    listed = False
+    full = False
+    if event_exists(event_id):
+        same_team = (isinstance(team_id, str) and bool(team_id)
+                     and get_event(event_id).get("teamId") == team_id)
+        if same_team:
+            listed = add_game_to_event(event_id, game_id)
+            full = not listed
+        else:
+            logger.warning(
+                "Game %s names event %s, which is not its team's; "
+                "it was not added to that event", game_id, event_id,
+            )
+    answer: Dict[str, Any] = {"eventListed": listed}
+    if full:
+        answer["eventFull"] = True
+    return answer
 
 
 @router.get("/api/games/{game_id}")

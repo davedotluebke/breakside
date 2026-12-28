@@ -1831,3 +1831,85 @@ class TestADeletionThatDoesNotFinish:
         assert response.json()["detail"]["deletedAnything"] is False
         assert deleted_accounts.unfinished() == {}
         assert _snapshot(seeded["data_dir"]) == before
+
+
+# =============================================================================
+# What the account made on teams that carry on
+# =============================================================================
+
+class TestLinksAndInvitesTheAccountMade:
+    """A share link stays live for the team it was made for, and the preview
+    says how many. An invite does not stay: it lets somebody in on the word
+    of a person who is no longer there."""
+
+    def _preview(self, client, user):
+        _as(user)
+        response = client.get("/api/auth/me/delete-preview")
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def _warnings(self, client, user):
+        return " ".join(self._preview(client, user)["warnings"])
+
+    def test_a_link_to_an_event_is_counted(self, client, seeded):
+        from storage import event_storage, share_storage
+
+        event = event_storage.save_event({"name": "Fall Cup", "teamId": seeded["co_team"]})
+        share_storage.create_event_share_link(event, seeded["co_team"], SOLO["id"])
+
+        # The link to a game that the account already had, and this one.
+        assert "2 public share links you created stay live" in self._warnings(client, SOLO)
+
+    def test_a_link_made_for_a_team_the_account_has_left_is_counted(self, client, seeded):
+        from storage import share_storage
+
+        share_storage.create_share_link(CO_GAME, seeded["co_team"], OUTSIDER["id"])
+
+        assert "1 public share link you created stay live" in self._warnings(client, OUTSIDER)
+
+    def test_a_link_that_is_revoked_or_past_its_time_is_not(self, client, seeded):
+        from storage import share_storage
+
+        revoked = share_storage.create_share_link(CO_GAME, seeded["co_team"], OUTSIDER["id"])
+        share_storage.revoke_share(revoked["id"], SHARED_COACH["id"])
+        expired = share_storage.create_share_link(CO_GAME, seeded["co_team"], OUTSIDER["id"])
+        path = seeded["data_dir"] / "shares" / f"{expired['id']}.json"
+        stored = json.loads(path.read_text())
+        stored["expiresAt"] = "2020-01-01T00:00:00Z"
+        path.write_text(json.dumps(stored))
+
+        assert "share link" not in self._warnings(client, OUTSIDER)
+
+    def test_a_link_to_what_goes_with_the_account_is_not(self, client, seeded):
+        from storage import event_storage, share_storage
+
+        event = event_storage.list_team_events(seeded["solo_team"])[0]["id"]
+        share_storage.create_event_share_link(event, seeded["solo_team"], SOLO["id"])
+        to_a_game = share_storage.create_share_link(
+            SOLO_GAME, seeded["solo_team"], SOLO["id"])
+        # An older link does not say whose it is; its game does.
+        path = seeded["data_dir"] / "shares" / f"{to_a_game['id']}.json"
+        stored = json.loads(path.read_text())
+        del stored["teamId"]
+        path.write_text(json.dumps(stored))
+
+        # Still only the one on the team that carries on.
+        assert "1 public share link you created stay live" in self._warnings(client, SOLO)
+
+    def test_an_invite_made_for_a_team_the_account_has_left_goes_with_it(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        from storage import invite_storage
+
+        invite = invite_storage.create_invite(seeded["co_team"], "coach", OUTSIDER["id"])
+        others = invite_storage.create_invite(seeded["co_team"], "coach", CO_COACH["id"])
+        assert self._preview(client, OUTSIDER)["willErase"]["invites"] == 1
+
+        _allow_auth_delete(monkeypatch)
+        response = client.request("DELETE", "/api/auth/me")
+
+        assert response.status_code == 200, response.text
+        assert response.json()["erased"]["invites"] == 1
+        assert invite_storage.get_invite(invite["id"]) is None
+        assert invite_storage.get_invite_by_code(invite["code"]) is None
+        assert invite_storage.get_invite(others["id"]) is not None

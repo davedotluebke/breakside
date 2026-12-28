@@ -258,6 +258,18 @@ def create_invite(
     return invite
 
 
+def list_all_invites() -> List[Dict[str, Any]]:
+    """Every invite of every team (including expired/revoked), in no
+    particular order. One file read per invite."""
+    index = _index.load()
+    invites = []
+    for invite_id in index.get("byCode", {}).values():
+        invite = get_invite(invite_id)
+        if invite:
+            invites.append(invite)
+    return invites
+
+
 def list_team_invites(team_id: str) -> List[Dict[str, Any]]:
     """
     List all invites for a team (including expired/revoked).

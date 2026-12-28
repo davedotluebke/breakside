@@ -267,6 +267,15 @@ def cmd_group(args):
         if existing_ev and existing_ev != target_event_id:
             conflicts.append((gid, existing_ev))
 
+    # An event's list has a limit. Say so before anything is written.
+    already = list((event or {}).get("gameIds") or [])
+    new_to_it = [gid for gid in dict.fromkeys(args.games) if gid not in already]
+    room = event_storage.MAX_EVENT_GAMES - len(already)
+    if len(new_to_it) > room:
+        problems.append(
+            f"the event holds {len(already)} game(s) and takes at most "
+            f"{event_storage.MAX_EVENT_GAMES}; {len(new_to_it)} more do not fit")
+
     if problems:
         for p in problems:
             print(f"ERROR: {p}", file=sys.stderr)
@@ -320,12 +329,18 @@ def cmd_group(args):
             event_storage.save_event(event, target_event_id)
 
     moved_from = dict(conflicts)
+    not_linked = []
     for gid in args.games:
+        # The list first: a game the event has no room for keeps its own
+        # record as it was.
+        if not event_storage.add_game_to_event(target_event_id, gid):
+            not_linked.append(gid)
+            print(f"  NOT linked {gid}  (the event is full)", file=sys.stderr)
+            continue
         updates = {"eventId": target_event_id}
         if args.phase:
             updates["phase"] = args.phase
         game_storage.update_game_metadata(gid, updates)
-        event_storage.add_game_to_event(target_event_id, gid)
         if gid in moved_from:
             event_storage.remove_game_from_event(moved_from[gid], gid)
             print(f"  linked {gid}  (removed from {moved_from[gid]})")
@@ -349,6 +364,8 @@ def cmd_group(args):
         print(f"\nDrop the missing game(s) with:\n"
               f"    python3 admin_group_games.py unlink --event {target_event_id} "
               f"--games {' '.join(missing)} --yes")
+    if not_linked:
+        _die(f"{len(not_linked)} game(s) were not linked: the event is full")
 
 
 # ---------------------------------------------------------------------------
