@@ -56,11 +56,15 @@ async function configureSiteKey(page: Page, key: string) {
 /**
  * A stand-in for Cloudflare's script. It keeps a record on the page
  * (`window.__check`) and answers each run by the mode it was started in:
- * 'pass' hands out stub-token-1, -2, …; 'error' reports a failed challenge.
+ * 'pass' hands out stub-token-1, -2, …; 'error' reports a failed challenge;
+ * 'interactive' puts a frame on the page, says it wants the person, and
+ * hands out a token only when the test "ticks" it (`window.__check.tick()`).
  * In mode 'blocked' the script cannot be fetched at all.
  * Returns the list of requests the page made to Cloudflare's host.
  */
-async function stubChallenge(page: Page, mode: 'pass' | 'error' | 'blocked' = 'pass'): Promise<string[]> {
+type ChallengeMode = 'pass' | 'error' | 'interactive' | 'blocked';
+
+async function stubChallenge(page: Page, mode: ChallengeMode = 'pass'): Promise<string[]> {
   const requested: string[] = [];
   page.on('request', (request) => {
     if (new URL(request.url()).hostname === CHALLENGE_HOST) requested.push(request.url());
@@ -76,6 +80,19 @@ async function stubChallenge(page: Page, mode: 'pass' | 'error' | 'blocked' = 'p
         state.calls.push('render');
         state.params = params;
         state.sitekey = params.sitekey;
+        if (state.mode === 'interactive') {
+          // As the real widget is built: an element of its own inside the
+          // one it is given, with its frame in a closed shadow tree, where
+          // the page's script cannot reach it.
+          const host = document.createElement('div');
+          host.id = 'stand-in-widget';
+          const frame = document.createElement('iframe');
+          frame.title = 'stand-in challenge';
+          frame.style.cssText = 'display: block; width: 300px; height: 65px; border: 0;';
+          host.attachShadow({ mode: 'closed' }).appendChild(frame);
+          element.appendChild(host);
+          state.tick = () => params.callback('stub-token-' + (++state.issued));
+        }
         return 'stub-widget';
       },
       reset() { state.calls.push('reset'); },
@@ -84,6 +101,7 @@ async function stubChallenge(page: Page, mode: 'pass' | 'error' | 'blocked' = 'p
         setTimeout(() => {
           if (state.mode === 'pass') state.params.callback('stub-token-' + (++state.issued));
           if (state.mode === 'error') state.params['error-callback']('300030');
+          if (state.mode === 'interactive') state.params['before-interactive-callback']();
         }, 0);
       },
     };
@@ -144,7 +162,7 @@ async function openLandingSignedIn(page: Page) {
 
 async function setUp(page: Page, options: {
   key: string;
-  mode?: 'pass' | 'error' | 'blocked';
+  mode?: ChallengeMode;
   accept?: string[];
   requireToken?: boolean;
 }) {
@@ -257,6 +275,32 @@ test.describe('sign-in check, with no site key', () => {
     await expect(page.locator('#signInCheck')).toHaveCount(0);
   });
 
+  test('a page with no site key, refused for want of a token, says it is out of date', async ({ page }) => {
+    // The check has been switched on at the sign-in service, and this page
+    // is one from before the key was configured (an open tab, an installed
+    // app that has not updated yet). No check of connections or content
+    // blockers will help; a reload brings the page that has the key.
+    const OUT_OF_DATE = /This page is out of date and cannot run the security check for this form\. Reload it and try again\./;
+    const { calls, cloudflare } = await setUp(page, { key: '', requireToken: true });
+
+    await openAppSignInScreen(page);
+    await app.signIn(page);
+    expect(tokenOf(await nextCall(calls, '/token', 1))).toBeUndefined();
+    await expect(page.locator('#authError')).toHaveText(OUT_OF_DATE);
+
+    await openLandingPage(page);
+    await landing.signIn(page);
+    expect(tokenOf(await nextCall(calls, '/token', 2))).toBeUndefined();
+    await expect(page.locator('#authMessage')).toHaveText(OUT_OF_DATE);
+
+    await openJoinPage(page);
+    await joinPage.signIn(page);
+    expect(tokenOf(await nextCall(calls, '/token', 3))).toBeUndefined();
+    await expect(page.locator('#authMessage')).toHaveText(OUT_OF_DATE);
+
+    expect(cloudflare).toEqual([]);
+  });
+
   test('the app\'s change-password dialog sends what it always sent', async ({ page }) => {
     const { calls, cloudflare } = await setUp(page, { key: '', accept: ['old-1'] });
     await openAppSignedIn(page);
@@ -351,6 +395,49 @@ test.describe('sign-in check, with a site key', () => {
       calls: ['render', 'execute', 'reset', 'execute', 'reset', 'execute', 'reset'],
       sitekey: SITE_KEY,
     });
+  });
+
+  test('when the check wants a tick, the form says so, the focus goes to the panel, and the tick lets the request go', async ({ page }) => {
+    const { calls } = await setUp(page, { key: SITE_KEY, mode: 'interactive' });
+    await openAppSignInScreen(page);
+    await expect.poll(async () => (await checkState(page)).calls).toEqual(['render']);
+
+    // At rest the caption is in the page and empty: a live region with
+    // nothing to read out. (Text put into it later is what gets announced.)
+    const caption = page.locator('#signInCheck [role="status"]');
+    await expect(caption).toHaveAttribute('aria-live', 'polite');
+    await expect(caption).toHaveText('');
+
+    await page.fill('#loginEmail', 'sam@example.org');
+    await page.fill('#loginPassword', 'a-password');
+    // Sent from the password field, as on a phone: the field still has the
+    // focus, and on a phone that means the keyboard is still up.
+    await page.press('#loginPassword', 'Enter');
+
+    await expect(caption).toHaveText('One more step: tick the box below to continue.');
+    await expect(page.locator('#stand-in-widget')).toBeVisible();
+    // The focus left the field (which closes the keyboard) for the panel:
+    // a labelled group that holds the caption and the widget.
+    const focus = () => page.evaluate(() => {
+      const active = document.activeElement as HTMLElement | null;
+      if (!active) return 'nothing';
+      if (active.id) return `#${active.id}`;
+      return `${active.getAttribute('role')} "${active.getAttribute('aria-label')}"${active.closest('#signInCheck') ? ' in the check' : ''}`;
+    });
+    expect(await focus()).toBe('group "Security check" in the check');
+    // One Tab from there is the widget: its frame, which the page sees as
+    // the element the widget drew.
+    await page.keyboard.press('Tab');
+    expect(await focus()).toBe('#stand-in-widget');
+    // The request waits for the tick.
+    expect(callsTo(calls, '/token')).toEqual([]);
+
+    await page.evaluate(() => (window as any).__check.tick());
+    expect(tokenOf(await nextCall(calls, '/token', 1))).toBe('stub-token-1');
+    await expect(caption).toHaveText('');
+    // The focus is back in the field it was taken from.
+    expect(await focus()).toBe('#loginPassword');
+    await expect(page.locator('#authError')).toHaveText('Invalid login credentials');
   });
 
   test('in the app, the current-password check and the dialog\'s reset link carry one', async ({ page }) => {

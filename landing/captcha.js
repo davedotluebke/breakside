@@ -33,8 +33,10 @@
         const ANSWER_TIMEOUT_MS = 20000;
         // Once it has asked: long enough for a person to notice the box and tick it.
         const TICK_TIMEOUT_MS = 120000;
+        const CAPTION = 'One more step: tick the box below to continue.';
 
         let scriptLoading = null;   // the load in flight or done; null after a failure
+        let lateTag = null;         // a script tag that ran out of time and is still loading
         let box = null;             // this check's element at the foot of the page
         let panel = null;           // what shows in it when the widget asks for a tick
         let caption = null;
@@ -42,7 +44,8 @@
         let fresh = false;          // drawn or reset since its last run, so execute() gives a new token
         let runs = 0;               // token requests started so far
         let finishRequest = null;   // ends the token request in flight
-        let allowForTick = null;    // gives the request in flight the longer wait
+        let whenAsked = null;       // what the request in flight does when the widget asks for a tick
+        let cameFrom = null;        // where the focus was when it was moved to the panel
         let queue = Promise.resolve();
 
         function warn(what, detail) {
@@ -58,6 +61,11 @@
         function loadScript() {
             if (apiReady()) return Promise.resolve();
             if (scriptLoading) return scriptLoading;
+            // An earlier attempt ran out of time and its tag is still in the
+            // page, still loading. No second tag (two copies of the script would
+            // both run) and no second wait: this request goes without a token,
+            // and the script, if it does arrive, is there for the one after.
+            if (lateTag) return Promise.reject(new Error('the script is still loading'));
             scriptLoading = new Promise(function (resolve, reject) {
                 const script = doc.createElement('script');
                 let timer = null;
@@ -70,20 +78,34 @@
                         resolve();
                         return;
                     }
-                    // Forget this attempt, so the next request starts a new one.
+                    // Forget this attempt, so a later request starts a new one.
                     scriptLoading = null;
-                    if (script.parentNode) script.parentNode.removeChild(script);
                     reject(new Error(problem));
+                }
+                function takeOut() {
+                    if (lateTag === script) lateTag = null;
+                    if (script.parentNode) script.parentNode.removeChild(script);
                 }
                 script.src = SCRIPT_URL;
                 script.async = true;
                 script.addEventListener('load', function () {
-                    finish(apiReady() ? null : 'the script arrived without its API');
+                    if (apiReady()) {
+                        // In time, or late: either way the API is there now.
+                        if (lateTag === script) lateTag = null;
+                        finish(null);
+                        return;
+                    }
+                    takeOut();
+                    finish('the script arrived without its API');
                 });
                 script.addEventListener('error', function () {
+                    takeOut();
                     finish('the script could not be loaded');
                 });
                 timer = win.setTimeout(function () {
+                    // The tag stays in the page: taking it out would not stop
+                    // the download, and the script would still run on arrival.
+                    lateTag = script;
                     finish('the script took too long to load');
                 }, LOAD_TIMEOUT_MS);
                 doc.head.appendChild(script);
@@ -91,9 +113,14 @@
             return scriptLoading;
         }
 
+        // The caption is a live region that is always in the page: its text is
+        // set when the widget asks for the person and taken away afterwards, and
+        // a change of text is what a screen reader announces. (Text that is
+        // already in an element when it is un-hidden is not reliably read out.)
         function showCaption(on) {
             if (!box) return;
-            caption.style.setProperty('display', on ? 'block' : 'none');
+            caption.textContent = on ? CAPTION : '';
+            caption.style.setProperty('margin', on ? '0 0 8px' : '0');
             panel.style.setProperty('padding', on ? '10px' : '0');
             panel.style.setProperty('background', on ? 'rgba(17, 24, 39, 0.95)' : 'transparent');
             panel.style.setProperty('box-shadow', on ? '0 8px 30px rgba(0, 0, 0, 0.35)' : 'none');
@@ -101,6 +128,42 @@
 
         function answer(token) {
             if (finishRequest) finishRequest(token);
+        }
+
+        function focusIsInTheBox() {
+            const active = doc.activeElement;
+            return !!(active && box && typeof box.contains === 'function' && box.contains(active));
+        }
+
+        // The widget wants the person. They have usually just typed a password,
+        // so on a phone the keyboard is up and covers the foot of the page. The
+        // focus goes from the field they were in to the panel: that closes the
+        // keyboard, and it puts a keyboard's next Tab, and a screen reader, at
+        // the box to tick. To the panel and not to the widget's frame: the
+        // widget keeps its frame where the page cannot reach it.
+        function bringToTheWidget() {
+            if (focusIsInTheBox()) return;
+            const active = doc.activeElement;
+            cameFrom = active && active !== doc.body ? active : null;
+            try {
+                panel.focus({ preventScroll: true });
+            } catch (error) { /* the fallback below */ }
+            // A panel that would not take the focus: the keyboard is closed all
+            // the same.
+            if (!focusIsInTheBox() && cameFrom && typeof cameFrom.blur === 'function') cameFrom.blur();
+        }
+
+        // The run is over. Focus that is still in the panel or the widget goes
+        // back to the field it was taken from, or to nothing if that field
+        // cannot have it; focus the person has moved somewhere else stays there.
+        function giveTheFocusBack() {
+            const from = cameFrom;
+            cameFrom = null;
+            if (!focusIsInTheBox()) return;
+            try {
+                if (from && typeof from.focus === 'function') from.focus({ preventScroll: true });
+            } catch (error) { /* the fallback below */ }
+            if (focusIsInTheBox() && typeof doc.activeElement.blur === 'function') doc.activeElement.blur();
         }
 
         // Back to its resting state: out of sight, ready to run again. A widget
@@ -157,9 +220,15 @@
                 'font': '14px/1.4 system-ui, sans-serif',
                 'color': '#ffffff',
             });
-            const text = styled('p', { 'margin': '0 0 8px', 'display': 'none' });
+            // It can be given the focus from here (bringToTheWidget()), and is
+            // never a stop of its own on the way through the page with Tab.
+            inner.setAttribute('tabindex', '-1');
+            inner.setAttribute('role', 'group');
+            inner.setAttribute('aria-label', 'Security check');
+            // Empty at rest, so it takes no room; see showCaption().
+            const text = styled('p', { 'margin': '0' });
             text.setAttribute('role', 'status');
-            text.textContent = 'One more step: tick the box below to continue.';
+            text.setAttribute('aria-live', 'polite');
             const slot = doc.createElement('div');
             inner.appendChild(text);
             inner.appendChild(slot);
@@ -170,6 +239,9 @@
             caption = text;
 
             let id = null;
+            // Set before render(): an error the widget reports from inside it
+            // clears this again, and the first run then starts with a reset.
+            fresh = true;
             try {
                 id = win.turnstile.render(slot, {
                     'sitekey': siteKey,
@@ -182,6 +254,10 @@
                     // back would produce a token nobody is waiting for.
                     'retry': 'never',
                     'refresh-expired': 'never',
+                    // A box nobody ticks in time: the widget says so (below) and
+                    // stops. Left to itself it would start over and ask again,
+                    // for a request nobody is waiting on any more.
+                    'refresh-timeout': 'never',
                     'response-field': false,
                     'callback': function (token) {
                         answer(typeof token === 'string' && token !== '' ? token : undefined);
@@ -194,9 +270,14 @@
                         return true;
                     },
                     'unsupported-callback': function () { answer(undefined); },
+                    'timeout-callback': function () {
+                        warn('the challenge was not answered in time');
+                        fresh = false;
+                        answer(undefined);
+                    },
                     'before-interactive-callback': function () {
                         showCaption(true);
-                        if (allowForTick) allowForTick();
+                        if (whenAsked) whenAsked();
                     },
                     'after-interactive-callback': function () { showCaption(false); },
                 });
@@ -208,10 +289,10 @@
                 box = null;
                 panel = null;
                 caption = null;
+                fresh = false;
                 throw new Error('the widget could not be drawn');
             }
             widgetId = id;
-            fresh = true;
         }
 
         function requestToken() {
@@ -226,13 +307,24 @@
                 runs += 1;
                 finishRequest = function (token) {
                     finishRequest = null;
-                    allowForTick = null;
+                    whenAsked = null;
                     win.clearTimeout(timer);
+                    giveTheFocusBack();
                     showCaption(false);
                     putAway();
                     resolve(token);
                 };
-                allowForTick = function () { giveUpAfter(TICK_TIMEOUT_MS); };
+                // The longer wait starts once, the first time the widget asks:
+                // a widget that asks again must not win the person more time
+                // each time, or a sign-in could hang for as long as it kept
+                // asking.
+                let asked = false;
+                whenAsked = function () {
+                    if (asked) return;
+                    asked = true;
+                    giveUpAfter(TICK_TIMEOUT_MS);
+                    bringToTheWidget();
+                };
                 giveUpAfter(ANSWER_TIMEOUT_MS);
                 try {
                     // A widget gives one token per run; reset() is what lets
@@ -285,13 +377,19 @@
     }
 
     // auth/captcha.js's describeCaptchaError(), as it stands there.
-    function describeCaptchaError(error) {
+    function describeCaptchaError(error, checkIsOn) {
+        const DID_NOT_GO_THROUGH = 'The security check for this form did not go through. Check your connection, '
+            + 'switch off any content blocker for this page, and try again.';
+        const OUT_OF_DATE = 'This page is out of date and cannot run the security check for this form. '
+            + 'Reload it and try again.';
         if (!error) return null;
         const code = typeof error.code === 'string' ? error.code : (error.error_code || '');
         const text = String(error.message || error.msg || '');
+        // Already one of the two sentences (put in words closer to the request,
+        // where the page's state was known): leave it as it is.
+        if (text === DID_NOT_GO_THROUGH || text === OUT_OF_DATE) return text;
         if (code === 'captcha_failed' || /captcha/i.test(text)) {
-            return 'The security check for this form did not go through. Check your connection, '
-                + 'switch off any content blocker for this page, and try again.';
+            return checkIsOn === false ? OUT_OF_DATE : DID_NOT_GO_THROUGH;
         }
         return null;
     }
@@ -308,6 +406,7 @@
         enabled: check.enabled,
         prepare: check.prepare,
         getToken: check.getToken,
-        describeError: describeCaptchaError,
+        // A page without a site key gets the "out of date, reload" advice.
+        describeError: function (error) { return describeCaptchaError(error, check.enabled); },
     };
 })();

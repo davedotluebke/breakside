@@ -33,10 +33,12 @@ const KEY = '1x00000000000000000000AA';
 
 // ── a stand-in page ─────────────────────────────────────────────────────
 
-function makeElement(tag) {
+function makeElement(tag, page) {
     const listeners = {};
     return {
         tagName: String(tag).toUpperCase(),
+        ownerDocument: page,
+        disabled: false,
         children: [],
         parentNode: null,
         attributes: {},
@@ -54,11 +56,29 @@ function makeElement(tag) {
             this.children = this.children.filter(c => c !== child);
             return child;
         },
+        /** Is `other` this element or inside it? */
+        contains(other) {
+            return other === this || this.children.some(child => child.contains(other));
+        },
+        focused: 0,
+        blurred: 0,
+        /** As a browser does it: only what can take the focus gets it. */
+        focus() {
+            const byNature = ['INPUT', 'BUTTON', 'TEXTAREA', 'SELECT'].includes(this.tagName);
+            const byAttribute = 'tabindex' in this.attributes && !page.ignoresTabindex;
+            if (this.disabled || !(byNature || byAttribute)) return;
+            this.focused += 1;
+            page.activeElement = this;
+        },
+        blur() {
+            this.blurred += 1;
+            if (page.activeElement === this) page.activeElement = page.body;
+        },
     };
 }
 
 /** A widget API that records what it is asked and answers only when told to. */
-function makeTurnstile({ renderThrows = false, renderReturns, executeThrows = false } = {}) {
+function makeTurnstile({ renderThrows = false, renderReturns, renderReports, executeThrows = false } = {}) {
     const calls = [];
     const widgets = [];
     return {
@@ -68,7 +88,14 @@ function makeTurnstile({ renderThrows = false, renderReturns, executeThrows = fa
             calls.push('render');
             if (renderThrows) throw new Error('render failed');
             const id = renderReturns === undefined ? `widget-${widgets.length + 1}` : renderReturns;
-            widgets.push({ id, element, params });
+            // The widget draws into the element it was given: an element of
+            // its own, with its frame inside where the page cannot reach it.
+            // While the person is in that frame, the page sees the focus on
+            // this element.
+            const host = element.appendChild(element.ownerDocument.createElement('div'));
+            widgets.push({ id, element, params, host });
+            // An error reported while it is still being drawn.
+            if (renderReports !== undefined) params['error-callback'](renderReports);
             return id;
         },
         reset(id) { calls.push(`reset ${id}`); },
@@ -79,18 +106,19 @@ function makeTurnstile({ renderThrows = false, renderReturns, executeThrows = fa
     };
 }
 
-function makeEnv({ turnstile = null } = {}) {
+function makeEnv({ turnstile = null, ignoresTabindex = false } = {}) {
     const timers = [];
     const warnings = [];
-    const head = makeElement('head');
-    const body = makeElement('body');
+    const doc = { ignoresTabindex, createElement: tag => makeElement(tag, doc) };
+    const head = doc.head = doc.createElement('head');
+    const body = doc.body = doc.createElement('body');
+    doc.activeElement = body;
     const win = {
         console: { warn: (...args) => warnings.push(args.join(' ')) },
         setTimeout(fn, ms) { timers.push({ fn, ms, cleared: false }); return timers.length; },
         clearTimeout(id) { if (timers[id - 1]) timers[id - 1].cleared = true; },
     };
     if (turnstile) win.turnstile = turnstile;
-    const doc = { head, body, createElement: makeElement };
     return {
         win, doc, head, body, timers, warnings,
         scripts: () => head.children.filter(el => el.tagName === 'SCRIPT'),
@@ -113,6 +141,19 @@ function makeEnv({ turnstile = null } = {}) {
 /** Let every promise callback that is due run. */
 const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 
+/**
+ * What a request has answered by now, or 'still waiting'. For a check that a
+ * request has ended: a bare `await` on one that never ends would hang the
+ * run instead of failing the test.
+ */
+const answerOf = async (request) => {
+    let answer = 'still waiting';
+    request.then((value) => { answer = value; });
+    await settle();
+    await settle();
+    return answer;
+};
+
 // ── the two copies ──────────────────────────────────────────────────────
 
 const twinSource = read('landing/captcha.js');
@@ -120,7 +161,11 @@ const twinSource = read('landing/captcha.js');
 const COPIES = {
     'auth/captcha.js': {
         make: (env, siteKey) => createCaptcha({ siteKey, win: env.win, doc: env.doc }),
-        describe: describeCaptchaError,
+        // As auth/auth.js calls it: with whether its check is switched on.
+        describe: (error, siteKey = KEY) => {
+            const env = makeEnv();
+            return describeCaptchaError(error, createCaptcha({ siteKey, win: env.win, doc: env.doc }).enabled);
+        },
     },
     'landing/captcha.js': {
         // The twin reads the page's globals; give it the stand-ins.
@@ -128,9 +173,9 @@ const COPIES = {
             new Function('window', 'document', 'TURNSTILE_SITE_KEY', twinSource)(env.win, env.doc, siteKey);
             return env.win.BREAKSIDE_CAPTCHA;
         },
-        describe: (error) => {
+        describe: (error, siteKey = KEY) => {
             const env = makeEnv();
-            new Function('window', 'document', 'TURNSTILE_SITE_KEY', twinSource)(env.win, env.doc, '');
+            new Function('window', 'document', 'TURNSTILE_SITE_KEY', twinSource)(env.win, env.doc, siteKey);
             return env.win.BREAKSIDE_CAPTCHA.describeError(error);
         },
     },
@@ -177,6 +222,8 @@ for (const [name, copy] of Object.entries(COPIES)) {
         assert.equal(params.appearance, 'interaction-only');
         assert.equal(params.retry, 'never');
         assert.equal(params['refresh-expired'], 'never');
+        assert.equal(params['refresh-timeout'], 'never');
+        assert.equal(typeof params['timeout-callback'], 'function');
         assert.equal(params['response-field'], false);
         // The widget sits in an element of the check's own, added to the page.
         assert.equal(env.body.children.length, 1);
@@ -389,17 +436,89 @@ for (const [name, copy] of Object.entries(COPIES)) {
         await settle();
 
         const { params } = api.widgets[0];
+        const waits = () => env.liveTimers().map(timer => timer.ms).filter(ms => ms > 1000);
         params['before-interactive-callback']();
-        assert.deepEqual(env.liveTimers().map(timer => timer.ms), [120000], 'the short wait is over');
+        assert.deepEqual(waits(), [120000], 'the short wait is over');
         params['after-interactive-callback']();
-        assert.deepEqual(env.liveTimers().map(timer => timer.ms), [120000]);
+        assert.deepEqual(waits(), [120000]);
 
         env.fire(120000);
         assert.equal(await asked, undefined);
-        assert.equal(env.body.children[0].children[0].children[0].style.props.display, 'none');
+        assert.equal(env.body.children[0].children[0].children[0].textContent, '', 'the caption is taken away');
         env.fire(0);
         assert.deepEqual(api.calls, ['render', 'execute widget-1', 'reset widget-1']);
+        assert.equal(env.doc.activeElement, env.body, 'and the panel does not keep the focus');
         assert.deepEqual(env.liveTimers(), []);
+    });
+
+    t('a widget that asks again does not win the person more time', async () => {
+        const env = makeEnv({ turnstile: makeTurnstile() });
+        const api = env.win.turnstile;
+        const check = copy.make(env, KEY);
+        const asked = check.getToken();
+        await settle();
+
+        const { params } = api.widgets[0];
+        params['before-interactive-callback']();
+        params['after-interactive-callback']();
+        params['before-interactive-callback']();
+        params['before-interactive-callback']();
+        const long = env.timers.filter(timer => timer.ms === 120000);
+        assert.equal(long.length, 1, 'the two minutes are started once');
+        assert.equal(long[0].cleared, false);
+        assert.equal(env.body.children[0].children[0].focused, 1, 'and the focus is moved once');
+
+        env.fire(120000);
+        assert.equal(await asked, undefined);
+    });
+
+    t('a box nobody ticks in time ends the request, and the next one starts the widget afresh', async () => {
+        const env = makeEnv({ turnstile: makeTurnstile() });
+        const api = env.win.turnstile;
+        const check = copy.make(env, KEY);
+        const asked = check.getToken();
+        await settle();
+
+        const { params } = api.widgets[0];
+        params['before-interactive-callback']();
+        params['timeout-callback']();
+        assert.equal(await answerOf(asked), undefined);
+        assert.match(env.warnings.join('\n'), /not answered in time/);
+        assert.equal(env.body.children[0].children[0].children[0].textContent, '');
+        env.fire(0);
+        assert.deepEqual(api.calls, ['render', 'execute widget-1', 'reset widget-1']);
+
+        const next = check.getToken();
+        await settle();
+        assert.deepEqual(api.calls, ['render', 'execute widget-1', 'reset widget-1', 'execute widget-1']);
+        params.callback('token-2');
+        assert.equal(await next, 'token-2');
+    });
+
+    t('a timeout reported while nobody is waiting only means the next run starts afresh', async () => {
+        const env = makeEnv({ turnstile: makeTurnstile() });
+        const api = env.win.turnstile;
+        const check = copy.make(env, KEY);
+        assert.equal(await check.prepare(), true);
+        api.widgets[0].params['timeout-callback']();
+        assert.deepEqual(env.liveTimers(), []);
+
+        const asked = check.getToken();
+        await settle();
+        assert.deepEqual(api.calls, ['render', 'reset widget-1', 'execute widget-1']);
+        api.widgets[0].params.callback('token-1');
+        assert.equal(await asked, 'token-1');
+    });
+
+    t('an error reported while the widget is being drawn means the first run starts with a reset', async () => {
+        const env = makeEnv({ turnstile: makeTurnstile({ renderReports: '110200' }) });
+        const api = env.win.turnstile;
+        const check = copy.make(env, KEY);
+        const asked = check.getToken();
+        await settle();
+        assert.deepEqual(api.calls, ['render', 'reset widget-1', 'execute widget-1']);
+        api.widgets[0].params.callback('token-1');
+        assert.equal(await asked, 'token-1');
     });
 
     t('a tick asked for while nobody is waiting starts no timer', async () => {
@@ -438,6 +557,75 @@ for (const [name, copy] of Object.entries(COPIES)) {
         await settle();
         env.fire(10000);
         assert.equal(await asked, undefined);
+    });
+
+    t('while a slow script is still loading, no second tag is added and no request waits again', async () => {
+        const env = makeEnv();
+        const check = copy.make(env, KEY);
+        const first = check.getToken();
+        await settle();
+        env.fire(10000);
+        assert.equal(await first, undefined);
+        // Taking the tag out would not stop the download, and the script
+        // would still run when it arrived: it stays, and is the only one.
+        assert.equal(env.scripts().length, 1);
+        assert.deepEqual(env.liveTimers(), []);
+
+        // The next request goes without a token at once.
+        assert.equal(await answerOf(check.getToken()), undefined);
+        assert.equal(await answerOf(check.prepare()), false);
+        assert.equal(env.scripts().length, 1, 'no second copy of the script');
+        assert.deepEqual(env.liveTimers(), [], 'and no second ten-second wait');
+
+        // The script arrives late: it is there for the request after.
+        const api = makeTurnstile();
+        env.arrive(api);
+        const later = check.getToken();
+        await settle();
+        assert.equal(env.scripts().length, 1);
+        assert.deepEqual(api.calls, ['render', 'execute widget-1']);
+        api.widgets[0].params.callback('token-1');
+        assert.equal(await later, 'token-1');
+    });
+
+    t('a slow script that fails in the end is taken out, and the next request starts a new load', async () => {
+        const env = makeEnv();
+        const check = copy.make(env, KEY);
+        const first = check.getToken();
+        await settle();
+        env.fire(10000);
+        assert.equal(await first, undefined);
+        const slow = env.scripts()[0];
+
+        slow.dispatch('error');
+        assert.deepEqual(env.scripts(), []);
+
+        const api = makeTurnstile();
+        const again = check.getToken();
+        await settle();
+        assert.equal(env.scripts().length, 1);
+        assert.notEqual(env.scripts()[0], slow);
+        env.arrive(api);
+        await settle();
+        api.widgets[0].params.callback('token-1');
+        assert.equal(await again, 'token-1');
+    });
+
+    t('a slow script that arrives late without its API is taken out as well', async () => {
+        const env = makeEnv();
+        const check = copy.make(env, KEY);
+        const first = check.getToken();
+        await settle();
+        env.fire(10000);
+        assert.equal(await first, undefined);
+        env.arrive(undefined);
+        assert.deepEqual(env.scripts(), []);
+
+        const again = check.getToken();
+        await settle();
+        assert.equal(env.scripts().length, 1, 'the next request loads it anew');
+        env.scripts()[0].dispatch('error');
+        assert.equal(await again, undefined);
     });
 
     t('a script that arrives without its API answers undefined', async () => {
@@ -490,19 +678,144 @@ for (const [name, copy] of Object.entries(COPIES)) {
         assert.equal(box.style.props.position, 'fixed');
         assert.equal(box.style.props['pointer-events'], 'none');
         assert.equal(panel.style.props['pointer-events'], 'auto');
-        assert.ok(caption.textContent.length > 10);
-        assert.equal(caption.style.props.display, 'none');
+        // The caption is a live region that is always in the page and empty
+        // at rest: a screen reader announces the text when it is put in.
+        assert.equal(caption.attributes.role, 'status');
+        assert.equal(caption.attributes['aria-live'], 'polite');
+        assert.equal(caption.style.props.display, undefined, 'never hidden');
+        assert.equal(caption.textContent, '');
+        assert.equal(caption.style.props.margin, '0');
 
         const { params } = env.win.turnstile.widgets[0];
         params['before-interactive-callback']();
-        assert.equal(caption.style.props.display, 'block');
+        assert.match(caption.textContent, /tick the box/);
+        assert.equal(caption.style.props.margin, '0 0 8px');
+        assert.equal(panel.style.props.padding, '10px');
         params['after-interactive-callback']();
-        assert.equal(caption.style.props.display, 'none');
+        assert.equal(caption.textContent, '');
+        assert.equal(caption.style.props.margin, '0');
+        assert.equal(panel.style.props.padding, '0');
 
         params['before-interactive-callback']();
+        assert.match(caption.textContent, /tick the box/);
         params.callback('token-1');
         assert.equal(await asked, 'token-1');
-        assert.equal(caption.style.props.display, 'none', 'an answer puts the caption away');
+        assert.equal(caption.textContent, '', 'an answer takes the caption away');
+    });
+
+    /** A page with a password field in use, a request under way, and the panel. */
+    async function askedWhileTyping(envOptions = {}) {
+        const env = makeEnv({ turnstile: makeTurnstile(), ...envOptions });
+        const api = env.win.turnstile;
+        const check = copy.make(env, KEY);
+        // The person has just typed a password: on a phone the keyboard is
+        // up, over the foot of the page where the widget is.
+        const field = env.body.appendChild(env.doc.createElement('input'));
+        field.focus();
+        const asked = check.getToken();
+        await settle();
+        const widget = api.widgets[0];
+        const panel = env.body.children.find(el => el.attributes.id === 'signInCheck').children[0];
+        return { env, field, asked, widget, panel, ask: widget.params['before-interactive-callback'] };
+    }
+
+    t('when the widget asks, the focus goes from the field in use to the panel, and back when the run is over', async () => {
+        const { env, field, asked, widget, panel, ask } = await askedWhileTyping();
+        assert.equal(env.doc.activeElement, field, 'nothing happens to the focus unless the widget asks');
+
+        ask();
+        assert.equal(env.doc.activeElement, panel, 'the panel has it: the keyboard closes, and the next Tab is the box');
+        // The panel can be given the focus, is no Tab stop of its own, and
+        // says what it is.
+        assert.equal(panel.attributes.tabindex, '-1');
+        assert.equal(panel.attributes.role, 'group');
+        assert.match(panel.attributes['aria-label'], /security check/i);
+
+        // The person goes on into the widget and ticks. The widget asking
+        // again meanwhile moves nothing.
+        env.doc.activeElement = widget.host;
+        ask();
+        assert.equal(env.doc.activeElement, widget.host);
+        assert.equal(panel.focused, 1);
+
+        widget.params.callback('token-1');
+        assert.equal(await asked, 'token-1');
+        assert.equal(env.doc.activeElement, field, 'and the focus is back in the field it came from');
+    });
+
+    t('the focus goes back when the run ends without a tick, too', async () => {
+        const { env, field, asked, panel, ask } = await askedWhileTyping();
+        ask();
+        assert.equal(env.doc.activeElement, panel);
+        env.fire(120000);
+        assert.equal(await asked, undefined);
+        assert.equal(env.doc.activeElement, field);
+    });
+
+    t('focus the person has moved somewhere else stays there', async () => {
+        const { env, asked, widget, ask } = await askedWhileTyping();
+        const elsewhere = env.body.appendChild(env.doc.createElement('button'));
+        ask();
+        elsewhere.focus();
+        widget.params.callback('token-1');
+        assert.equal(await asked, 'token-1');
+        assert.equal(env.doc.activeElement, elsewhere);
+    });
+
+    t('a field that can no longer take the focus leaves it with nothing, not with the empty panel', async () => {
+        const { env, field, asked, widget, panel, ask } = await askedWhileTyping();
+        ask();
+        assert.equal(env.doc.activeElement, panel);
+        field.disabled = true;
+        widget.params.callback('token-1');
+        assert.equal(await asked, 'token-1');
+        assert.equal(env.doc.activeElement, env.body);
+    });
+
+    t('with no field in use, the panel takes the focus and lets it go', async () => {
+        const env = makeEnv({ turnstile: makeTurnstile() });
+        const api = env.win.turnstile;
+        const check = copy.make(env, KEY);
+        const asked = check.getToken();
+        await settle();
+        const panel = env.body.children[0].children[0];
+        api.widgets[0].params['before-interactive-callback']();
+        assert.equal(env.doc.activeElement, panel);
+        api.widgets[0].params.callback('token-1');
+        assert.equal(await asked, 'token-1');
+        assert.equal(env.doc.activeElement, env.body);
+    });
+
+    t('focus that is already in the widget when it asks is left there', async () => {
+        const { env, asked, widget, panel, ask } = await askedWhileTyping();
+        env.doc.activeElement = widget.host;
+        ask();
+        assert.equal(env.doc.activeElement, widget.host);
+        assert.equal(panel.focused, 0);
+        widget.params.callback('token-1');
+        assert.equal(await asked, 'token-1');
+    });
+
+    t('a panel that will not take the focus: the field gives it up all the same', async () => {
+        // An engine that does not focus an element for its tabindex. The
+        // keyboard over the widget still has to go.
+        const { env, field, asked, widget, panel, ask } = await askedWhileTyping({ ignoresTabindex: true });
+        ask();
+        assert.equal(panel.focused, 0);
+        assert.equal(field.blurred, 1);
+        assert.equal(env.doc.activeElement, env.body);
+        widget.params.callback('token-1');
+        assert.equal(await asked, 'token-1');
+        assert.equal(env.doc.activeElement, env.body, 'and nothing is moved afterwards');
+    });
+
+    t('the focus is not touched by a run that never asks', async () => {
+        const { env, field, asked, widget, panel } = await askedWhileTyping();
+        widget.params.callback('token-1');
+        assert.equal(await asked, 'token-1');
+        assert.equal(env.doc.activeElement, field);
+        assert.equal(field.blurred, 0);
+        assert.equal(panel.focused, 0);
     });
 
     // ── the refusal, in words ───────────────────────────────────────────
@@ -510,10 +823,38 @@ for (const [name, copy] of Object.entries(COPIES)) {
     t('a refusal over the check is put in plain words', () => {
         const sentence = copy.describe({ code: 'captcha_failed', message: 'captcha protection: request disallowed (no captcha response (captcha_token) found in request)' });
         assert.match(sentence, /security check/i);
+        assert.match(sentence, /connection/);
         assert.doesNotMatch(sentence, /captcha/i);
         assert.equal(copy.describe({ error_code: 'captcha_failed' }), sentence);
         assert.equal(copy.describe({ status: 400, message: 'captcha verification process failed' }), sentence);
         assert.equal(copy.describe({ msg: 'Captcha check failed' }), sentence);
+    });
+
+    t('on a page without a site key the advice is to reload, since nothing else helps', () => {
+        // The service asks for a token and this copy of the page cannot get
+        // one: it was loaded before the key was configured.
+        const refusal = { code: 'captcha_failed', message: 'captcha protection: request disallowed' };
+        const withKey = copy.describe(refusal);
+        const withoutKey = copy.describe(refusal, '');
+        assert.notEqual(withoutKey, withKey);
+        assert.match(withoutKey, /out of date/);
+        assert.match(withoutKey, /reload/i);
+        assert.doesNotMatch(withoutKey, /captcha|content blocker/i);
+        assert.equal(copy.describe({ msg: 'Captcha check failed' }, ''), withoutKey);
+        // Any other error is still left to its own words.
+        assert.equal(copy.describe({ code: 'invalid_credentials', message: 'Invalid login credentials' }, ''), null);
+    });
+
+    t('a sentence that was already put in plain words is kept as it is', () => {
+        const refusal = { code: 'captcha_failed', message: 'captcha protection: request disallowed' };
+        const withKey = copy.describe(refusal);
+        const withoutKey = copy.describe(refusal, '');
+        // auth/auth.js hands on {code: 'captcha_failed', message: <sentence>};
+        // a later caller that does not know the page's state must not swap
+        // one sentence for the other.
+        assert.equal(copy.describe({ code: 'captcha_failed', message: withoutKey }), withoutKey);
+        assert.equal(copy.describe({ code: 'captcha_failed', message: withKey }, ''), withKey);
+        assert.equal(describeCaptchaError({ code: 'captcha_failed', message: withoutKey }), withoutKey);
     });
 
     t('any other answer is left to its own words', () => {
@@ -562,8 +903,22 @@ test('the app and the landing pages are configured with the same site key', () =
 
 test('the site key is empty or looks like one', () => {
     // A site key is public. The widget's secret key is not, and never belongs
-    // in this repository: it goes into the Supabase dashboard.
-    assert.match(appKey, /^(|[0-9]x[0-9A-Za-z_-]{16,})$/);
+    // in this repository: it goes into the Supabase dashboard. The two are
+    // written in the same alphabet and start the same way; what tells them
+    // apart is the length (a site key has 24 characters, a secret key 35),
+    // so the length is what this holds.
+    const SITE_KEY = /^(|[0-9]x[0-9A-Za-z_-]{16,24})$/;
+    assert.match(appKey, SITE_KEY);
+    // The pattern itself, on the keys Cloudflare publishes for testing.
+    assert.match('1x00000000000000000000AA', SITE_KEY, 'a site key');
+    assert.match('3x00000000000000000000FF', SITE_KEY, 'a site key');
+    // Built here and not written out: a string of a secret key's shape in a
+    // file sets off the scanners that look for committed secrets.
+    for (const start of ['1x', '2x']) {
+        const secretShaped = start + '0'.repeat(31) + 'AA';
+        assert.equal(secretShaped.length, 35);
+        assert.doesNotMatch(secretShaped, SITE_KEY, 'a secret key is refused');
+    }
 });
 
 test('with a site key set, the privacy page says who runs the check', () => {

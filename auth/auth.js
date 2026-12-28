@@ -50,10 +50,11 @@ const signInCheck = createCaptcha({
 /**
  * An error from the sign-in service, with its message put in plain words when
  * the request was refused over the sign-in check. Any other error is returned
- * as it came.
+ * as it came. Whether this copy of the app has the check switched on decides
+ * the advice: a copy without a site key is out of date and needs reloading.
  */
 function inPlainWords(error) {
-    const refused = describeCaptchaError(error);
+    const refused = describeCaptchaError(error, signInCheck.enabled);
     if (!refused) return error;
     return { name: error.name, status: error.status, code: 'captcha_failed', message: refused };
 }
@@ -818,12 +819,12 @@ async function verifyCurrentPassword(password) {
     const code = body.error_code || (response.status === 400 ? 'invalid_credentials' : '');
     return {
         ok: false,
-        error: {
+        error: inPlainWords({
             code,
             status: response.status,
             message: body.msg || body.error_description || body.message
                 || `Password check failed (${response.status})`,
-        },
+        }),
     };
 }
 
