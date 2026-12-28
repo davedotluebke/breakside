@@ -49,6 +49,7 @@
         <a href="#others">Who else sees it</a>
         <a href="#shares">Share links</a>
         <a href="#narration">Voice narration</a>
+        <a href="#mail">Team email lists</a>
         <a href="#never">What Breakside doesn't do</a>
         <a href="#retention">How long it's kept</a>
         <a href="#deletion">Deleting things</a>
@@ -130,17 +131,10 @@
                     <p>
                         It does <em>not</em> collect a date of birth, address, phone number, photo,
                         or any medical information about a player. If a coach turns on the team's
-                        <strong>email lists</strong>, they may enter contacts so that list mail
-                        reaches people: a name and email addresses for a player, for the player's
-                        parents or guardians, for a team manager or for anyone else the coach adds,
-                        and, on the list for one tournament or trip, for pickup players and their
-                        parents. A contact also records what kind of contact it is, whether it is
-                        active, paused or a former member, and which lists it is left off, and it
-                        can carry a short note. Contacts are visible only to the team's coaches and
-                        are never shown to other members. The contact of a player on the roster,
-                        and of a parent listed only for that player, is deleted when the player is
-                        erased. The contact of a pickup player, or of a pickup player's parent,
-                        stays until a coach removes it or the event's list, or the team is erased.
+                        <strong>email lists</strong>, the team also keeps contacts for them: names
+                        and email addresses of players, of their parents or guardians, and of
+                        others the coach adds. What those lists hold, and who sees it, is under
+                        <a href="#mail">Team email lists</a>.
                     </p>
                     <div class="docs-note">
                         Internal player IDs are built from the player's name — for example
@@ -353,7 +347,7 @@
                         </li>
                         <li>
                             <strong>Amazon Web Services</strong> — hosting. Handles every request to
-                            the site and holds the stored data. If your team turns on email lists, AWS's email service (SES) also receives mail sent to the team's list addresses and delivers the relayed copies; the received copy of each message is deleted after 30 days, and what else is kept about a team's mail is listed under <a href="#retention">How long it's kept</a>. Messages sent with Give Feedback also go out through SES.
+                            the site and holds the stored data. If your team turns on email lists, AWS's email service (SES) also receives mail sent to the team's list addresses and delivers the relayed copies; the received copy of each message is deleted after 30 days, and what else is kept about a team's mail is listed under <a href="#mail">Team email lists</a>. Messages sent with Give Feedback also go out through SES.
                         </li>
                         <li>
                             <strong>Google Fonts</strong> — the home page (where you sign in), the
@@ -519,6 +513,191 @@
             </article>
         </section>
 
+        <section class="docs-section" id="mail">
+            <div class="docs-section-head">
+                <h2>Team email lists</h2>
+                <p>Only for a team whose coach turns them on</p>
+            </div>
+
+            <article class="docs-entry no-clip">
+                <div>
+                    <h3>Who is on a list</h3>
+                    <p>
+                        A coach can turn on <strong>email lists</strong> for a team: addresses
+                        that pass a message on to a group (everyone, the parents, the coaches
+                        and so on) or to one player's family. For that the team keeps
+                        <strong>contacts</strong>, which come about in these ways:
+                    </p>
+                    <ul>
+                        <li>
+                            <strong>Turning the lists on</strong> gives every player on the roster
+                            a contact and a list address of their own, made from the player's
+                            name. Mail to that address is passed on to the player's parents or
+                            guardians, to the team's coaches, and to the player if an email
+                            address has been entered for them. A player who joins the roster
+                            later gets one when a coach adds it.
+                        </li>
+                        <li>
+                            <strong>A coach enters</strong> an email address for a player, and
+                            the names and addresses of a player's parents or guardians, of a team
+                            manager, or of anyone else. A coach can also add the sender of a
+                            message that was held.
+                        </li>
+                        <li>
+                            <strong>The list for one tournament or trip</strong> can also hold
+                            pickup players and their parents, who are on that list and no other.
+                            When such a list is tied to a tournament in the app, the pickup
+                            players on that tournament's roster are copied onto it by name.
+                        </li>
+                    </ul>
+                    <p>
+                        A contact holds a name, its email addresses, what kind of contact it is,
+                        which players it belongs to, for a player the name of the list address,
+                        whether it is active, paused or a former member, which lists it is left
+                        off, when it was made and last changed, and any marks for mail that
+                        failed (below); it can also carry a short note. Contacts are visible
+                        only to the team's coaches and are never shown to other members.
+                    </p>
+                    <p>
+                        Writing to a list is another matter. A message sent to a list goes on to
+                        everyone on that list under the sender's name, and the sender's email
+                        address goes with it: always in the message's technical details, and as
+                        an address that replies go to when the list is set to reply to the
+                        author or the sender is not on that list.
+                    </p>
+                    <p>
+                        Leaving the roster does not take anyone off the lists. A player who is
+                        taken off the roster without being erased, and that player's parents,
+                        stay on them until a coach takes them off or pauses them.
+                    </p>
+                </div>
+            </article>
+
+            <article class="docs-entry no-clip">
+                <div>
+                    <h3>What a message leaves behind</h3>
+                    <ul>
+                        <li>
+                            <strong>The message.</strong> The received copy of each message is
+                            deleted after 30 days.
+                        </li>
+                        <li>
+                            <strong>A held message.</strong> A message is held for a coach to look
+                            at, and not passed on, when for instance its sender is neither a
+                            coach nor a contact of the team, the list's settings do not let that
+                            sender write to it, or it fails the checks that it comes from the
+                            sender it names.
+                            The team's coaches are usually told by email, in a notice that gives
+                            the sender's name and address, the subject and the opening of the
+                            message (about 300 characters). A held message is removed once it is
+                            14 days old, the next time a coach opens the team's email lists.
+                        </li>
+                        <li>
+                            <strong>The activity log.</strong> For each of the team's list
+                            addresses a message was sent to, the team's activity log keeps a
+                            line: the sender's address and name, what kind of contact the sender
+                            is, the subject, the list, when, what happened to the message, to how
+                            many addresses it went (for a player's address, how many of those
+                            copies were the player's, the parents' and the coaches'), and the
+                            message's technical marks (its ids, how it reached the server, and
+                            the results of the spam and sender checks). The log is kept until
+                            the team is erased.
+                        </li>
+                        <li>
+                            <strong>Delivery records.</strong> Which addresses each relayed
+                            message went to, a coach's among them, and what became of it at each,
+                            is recorded too. A record of that kind is deleted once it is three to
+                            four months old, the next time a message goes out through the team's
+                            lists; a team that sends nothing more keeps what it has.
+                        </li>
+                    </ul>
+                </div>
+            </article>
+
+            <article class="docs-entry no-clip">
+                <div>
+                    <h3>When mail to an address fails</h3>
+                    <p>
+                        When a message cannot be delivered to an address, or the person who
+                        received it reports it as unwanted, the address is marked wherever it
+                        stands in a contact list, in every team that has it and not only the
+                        team whose message it was. The mark holds when, what kind of failure or
+                        report it was, up to 200 characters of the reason the receiving mail
+                        service gave, and, where that is known, which message it was. Each of
+                        those teams' logs keeps a line for it as well, naming the address.
+                    </p>
+                    <p>
+                        While a mark records a permanent failure or a report, list mail does not
+                        go to that address by way of that contact. A mark belongs to the entry
+                        it was put on, so the address can still get list mail another way. A
+                        team's coaches get its list mail as members of the team, and that way
+                        looks at no marks, so an address that is also a coach's goes on
+                        receiving it. And the same address entered again afterwards (as another
+                        kind of contact, on the list for a tournament or trip, or in the same
+                        contact after it had been taken out) starts without a mark.
+                    </p>
+                    <p>
+                        A mark stays until a coach clears it, the address or its contact is
+                        removed, or a later failure or report for the same address takes its
+                        place. A coach's address is taken from the team's members and not from a
+                        contact list, so it gets a mark and a line of this kind only where a
+                        coach has also entered it as a contact, for instance as a parent.
+                    </p>
+                </div>
+            </article>
+
+            <article class="docs-entry no-clip">
+                <div>
+                    <h3>What erasing reaches</h3>
+                    <p>
+                        <strong>Erasing a player</strong> deletes the player's contact and list
+                        address, and the contact of a parent who was listed only for that
+                        player. It removes the log lines for mail sent to the player's list
+                        address and for mail from, or failures at, the player's or that parent's
+                        email addresses, removes a held message to that list address or from
+                        those email addresses, and takes those email addresses out of the
+                        delivery records. It goes by the addresses as they stand when the player
+                        is erased.
+                    </p>
+                    <p>
+                        So some traces of an erased player can stay behind, among them:
+                    </p>
+                    <ul>
+                        <li>
+                            a log line, held message or delivery record written under an earlier
+                            name of the player's list address or of the team's lists, or naming
+                            an email address that has since been replaced. A log line stays
+                            until the team is erased;
+                        </li>
+                        <li>
+                            the player's list address, which is made from the player's name, in
+                            the delivery record of a message that was sent to it and also
+                            reached somebody else, a coach for instance, until that record is
+                            deleted, and in the log line of another player whose list address
+                            got the same message, until that player or the team is erased;
+                        </li>
+                        <li>
+                            mail that arrives afterwards. A message sent to the erased player's
+                            list address is not passed on, but it is held like any other held
+                            message, and its log line names that address.
+                        </li>
+                    </ul>
+                    <p>
+                        <strong>Pickup players and their parents</strong> have no player record,
+                        so no erasure of a player reaches them. Their contacts stay until a
+                        coach removes them or that tournament's or trip's list, or the team is
+                        erased, and the log lines for their mail stay until the team is erased.
+                    </p>
+                    <p>
+                        <strong>Erasing the team</strong> deletes its contacts, its lists, its
+                        activity log, its held messages and its delivery records. What deleting
+                        your own account leaves with a team's lists is under
+                        <a href="#deletion">Deleting things</a>.
+                    </p>
+                </div>
+            </article>
+        </section>
+
         <section class="docs-section" id="never">
             <div class="docs-section-head">
                 <h2>What Breakside doesn't do</h2>
@@ -592,44 +771,13 @@
                             <strong>Mail sent to a team's email lists.</strong> The received copy
                             of each message is deleted after 30 days. A message held for a coach to
                             look at is removed once it is 14 days old, the next time a coach opens
-                            the team's email lists. For each of the team's list addresses a
-                            message was sent to, the team's activity log keeps a line: the
-                            sender's address and name, the subject, the list, when, what happened
-                            to the message and to how many addresses it went, and the message's
-                            technical marks (its ids and the results of the spam and sender
-                            checks). When a message cannot
-                            be delivered to an address, or the person who received it reports it
-                            as unwanted, the address is marked wherever it stands in a contact
-                            list, in every team that has it and not only the team whose message
-                            it was. The mark holds when, what kind of failure or report it was,
-                            up to 200 characters of the reason the receiving mail service gave,
-                            and, where that is known, which message it was. Each of those teams'
-                            logs keeps a line for it as well, naming the address. While a mark
-                            records a permanent failure or a report, list mail does not go to
-                            that address by way of that contact. There is one exception: a
-                            team's coaches get its list mail as members of the team, and that
-                            way looks at no marks, so an address that is also a coach's goes on
-                            receiving it. A mark stays until a coach clears it, the address or
-                            its contact is removed, or a later failure or report for the same
-                            address takes its place. A coach's address is taken from the team's
-                            members and not from a contact list, so it gets a mark and a line of
-                            this kind only where a coach has also entered it as a contact, for
-                            instance as a parent. The log is kept until the team is erased;
-                            erasing a player removes the lines for mail sent to that player's
-                            own list address, and the lines for mail from, or failures at, the
-                            player's email address or the address of a guardian who was listed
-                            only for them. Which addresses each relayed message went to, a
-                            coach's among them, and what became of it at each, is recorded too.
-                            A record of that kind is deleted once it is three to four months
-                            old, the next time a message goes out through the team's lists; a
-                            team that sends nothing more keeps what it has. Erasing a player
-                            takes the same addresses out of these records, and erasing the team
-                            deletes them. One trace of an erased player can stay behind: the
-                            player's own list address, which is made from the player's name. It
-                            stays in the record of a message that was sent to it and also
-                            reached somebody else, a coach for instance, until that record is
-                            deleted, and in the log line of another player whose list address
-                            got the same message, until that player or the team is erased.
+                            the team's email lists. The record of where each relayed message was
+                            delivered is deleted once it is three to four months old, the next
+                            time a message goes out through the team's lists. The team's activity
+                            log is kept until the team is erased. What each of these holds, what
+                            is kept about an address that mail could not be delivered to, and
+                            what an erasure reaches, is under
+                            <a href="#mail">Team email lists</a>.
                         </li>
                         <li>
                             <strong>What goes by itself:</strong> a share link stops working on the
@@ -665,6 +813,12 @@
                         score, the points, and the play-by-play are all still there. What changes is
                         that the plays which used to carry that player's name now read
                         <strong>Removed Player</strong> instead. The play stays; the person doesn't.
+                    </p>
+                    <p>
+                        Where the team uses email lists, erasing the player also deletes the
+                        player's contact and list address. Some of the team's mail records can
+                        still spell that address afterwards; which ones is under
+                        <a href="#mail">Team email lists</a>.
                     </p>
                 </div>
             </article>
@@ -705,12 +859,17 @@
                         only member is erased along with the account, once you confirm.
                     </p>
                     <p>
-                        Where a team that carries on uses email lists, three things with your
-                        address stay with that team: the lines of its mail log for messages you
-                        sent to its lists, which hold your address and name; the record of list
-                        mail delivered to your address, until that record is deleted (see
-                        <em>How long it's kept</em>); and your address in a contact list, if a
-                        coach entered it there, for as long as that entry is kept.
+                        Where a team that carries on uses email lists, deleting your account does
+                        not take your address out of what those lists hold. Staying with that
+                        team are: the lines of its activity log for messages you sent to its
+                        lists, which hold your address and name, for a test message you asked
+                        for, which holds your name, and for a failure or report recorded at your
+                        address; a message of yours that is being held, until a coach deals with
+                        it or it is removed; the record of mail delivered to your address
+                        through those lists, until that record is deleted; and your address in
+                        the team's contacts, if a coach entered it there, for as long as that
+                        entry is kept. List mail can keep reaching you through such an entry.
+                        See <a href="#mail">Team email lists</a>.
                     </p>
                 </div>
             </article>
