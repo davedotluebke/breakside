@@ -16,6 +16,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { runBoot, repoRoot } from './bootPage.mjs';
+import { scriptCode, scriptLines } from './sourceText.mjs';
 import { leaveUnlessAtAppAddress } from '../../utils/appAddress.js';
 import {
     LANDING_PAGE, HOP_MARK, landingHopAddress, leaveForLanding, cameBackFromLanding, addressWithoutHopMark,
@@ -37,9 +38,9 @@ function locationAt(href) {
     return location;
 }
 
-/** Source with whole-line and block comments taken out. */
+/** A script without its comment lines (./sourceText.mjs says what that leaves in). */
 function code(path) {
-    return read(path).replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    return scriptCode(read(path));
 }
 
 /** Every script of ours that the site serves. */
@@ -113,33 +114,100 @@ test('taking the mark off keeps the path and the query', () => {
         '/?open=mail&team=Team-A-1a2b');
 });
 
+/*
+ * The places, outside the helper, where a served script spells the landing
+ * page's address. None of them is the app leaving for that page.
+ */
+const ADDRESS_SPELLED_ELSEWHERE = {
+    // /join/<code> is sent on to the join page, which is another page.
+    'boot.js': ["location.replace('/landing/join.html?code=' + m[1])"],
+    // Where a password-reset link comes back to: the sign-in service is told
+    // it, and nobody is sent there by this line.
+    'landing/landing.js': ["redirectTo: window.location.origin + '/landing/?reset=true'"],
+    // A link the visitor may follow, to the install instructions.
+    'main.js': ["instructionsLink.href = '/landing/#install'"],
+};
+
+/** The landing page's address as text: /landing, and no more of a name after it. */
+const ADDRESS_TEXT = /\/landing(?![\w-])/;
+/** The helper's own names for the address, the hop and the mark. */
+const HELPER_PIECES = /\b(?:LANDING_PAGE|landingHopAddress|HOP_MARK)\b/;
+
+/**
+ * The lines of a script, other than its comment lines, that spell the
+ * landing page's address or use one of the helper's names for it; the
+ * places in `known` are taken out of a line before it is looked at.
+ */
+function addressLines(path, source, known = []) {
+    const found = [];
+    scriptLines(source).forEach((line, i) => {
+        const rest = known.reduce((text, place) => text.split(place).join(''), line);
+        if (ADDRESS_TEXT.test(rest) || HELPER_PIECES.test(rest)) found.push(`${path}:${i + 1}: ${line.trim()}`);
+    });
+    return found;
+}
+
 test('every hop the app makes to the landing page goes through the helper', () => {
     // A hop made any other way carries no mark, and the app could not tell
-    // that it came back.
-    const direct = /(?:location(?:\.href)?\s*=|location\.(?:assign|replace)\()\s*['"`]\/landing\/(?:index\.html)?['"`#?]/;
+    // that it came back. A test cannot know where a script will send the
+    // page, so this one asks for something it can see: outside the helper,
+    // no served script spells the landing page's address, or uses the
+    // helper's names for it, anywhere but in the places listed above. That
+    // covers an address assigned to the page, to its path, opened as a
+    // window, kept in a variable first, or written without its last slash.
     const scripts = shippedScripts();
-    assert.ok(scripts.includes('main.js') && scripts.includes('teams/accountDeletion.js'), 'the scan sees the app');
-    for (const path of scripts) {
-        if (path === 'utils/landingHop.js') continue;
-        assert.ok(!direct.test(code(path)), `${path} goes to the landing page without the helper`);
+    for (const path of ['main.js', 'teams/accountDeletion.js', 'landing/join.js', 'service-worker.js']) {
+        assert.ok(scripts.includes(path), `the scan sees ${path}`);
     }
-    // And the scan can see one: the helper itself is such a hop, spelled out.
-    assert.ok(direct.test("window.location.href = '/landing/';"));
-    assert.ok(direct.test('location.replace("/landing/#x")'));
-    assert.ok(direct.test("location = '/landing/index.html'"));
-    // That scan reads an address written out where the page is sent. A hop
-    // put together from the helper's own pieces would get past it, so those
-    // stay in the helper: no other script names the address or its constant.
-    const pieces = /\b(?:LANDING_PAGE|landingHopAddress|HOP_MARK)\b/;
-    for (const path of scripts) {
-        if (path === 'utils/landingHop.js') continue;
-        assert.ok(!pieces.test(code(path)), `${path} takes the landing page's address from the helper`);
+    for (const path of Object.keys(ADDRESS_SPELLED_ELSEWHERE)) {
+        assert.ok(scripts.includes(path), `${path} is still a served script`);
+        for (const place of ADDRESS_SPELLED_ELSEWHERE[path]) {
+            assert.ok(read(path).includes(place), `${path} still has: ${place}`);
+        }
     }
-    assert.ok(pieces.test('location.href = LANDING_PAGE;'));
-    // What neither sees: an address assembled out of parts at run time, and
-    // the links a visitor follows (index.html has three to /landing/). A
-    // link is not the app leaving; off line it comes back to the app's page
-    // like any address that cannot be had, and the app goes on from there.
+    const found = scripts
+        .filter(path => path !== 'utils/landingHop.js')
+        .flatMap(path => addressLines(path, read(path), ADDRESS_SPELLED_ELSEWHERE[path]));
+    assert.deepEqual(found, [], 'the landing page\'s address, spelled outside the helper');
+
+    // The scan sees each of these.
+    for (const hop of [
+        "window.location.href = '/landing/';",
+        'location.replace("/landing/#x")',
+        "location = '/landing/index.html'",
+        "window.location.pathname = '/landing/';",
+        "const whereTo = '/landing/'; window.location.href = whereTo;",
+        "window.location.href = '/landing';",
+        "window.open('/landing/', '_self');",
+        "window.location.href = window.location.origin + '/landing/';",
+        'location.href = LANDING_PAGE;',
+        'location.href = landingHopAddress();',
+        "location.href = '/landing/' + HOP_MARK;",
+        "doSomething(); // then on to '/landing/'",
+    ]) {
+        assert.equal(addressLines('x.js', hop).length, 1, hop);
+    }
+    // Also below a line comment that holds a slash-star, where a remover of
+    // comments by pattern would have taken the code for a comment.
+    assert.equal(addressLines('x.js', "// same-origin /api/* and the rest\nlocation.href = '/landing/';\n/* end */").length, 1);
+    // And it leaves these alone: the helper's file name, a comment line, a
+    // word that only begins the same way.
+    for (const fine of [
+        "import { leaveForLanding } from '../utils/landingHop.js';",
+        "// the visitor is sent to /landing/ from here",
+        "/* '/landing/' */",
+        "fetch('/landing-pages.json');",
+        'leaveForLanding(window.location);',
+    ]) {
+        assert.deepEqual(addressLines('x.js', fine), [], fine);
+    }
+    // What it cannot see: an address put together at run time from pieces
+    // that do not spell it, and the links in the pages themselves
+    // (index.html has three to /landing/). A link is not the app leaving;
+    // off line it comes back to the app's page like any address that cannot
+    // be had, and the app goes on from there. And the price of reading
+    // whole lines: a comment at the end of a line of code may not spell the
+    // address or the helper's names either.
 
     for (const path of ['main.js', 'teams/accountDeletion.js', 'auth/auth.js']) {
         assert.match(code(path), /leaveForLanding\(window\.location\)/, path);

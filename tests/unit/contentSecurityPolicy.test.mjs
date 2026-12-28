@@ -36,6 +36,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, relative } from 'node:path';
+import { scriptCode } from './sourceText.mjs';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const read = path => readFileSync(join(repoRoot, path), 'utf8');
@@ -317,13 +318,15 @@ function shippedFiles() {
     return files.sort();
 }
 
-/** Source with whole-line and block comments taken out. */
+/**
+ * Source with its comments taken out: a page's and a stylesheet's by their
+ * one comment form, a script's a line at a time (./sourceText.mjs says why).
+ */
 function code(path) {
-    let text = read(path);
+    const text = read(path);
     if (path.endsWith('.html')) return text.replace(/<!--[\s\S]*?-->/g, '');
-    text = text.replace(/\/\*[\s\S]*?\*\//g, '');
-    if (path.endsWith('.js')) text = text.replace(/^\s*\/\/.*$/gm, '');
-    return text;
+    if (path.endsWith('.js')) return scriptCode(text);
+    return text.replace(/\/\*[\s\S]*?\*\//g, '');
 }
 
 test('the scan below sees the app (so an empty result means something)', () => {

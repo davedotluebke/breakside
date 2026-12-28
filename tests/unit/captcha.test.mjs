@@ -22,6 +22,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { scriptLines } from './sourceText.mjs';
 
 import { createCaptcha, describeCaptchaError } from '../../auth/captcha.js';
 
@@ -158,22 +159,85 @@ const answerOf = async (request) => {
     return answer;
 };
 
-/**
- * The highest stacking order any shipped stylesheet, script or page gives an
- * element, the sign-in check's own two files left out.
+/*
+ * Where the sign-in check's strip stands among everything else the app
+ * places on a page: read from the served stylesheets, scripts and pages.
  *
- * It can be read off only where each order is written out as a number, so
- * the scan also fails on one that is not (a custom property, a calculation,
- * a variable). What it cannot weigh is the browser's top layer, which lies
- * above every stacking order: the scan fails on a modal <dialog> or a
- * popover too, and the app has neither. (A video gone full screen is in that
- * layer; the home page has one, and nobody signs in under it.)
+ * A stacking order can be weighed only where it is written out as a whole
+ * number, so each mention of one is either read or refused:
+ *
+ *   read      z-index: 5 in a stylesheet or a style attribute; zIndex = 5,
+ *             zIndex: 5, 'z-index': '5', ['z-index'] = 5 and
+ *             setProperty('z-index', '5') in a script
+ *   harmless  auto and the keywords that hand the choice back (inherit,
+ *             initial, unset, revert), an empty string (an order taken
+ *             off), a comparison, a value only read (getPropertyValue), and
+ *             the name in running text (followed by a word, as in
+ *             "transition: z-index 0.2s" or a sentence)
+ *   refused   anything else after a colon, a comma or an assignment: a
+ *             custom property, a calculation, a variable, a number written
+ *             as 1e12 or 0x7fffffff, a compound assignment
+ *
+ * Comment lines of scripts and stylesheets are left out as ./sourceText.mjs
+ * does it; a comment at the end of a line is read with its line.
+ *
+ * The browser's top layer lies above every stacking order and cannot be
+ * weighed at all, so each way into it is refused by name: a modal <dialog>
+ * (showModal), a popover (the attribute, the property, showPopover,
+ * togglePopover) and full screen. The home page's demo video goes full
+ * screen; that one place is named below, and nobody signs in under it. A
+ * function of the app's own that happened to be called showModal would be
+ * refused too: the scan reads names, not what they belong to.
+ */
+const TOP_LAYER = /\.showModal\(|\.showPopover\(|\.togglePopover\(|\.popover\s*=(?!=)|<[a-zA-Z][^<>]*\spopover[=\s>]|setAttribute\(\s*['"]popover['"]|[rR]equestFull[sS]creen\(|webkitEnterFullscreen\(/g;
+const TOP_LAYER_KNOWN = {
+    // The Field Mode demo video on the home page.
+    'landing/landing.js': ['fieldDemoVideo.requestFullscreen()', 'fieldDemoVideo.webkitEnterFullscreen()'],
+};
+
+/**
+ * Every stacking order `text` gives, and every mention the scan refuses.
+ * `path` says what kind of file it is and is named in what is refused.
+ */
+function stackingOrdersIn(path, text) {
+    const orders = [];
+    const refused = [];
+    const lines = /\.(js|css)$/.test(path) ? scriptLines(text) : String(text).split('\n');
+    lines.forEach((line, i) => {
+        const where = `${path}:${i + 1}`;
+        for (const m of line.matchAll(/z-index|zIndex(?![\w$])/g)) {
+            // A quoted name closes its quote, and a bracketed one its bracket.
+            const after = line.slice(m.index + m[0].length).replace(/^['"`]?\s*\]?/, '');
+            const sep = after.match(/^\s*(===?|!==?|[<>]=?|[-+*/%&|^?]{1,3}=|[:,=])/);
+            if (!sep) continue;                               // running text, a value only read, the end of a line
+            const op = sep[1];
+            if (/^(===?|!==?|[<>]=?)$/.test(op)) continue;    // a comparison
+            if (op.length > 1) { refused.push(`${where}: ${line.trim()}`); continue; }   // += and its kind
+            const given = after.slice(sep[0].length);
+            if (/^\s*(['"`])\1\s*([;,)}]|$)/.test(given)) continue;    // '' : an order taken off
+            const value = given.replace(/^\s*['"`]?/, '');
+            if (/^(auto|inherit|initial|unset|revert|revert-layer)(?![\w-])/.test(value)) continue;
+            const number = value.match(/^-?\d+(?![\w.])/);
+            if (number) orders.push(Number(number[0]));
+            else refused.push(`${where}: ${line.trim()}`);
+        }
+        const known = TOP_LAYER_KNOWN[path] || [];
+        const rest = known.reduce((s, place) => s.split(place).join(''), line);
+        if (rest.match(TOP_LAYER)) refused.push(`${where}: ${line.trim()}`);
+    });
+    return { orders, refused };
+}
+
+/**
+ * The highest stacking order any served stylesheet, script or page gives an
+ * element, the sign-in check's own two files left out.
  */
 function highestStackingOrderElsewhere() {
     const skip = new Set(['node_modules', 'tests', 'docs', 'data', 'scripts', 'breakside_server', 'breakside_vision']);
     const own = new Set(['auth/captcha.js', 'landing/captcha.js']);
     let highest = 0;
     let filesRead = 0;
+    const refused = [];
     const walk = (dir) => {
         for (const entry of readdirSync(join(repoRoot, dir), { withFileTypes: true })) {
             const path = dir ? `${dir}/${entry.name}` : entry.name;
@@ -181,22 +245,98 @@ function highestStackingOrderElsewhere() {
             if (entry.isDirectory()) { walk(path); continue; }
             if (!/\.(css|js|html)$/.test(entry.name) || own.has(path)) continue;
             filesRead += 1;
-            const text = read(path);
-            for (const m of text.matchAll(/z-index['"]?\s*[:,]\s*['"]?(\d+)|zIndex\s*[=:]\s*['"]?(\d+)/g)) {
-                highest = Math.max(highest, Number(m[1] || m[2]));
-            }
-            for (const m of text.matchAll(/z-index\s*:\s*(\S)|zIndex\s*[=:]\s*['"]?(\S)/g)) {
-                assert.match(m[1] || m[2], /[\d-]/, `${path} gives a stacking order that is not written as a number`);
-            }
-            assert.ok(!/\.showModal\(|\.showPopover\(|<[a-zA-Z][^<>]*\spopover[=\s>]|setAttribute\(\s*['"]popover['"]/.test(text),
-                `${path} puts something in the top layer, above every stacking order`);
+            const found = stackingOrdersIn(path, read(path));
+            highest = Math.max(highest, ...found.orders);
+            refused.push(...found.refused);
         }
     };
     walk('');
+    assert.deepEqual(refused, [], 'a stacking order the scan cannot weigh, or a way into the top layer');
     assert.ok(filesRead > 100, 'the scan sees the app');
     assert.ok(highest >= 10000, 'and its dialogs and toasts');
+    for (const [path, places] of Object.entries(TOP_LAYER_KNOWN)) {
+        for (const place of places) assert.ok(read(path).includes(place), `${path} still has: ${place}`);
+    }
     return highest;
 }
+
+test('the stacking-order scan reads each spelling of an order, or refuses it', () => {
+    const scan = (text, path = 'x.js') => stackingOrdersIn(path, text);
+    // Read, whichever way it is written.
+    for (const [text, order, path] of [
+        ['.x { z-index: 2147483647; }', 2147483647, 'x.css'],
+        ['.x { position: fixed; z-index:12 !important }', 12, 'x.css'],
+        ['<div style="position:fixed;z-index:9;top:0">', 9, 'x.html'],
+        ['el.style.zIndex = 7;', 7],
+        ["el.style.zIndex = '8';", 8],
+        ["Object.assign(el.style, { zIndex: 10 });", 10],
+        ["Object.assign(el.style, { 'z-index': '11' });", 11],
+        ["el.style['z-index'] = 2147483647;", 2147483647],
+        ["el.style.setProperty('z-index', '13');", 13],
+        ['.x { z-index: -1; }', -1, 'x.css'],
+    ]) {
+        assert.deepEqual(scan(text, path), { orders: [order], refused: [] }, text);
+    }
+    // Refused: an order that is not a whole number written out.
+    for (const [text, path] of [
+        ['.x { z-index: var(--top); }', 'x.css'],
+        ['.x { z-index: calc(1 + 2); }', 'x.css'],
+        ["el.style.setProperty('z-index', order);"],
+        ["Object.assign(el.style, { 'z-index': order });"],
+        ['el.style.zIndex = order;'],
+        ['el.style.zIndex = 1e12;'],
+        ['el.style.zIndex = 0x7fffffff;'],
+        ['el.style.zIndex = 2147483647n;'],
+        ["el.style.zIndex = '' + order;"],
+        ['el.style.zIndex += 5;'],
+        ['el.style.zIndex ??= 99999;'],
+        ['el.style.zIndex = `${order}`;'],
+    ]) {
+        const found = scan(text, path);
+        assert.deepEqual(found.orders, [], text);
+        assert.equal(found.refused.length, 1, text);
+    }
+    // Refused: the ways into the top layer.
+    for (const text of [
+        'dialog.showModal();',
+        'el.showPopover();',
+        "el.popover = 'manual'; el.togglePopover(true);",
+        "el.setAttribute('popover', 'auto');",
+        'video.requestFullscreen();',
+        'video.webkitRequestFullscreen();',
+        'video.webkitEnterFullscreen();',
+    ]) {
+        assert.equal(scan(text).refused.length, 1, text);
+    }
+    assert.equal(scan('<div popover id="menu">', 'x.html').refused.length, 1);
+    // Harmless, and passed over.
+    for (const [text, path] of [
+        ['.x { z-index: auto; }', 'x.css'],
+        ['.x { z-index: inherit }', 'x.css'],
+        ['.x { transition: z-index 0.2s; will-change: z-index; }', 'x.css'],
+        ['/* z-index: above the toast */', 'x.css'],
+        ['/*\n * the strip has the highest z-index: see captcha.js\n */', 'x.css'],
+        ["el.style.zIndex = '';"],
+        ["if (el.style.zIndex === '5') {}"],
+        ["if (Number(el.style.zIndex) >= 5) {}"],
+        ["const order = getComputedStyle(el).getPropertyValue('z-index');"],
+        ["el.style.removeProperty('z-index');"],
+        ['// the toast has a z-index of its own', 'x.js'],
+        ['const zIndexes = [];'],
+        ["if (el.popover === 'auto') {}"],
+        ['.popover { color: red; }', 'x.css'],
+    ]) {
+        assert.deepEqual(scan(text, path || 'x.js'), { orders: [], refused: [] }, text);
+    }
+    // What the scan gets wrong, it gets wrong towards refusing: a comment
+    // at the end of a line that spells an order in words, and a function
+    // of the app's own with a top-layer name.
+    assert.equal(scan('.x { color: red; } /* z-index: above the toast */', 'x.css').refused.length, 1);
+    assert.equal(scan('panel.showModal(game);').refused.length, 1);
+    // The home page's video is the one way into the top layer there is.
+    assert.deepEqual(scan('fieldDemoVideo.requestFullscreen().catch(() => {});', 'landing/landing.js').refused, []);
+    assert.equal(scan('otherVideo.requestFullscreen();', 'landing/landing.js').refused.length, 1);
+});
 
 // ── the two copies ──────────────────────────────────────────────────────
 

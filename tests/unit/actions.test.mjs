@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { scriptCode } from './sourceText.mjs';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const read = path => readFileSync(join(repoRoot, path), 'utf8');
@@ -154,7 +155,7 @@ function shippedSources() {
 function withoutComments(path) {
     const text = read(path);
     if (path.endsWith('.html')) return text.replace(/<!--[\s\S]*?-->/g, '');
-    return text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    return scriptCode(text);
 }
 
 function namesIn(pattern) {

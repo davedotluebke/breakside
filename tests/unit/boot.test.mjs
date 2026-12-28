@@ -15,6 +15,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runBoot, BOOT_SOURCE, repoRoot } from './bootPage.mjs';
+import { scriptCode } from './sourceText.mjs';
 
 const settings = theme => ({ breakside_advanced_settings: JSON.stringify({ 'display.theme': theme }) });
 const themeOf = page => page.html.getAttribute('data-theme');
@@ -517,7 +518,7 @@ test('the script takes the page only through its two parameters', () => {
     // Run with nothing else in reach: a bare `localStorage` or `location`
     // would be a ReferenceError here (and untestable in the cases above).
     assert.doesNotThrow(() => runBoot());
-    const code = BOOT_SOURCE.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    const code = scriptCode(BOOT_SOURCE);
     for (const bare of ['localStorage', 'matchMedia', 'MutationObserver', 'URLSearchParams']) {
         const uses = code.match(new RegExp(`(^|[^.\\w])${bare}\\b`, 'g')) || [];
         assert.deepEqual(uses, [], `${bare} is used without window.`);

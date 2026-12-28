@@ -16,6 +16,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runBoot, repoRoot } from './bootPage.mjs';
+import { scriptCode } from './sourceText.mjs';
 import { isAppAddress, appAddressFor, leaveUnlessAtAppAddress } from '../../utils/appAddress.js';
 
 const MODULE_PATH = join(repoRoot, 'utils', 'appAddress.js');
@@ -114,7 +115,7 @@ test('loaded anywhere else, the module sends the page to the root and throws', a
 // ── Where it sits ───────────────────────────────────────────────────────
 
 test('it is the first module main.js imports', () => {
-    const code = MAIN_SOURCE.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    const code = scriptCode(MAIN_SOURCE);
     const imports = code.match(/^\s*import\b[^;]*;/gm) || [];
     assert.ok(imports.length > 100, 'main.js imports the whole app');
     assert.equal(imports[0].trim(), "import './utils/appAddress.js';");
@@ -127,13 +128,13 @@ test('it is the first module main.js imports', () => {
 });
 
 test('it imports nothing, so nothing of the app can run before it', () => {
-    const code = MODULE_SOURCE.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    const code = scriptCode(MODULE_SOURCE);
     assert.ok(!/\bimport\b/.test(code), 'no static or dynamic import in utils/appAddress.js');
     assert.ok(!/\bawait\b/.test(code), 'and no top-level await: the check must be over before the next module starts');
 });
 
 test('the check is the last thing in the file, and it throws', () => {
-    const code = MODULE_SOURCE.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '').trim();
+    const code = scriptCode(MODULE_SOURCE).trim();
     assert.match(code, /if \(typeof window !== 'undefined' && window\.location && leaveUnlessAtAppAddress\(window\.location\)\) \{\s*throw new Error\([^)]*\);\s*\}$/);
 });
 
