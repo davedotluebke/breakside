@@ -62,6 +62,16 @@ test.describe('controls wired by name', () => {
       await route.fulfill({ response, json: { ...body, build: 'a-newer-build' } });
     });
     await goToApp(page);
+    // While the server's copy is the build the page is, the toast gives the
+    // version and offers nothing to press. (The toast is put up after the
+    // check for a newer build has come back.)
+    await page.locator('#syncStatusContainer .sync-status-info').click();
+    const current = toasts(page).filter({ hasText: 'Version:' });
+    await expect(current).toBeVisible();
+    await expect(current).not.toContainText('available');
+    await expect(page.locator('[data-app-action="update-app"]')).toHaveCount(0);
+
+    await goToApp(page);   // the toast goes with the page
     newerIsOut = true;
 
     await page.locator('#syncStatusContainer .sync-status-info').click();
@@ -72,8 +82,9 @@ test.describe('controls wired by name', () => {
 
     // A development host registers no service worker, so the updater says so
     // and stops there. That it says anything is the control reaching it,
-    // which is all this test shows: what the updater does where there is a
-    // worker (asks first during a game, then reloads) is not run here.
+    // which is all this half shows: what the updater does where there is a
+    // worker (asks first during a game, has the worker look for a newer
+    // copy of itself, deletes every cache, then reloads) is not run here.
     const said = new Promise<string>((resolve) => {
       page.once('dialog', async (dialog) => {
         const message = dialog.message();

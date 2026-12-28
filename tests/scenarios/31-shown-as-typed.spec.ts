@@ -56,10 +56,11 @@ async function tapField(page: Page, lengthFrac: number, widthFrac: number) {
  * it. The log is given a window too small to hold its lines, as a long game's
  * log has, so that it has a place to lose.
  *
- * With `coach` and `team`, as a coach of that name with a team of that name:
- * a test that finds its team on the teams screen needs both to be its own.
+ * With `coach` and `team`, as a coach of that name with a team of that name
+ * (ownCoachAndTeam() below says why a test wants its own). With `passes`,
+ * more placed plays: each a player's name and where on the field the catch is.
  */
-async function logTabWithOnePlacedPlay(page: Page, own: { coach?: string, team?: string } = {}) {
+async function logTabWithOnePlacedPlay(page: Page, own: { coach?: string, team?: string, passes?: [string, number, number][] } = {}) {
   if (own.coach) {
     await page.goto(`/?${TEST_PARAMS}&testUserId=${own.coach}`);
     await expect(page.locator('#selectTeamScreen')).toBeVisible({ timeout: 10_000 });
@@ -85,6 +86,13 @@ async function logTabWithOnePlacedPlay(page: Page, own: { coach?: string, team?:
   await page.locator(`${FIELD} .fp-chip`).filter({ hasText: 'Sam' }).click();
   await tapField(page, 0.30, 0.40);
   await expect(page.locator(`${FIELD} .fp-statusbar`)).toContainText('has the disc', { timeout: 5_000 });
+  // More placed plays, each a pass to another place on the field: something
+  // for a replay to move the disc along.
+  for (const [name, x, y] of own.passes || []) {
+    await page.locator(`${FIELD} .fp-chip`).filter({ hasText: name }).click();
+    await tapField(page, x, y);
+    await expect(page.locator(`${FIELD} .fp-statusbar`)).toContainText(`${name} has the disc`, { timeout: 5_000 });
+  }
   // Let the sync that follows the gesture land: the server holds the play,
   // and nothing changes the log behind the checks that follow.
   await page.waitForTimeout(4_500);
@@ -97,6 +105,22 @@ async function logTabWithOnePlacedPlay(page: Page, own: { coach?: string, team?:
   await expect(log.locator('[data-entry].rv-cur')).toHaveCount(1);
   await log.evaluate((el) => { el.style.flex = 'none'; el.style.height = '40px'; });
   return { log, lines };
+}
+
+/**
+ * A coach and a team that belong to this run of this test alone.
+ *
+ * Copies of a test that run side by side (--repeat-each) start in step, to
+ * the millisecond. As one coach with teams of one name they get in each
+ * other's way: a team is found on the Teams screen by its name, and a game's
+ * id is its team, its opponent and the millisecond it was started, so two
+ * copies can be handed one game and see each other's plays. A copy in
+ * another worker, a repeat and a retry each get their own.
+ */
+function ownCoachAndTeam(word: string) {
+  const info = test.info();
+  const tag = `${info.workerIndex}-${info.repeatEachIndex}-${info.retry}-${Date.now().toString(36)}`;
+  return { coach: `${word.toLowerCase()}-coach-${tag}`, team: `${word} Team ${tag}` };
 }
 
 /** Who the last play of the game on screen says caught the disc. */
@@ -120,8 +144,23 @@ async function correctReceiverFromTheLog(page: Page, name: string) {
   await page.click('.rv-editbtn');
   const sheet = page.locator('.rv-edit');
   await expect(sheet).toBeVisible();
-  await sheet.locator(`.rv-edit-row[data-role="receiver"] .fp-chip[data-pname="${name}"]`).click();
-  await expect.poll(() => lastReceiver(page), 'the play in the game was changed').toBe(name);
+  const chip = sheet.locator(`.rv-edit-row[data-role="receiver"] .fp-chip[data-pname="${name}"]`);
+  await expect(chip).toBeVisible();
+  // The tap and the look at the game are one turn of the page's script, so
+  // what is read is what the editor itself wrote into the game on screen. A
+  // correction made to some other copy of the game, sent to the server and
+  // pulled back a moment later, reads the same after a wait; it is not what
+  // is meant here, and with no network it would never arrive.
+  const receiver = await chip.evaluate(async (el) => {
+    const { currentGame } = await import('/utils/helpers.js');
+    (el as HTMLElement).click();
+    const game = currentGame();
+    const point = game.points[game.points.length - 1];
+    const possession = point.possessions[point.possessions.length - 1];
+    const event = possession.events[possession.events.length - 1];
+    return event.receiver ? event.receiver.name : null;
+  });
+  expect(receiver, 'the tap changed the play in the game on screen').toBe(name);
   await expect(page.locator('#toastContainer .toast').filter({ hasText: 'no longer in the game' })).toHaveCount(0);
 }
 
@@ -176,7 +215,7 @@ test.describe('shown as typed', () => {
   });
 
   test('the Log tab: a name is text, and a log with nothing new is left as it is', async ({ page }) => {
-    const { log, lines } = await logTabWithOnePlacedPlay(page);
+    const { log, lines } = await logTabWithOnePlacedPlay(page, ownCoachAndTeam('Log'));
     // The point's roster line lists the seven players, this one among them.
     await expect(lines.filter({ hasText: ODD_NAME })).not.toHaveCount(0);
     await expect(log.locator('b, i, u'), 'no element was made out of a name').toHaveCount(0);
@@ -230,7 +269,14 @@ test.describe('shown as typed', () => {
     // Lines that something else has rewritten are not taken for the app's
     // own: the next refresh puts the log back.
     await log.evaluate((el) => { el.innerHTML = '<div class="game-log-line">not the log</div>'; });
-    await page.evaluate(() => (window as any).updateGameLogEvents());
+    // The lines written anew carry the replay's mark as soon as they are
+    // there. Nothing was added to the game, so the replay, which is
+    // following the game, has no step to take that would mark them later.
+    const markedAtOnce = await page.evaluate(() => {
+      (window as any).updateGameLogEvents();
+      return document.querySelectorAll('#gameLogEvents [data-entry].rv-cur').length;
+    });
+    expect(markedAtOnce, 'the replay marked its line in the rebuilt log, in the same turn').toBe(1);
     await expect(lines).toHaveCount(lineCount);
     await expect(log).not.toContainText('not the log');
     await log.evaluate((el) => { el.scrollTop = 0; });
@@ -255,14 +301,17 @@ test.describe('shown as typed', () => {
     await expect(log.locator('[data-entry].rv-cur'), 'the replay marked its line in the rebuilt log').toHaveCount(1);
   });
 
-  test('the Log tab: plays that come back from the server reading the same leave the lines standing, and the replay shows and edits them as they are now', async ({ page }) => {
-    const { log, lines } = await logTabWithOnePlacedPlay(page);
+  test('the Log tab: plays that come back from the server reading the same leave the lines standing, and the replay, paused on one, shows and edits it as it is now', async ({ page }) => {
+    const { log, lines } = await logTabWithOnePlacedPlay(page, ownCoachAndTeam('Pulled'));
     const lineCount = await lines.count();
     expect(await log.evaluate(el => el.scrollHeight > el.clientHeight + 40), 'the log is long enough to scroll').toBe(true);
 
-    // What a Line Coach's screen does whenever the server's copy moves, and
-    // any screen on waking: take the server's copy, then redraw. The plays
-    // come back as new objects that read exactly as the old ones did.
+    // What a Line Coach's screen does whenever the server's copy moves:
+    // take the server's copy, then redraw. (Its refresh loop redraws by
+    // itself; the test asks for the same redraw through the game screen's
+    // own listener. A screen that wakes takes the copy too, but is redrawn
+    // only when a play has changed.) The plays come back as new objects that
+    // read exactly as the old ones did.
     const pulled = await page.evaluate(async () => {
       const { currentGame } = await import('/utils/helpers.js');
       const { refreshGameStateFromCloud } = await import('/store/sync.js');
@@ -337,9 +386,11 @@ test.describe('shown as typed', () => {
     // Joining builds the game anew from what the device holds: the same
     // plays, as new objects, shown in the Log tab the visit before left
     // behind, and by the replay that goes with it.
-    const tag = Date.now().toString(36);
-    const team = `Rejoin Team ${tag}`;
-    const { lines } = await logTabWithOnePlacedPlay(page, { coach: `rejoin-coach-${tag}`, team });
+    // The team is found again by its name on the Teams screen, so the coach
+    // and the team are this run's own.
+    const own = ownCoachAndTeam('Rejoin');
+    const team = own.team;
+    const { lines } = await logTabWithOnePlacedPlay(page, own);
     const lineCount = await lines.count();
     // Nothing of the game is still waiting to be sent.
     await expect.poll(() => page.evaluate(() => {
@@ -376,6 +427,66 @@ test.describe('shown as typed', () => {
     expect(await lastReceiver(page)).toBe(ODD_NAME);
     await correctReceiverFromTheLog(page, 'Carol');
     await expect(lines.last()).toContainText('Carol');
+  });
+
+  test('the Log tab: a refresh in the middle of a running replay leaves the disc to finish its flight', async ({ page }) => {
+    const { lines } = await logTabWithOnePlacedPlay(page, {
+      ...ownCoachAndTeam('Replay'), passes: [['Bob', 0.55, 0.75], ['Carol', 0.70, 0.30]],
+    });
+    const lineCount = await lines.count();
+    // Back to the first placed play, paused there. Play then steps on to the
+    // first pass, and the disc glides to the catch; a second pass is still
+    // to come, so the replay is running while it does.
+    await lines.nth(lineCount - 3).click();
+    await expect(lines.nth(lineCount - 3)).toHaveClass(/\brv-cur\b/);
+    // Every sync and every toast refreshes the log. One that arrives during
+    // the flight finds the lines reading as before, tells the replay, and
+    // the replay reads the game again without drawing the field afresh: a
+    // fresh drawing would put the disc at the catch at once.
+    //
+    // Play is pressed from inside the page, so that the watch for the flight
+    // is running before the replay starts and sees the first one begin.
+    const flight = await page.evaluate(() => new Promise<null | Record<string, unknown>>((resolve) => {
+      const el = document.getElementById('gameLogEvents')!;
+      const all = () => [...el.querySelectorAll('[data-entry]')] as any[];
+      const disc = document.querySelector('.rv-root .rv-disc') as HTMLElement;
+      const playButton = document.querySelector('.rv-root .rv-play') as HTMLElement;
+      const started = Date.now();
+      const look = () => {
+        const gliding = !disc.hidden && disc.classList.contains('rv-fly') && parseFloat(disc.style.transitionDuration) > 0;
+        if (!gliding) {
+          if (Date.now() - started > 10_000) return resolve(null);
+          return requestAnimationFrame(look);
+        }
+        const before = disc.style.transitionDuration;
+        all()[0].keptByTest = true;
+        (window as any).updateGameLogEvents();
+        resolve({
+          before,
+          after: disc.style.transitionDuration,
+          flying: disc.classList.contains('rv-fly'),
+          kept: all()[0].keptByTest === true,
+          // Which line the replay is on, counted from the last, and whether
+          // it is still running (its button then offers Pause).
+          fromLast: all().length - 1 - all().findIndex(line => line.classList.contains('rv-cur')),
+          button: playButton.title,
+        });
+      };
+      playButton.click();
+      look();
+    }));
+    expect(flight, 'the replay moved the disc along the pass').not.toBeNull();
+    expect(flight!.fromLast, 'the flight looked at is the first pass, with one more to come').toBe(1);
+    expect(flight!.button, 'so the replay is still running').toBe('Pause');
+    expect(flight!.kept, 'the lines read the same, so they were left standing').toBe(true);
+    expect(flight!.after, 'the disc goes on gliding for as long as it was going to').toBe(flight!.before);
+    expect(flight!.flying, 'and is still in flight').toBe(true);
+    // The replay runs out at the last play and stops there.
+    await expect(lines.last()).toHaveClass(/\brv-cur\b/, { timeout: 15_000 });
+    await expect(page.locator('.rv-root .rv-play')).toHaveAttribute('title', 'Play');
+    // Not looked at here: the flight of a replay's last play. The replay
+    // stops as that play starts to move, and a refresh that arrives during
+    // it draws the field as it then stands, the disc at the catch.
   });
 
   test('the replay field: a player icon is drawn from a name and a number', async ({ page }) => {
@@ -664,6 +775,35 @@ test.describe('shown as typed', () => {
     // The screen's state is the server's own, with the one count under test
     // set here; the answer about an address is made up whole.
     let held: unknown = '<b>3</b>';
+    // What the server is made to say of an address, by the name before its
+    // @: how many addresses the contact has, which of them this one is, and
+    // how the screen is to put that.
+    const places: Record<string, [unknown, unknown, string]> = {
+      // One address: nothing to count.
+      single: [1, 1, 'the address of'],
+      // A count that is a string, even one that reads as a number, is no count.
+      text: ['3', 1, 'the address of'],
+      // The first and the last of two, the commonest case with a count above one.
+      first: [2, 1, 'the first of 2 addresses on'],
+      last: [2, 2, 'the second of 2 addresses on'],
+      middle: [3, 2, 'the second of 3 addresses on'],
+      // A place that is not a number, or is none of the places there are, is
+      // no place: the address is then one of them, and no more is said.
+      markup: [3, '<i>2</i>', 'one of 3 addresses on'],
+      beyond: [3, 4, 'one of 3 addresses on'],
+      between: [3, 1.5, 'one of 3 addresses on'],
+      nought: [3, 0, 'one of 3 addresses on'],
+      below: [3, -1, 'one of 3 addresses on'],
+      // Past the fifth a place is written as a number, with the ending the
+      // number takes when it is read out.
+      sixth: [30, 6, 'the 6th of 30 addresses on'],
+      eleventh: [30, 11, 'the 11th of 30 addresses on'],
+      twelfth: [30, 12, 'the 12th of 30 addresses on'],
+      thirteenth: [30, 13, 'the 13th of 30 addresses on'],
+      twentyfirst: [30, 21, 'the 21st of 30 addresses on'],
+      twentysecond: [30, 22, 'the 22nd of 30 addresses on'],
+      twentythird: [30, 23, 'the 23rd of 30 addresses on'],
+    };
     const lookup = (email: string, addressCount: unknown, addressIndex: unknown) => ({
       configured: true, email, member: null,
       contacts: [{
@@ -681,17 +821,8 @@ test.describe('shown as typed', () => {
         return route.fulfill({ response, json: { ...(await response.json()), quarantineCount: held } });
       }
       const email = url.searchParams.get('email') || '';
-      return route.fulfill({
-        response,
-        // A count that is a string, even one that reads as a number, is
-        // no count; a place that is not a number, or is none of the
-        // places there are, is no place.
-        json: email.startsWith('one') ? lookup(email, '3', 1)
-          : email.startsWith('two') ? lookup(email, 3, '<i>2</i>')
-          : email.startsWith('three') ? lookup(email, 3, 2)
-          : email.startsWith('four') ? lookup(email, 3, 4)
-          : lookup(email, 3, 1.5),
-      });
+      const [count, place] = places[email.split('@')[0]] || [1, 1];
+      return route.fulfill({ response, json: lookup(email, count, place) });
     });
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(String(error)));
@@ -712,18 +843,11 @@ test.describe('shown as typed', () => {
 
     // An address typed into the search box is looked up.
     const result = page.locator('#mailSearchResult');
-    await page.fill('#mailPeopleSearch', 'one@example.com');
-    await expect(result).toContainText(`one@example.com is the address of ${ODD_NAME} (other).`);
-    await page.fill('#mailPeopleSearch', 'two@example.com');
-    await expect(result).toContainText(`two@example.com is one of 3 addresses on ${ODD_NAME} (other).`);
-    await expect(result.locator('b, i, u')).toHaveCount(0);
-    // A place that is one is put into words.
-    await page.fill('#mailPeopleSearch', 'three@example.com');
-    await expect(result).toContainText(`three@example.com is the second of 3 addresses on ${ODD_NAME} (other).`);
-    await page.fill('#mailPeopleSearch', 'four@example.com');
-    await expect(result).toContainText(`four@example.com is one of 3 addresses on ${ODD_NAME} (other).`);
-    await page.fill('#mailPeopleSearch', 'five@example.com');
-    await expect(result).toContainText(`five@example.com is one of 3 addresses on ${ODD_NAME} (other).`);
+    for (const [name, [, , words]] of Object.entries(places)) {
+      await page.fill('#mailPeopleSearch', `${name}@example.com`);
+      await expect(result).toContainText(`${name}@example.com is ${words} ${ODD_NAME} (other).`);
+      await expect(result.locator('b, i, u'), `nothing in the answer for "${name}" is markup`).toHaveCount(0);
+    }
     expect(errors, 'no script error on the way').toEqual([]);
   });
 
