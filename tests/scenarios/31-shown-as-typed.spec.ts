@@ -98,6 +98,59 @@ test.describe('shown as typed', () => {
     await expect(status.locator('i, u')).toHaveCount(0);
   });
 
+  test('the Log tab: a name is text, and a log with nothing new is left as it is', async ({ page }) => {
+    await goToApp(page);
+    await createTeam(page, 'Test Team');
+    await openEditRoster(page);
+    for (const p of DEFAULT_PLAYERS.slice(0, 6)) {
+      await addPlayer(page, p.name, p.number, p.gender);
+    }
+    await addPlayer(page, ODD_NAME, '9', 'FMP');
+    await backToStartGame(page);
+    await startGame(page, 'offense');
+    await selectAllPlayers(page);
+    await startPoint(page);
+    // Let the post-start cloud-sync echo land, so nothing changes the log
+    // behind the checks below.
+    await page.waitForTimeout(4_500);
+
+    await page.click('#headerSegControl button[data-tab="log"]');
+    const log = page.locator('#gameLogEvents');
+    const lines = log.locator('[data-entry]');
+    // The point's roster line lists the seven players, this one among them.
+    await expect(lines.filter({ hasText: ODD_NAME })).not.toHaveCount(0);
+    await expect(log.locator('b, i, u'), 'no element was made out of a name').toHaveCount(0);
+
+    // The app refreshes the log often (every sync, every panel update). With
+    // nothing new to show it must leave the lines alone: rebuilding them
+    // would throw the coach's scroll position back to the bottom each time.
+    // A mark on the first line's element is gone if the lines were rebuilt.
+    const lineCount = await lines.count();
+    await lines.first().evaluate(el => { (el as any).keptByTest = true; });
+    for (let i = 0; i < 3; i++) {
+      await page.evaluate(() => (window as any).updateGameLogEvents());
+    }
+    expect(await lines.first().evaluate(el => (el as any).keptByTest === true),
+      'the first line is the same element after three refreshes').toBe(true);
+    await expect(lines).toHaveCount(lineCount);
+
+    // Something new does rebuild them, so the check above is not passing on
+    // a log that never updates.
+    await page.evaluate(async () => {
+      const { currentGame } = await import('/utils/helpers.js');
+      const { Possession, Other } = await import('/store/models.js');
+      const game = currentGame();
+      const point = game.points[game.points.length - 1];
+      const possession = new Possession(true);
+      possession.addEvent(new Other({ description: 'Checked by the test' }));
+      point.addPossession(possession);
+      (window as any).updateGameLogEvents();
+    });
+    await expect(log).toContainText('Checked by the test');
+    expect(await lines.first().evaluate(el => (el as any).keptByTest === true),
+      'the lines were rebuilt for the new event').toBe(false);
+  });
+
   test('the replay field: a player icon is drawn from a name and a number', async ({ page }) => {
     await goToApp(page);
     const result = await page.evaluate(async ({ name, number }) => {
