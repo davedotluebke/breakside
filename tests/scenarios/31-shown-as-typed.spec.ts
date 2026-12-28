@@ -20,6 +20,7 @@ import {
   goToApp, createTeam, openEditRoster, addPlayer, backToStartGame,
   startGame, selectAllPlayers, startPoint, DEFAULT_PLAYERS,
 } from '../helpers/app';
+import { TEST_PARAMS } from '../helpers/constants';
 
 // Building a team and a roster before the first assertion runs long on a
 // loaded machine.
@@ -54,10 +55,19 @@ async function tapField(page: Page, lengthFrac: number, widthFrac: number) {
  * writer: the replay view, which marks the line it is at and the lines after
  * it. The log is given a window too small to hold its lines, as a long game's
  * log has, so that it has a place to lose.
+ *
+ * With `coach` and `team`, as a coach of that name with a team of that name:
+ * a test that finds its team on the teams screen needs both to be its own.
  */
-async function logTabWithOnePlacedPlay(page: Page) {
-  await goToApp(page);
-  await createTeam(page, 'Test Team');
+async function logTabWithOnePlacedPlay(page: Page, own: { coach?: string, team?: string } = {}) {
+  if (own.coach) {
+    await page.goto(`/?${TEST_PARAMS}&testUserId=${own.coach}`);
+    await expect(page.locator('#selectTeamScreen')).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('#splashScreen')).toHaveCount(0, { timeout: 10_000 });
+  } else {
+    await goToApp(page);
+  }
+  await createTeam(page, own.team || 'Test Team');
   await openEditRoster(page);
   for (const p of DEFAULT_PLAYERS.slice(0, 6)) {
     await addPlayer(page, p.name, p.number, p.gender);
@@ -87,6 +97,32 @@ async function logTabWithOnePlacedPlay(page: Page) {
   await expect(log.locator('[data-entry].rv-cur')).toHaveCount(1);
   await log.evaluate((el) => { el.style.flex = 'none'; el.style.height = '40px'; });
   return { log, lines };
+}
+
+/** Who the last play of the game on screen says caught the disc. */
+const lastReceiver = (page: Page) => page.evaluate(async () => {
+  const { currentGame } = await import('/utils/helpers.js');
+  const game = currentGame();
+  const point = game.points[game.points.length - 1];
+  const possession = point.possessions[point.possessions.length - 1];
+  const event = possession.events[possession.events.length - 1];
+  return event.receiver ? event.receiver.name : null;
+});
+
+/**
+ * Correct the play the replay is on, from its editor: another receiver.
+ *
+ * The replay has to be working on the plays the game holds now, not on ones
+ * it held before, and its editor shows which: it changes a play only if that
+ * play is in the game, and says so when it is not.
+ */
+async function correctReceiverFromTheLog(page: Page, name: string) {
+  await page.click('.rv-editbtn');
+  const sheet = page.locator('.rv-edit');
+  await expect(sheet).toBeVisible();
+  await sheet.locator(`.rv-edit-row[data-role="receiver"] .fp-chip[data-pname="${name}"]`).click();
+  await expect.poll(() => lastReceiver(page), 'the play in the game was changed').toBe(name);
+  await expect(page.locator('#toastContainer .toast').filter({ hasText: 'no longer in the game' })).toHaveCount(0);
 }
 
 test.describe('shown as typed', () => {
@@ -184,7 +220,7 @@ test.describe('shown as typed', () => {
       el.scrollTop = 0;
       firstLine().keptByTest = true;
       document.dispatchEvent(new CustomEvent('breakside:game-replaced', {
-        detail: { gameId: currentGame().id, reason: 'wake' },
+        detail: { gameId: currentGame().id, source: 'wake' },
       }));
       return { kept: firstLine().keptByTest === true, top: el.scrollTop };
     });
@@ -215,6 +251,8 @@ test.describe('shown as typed', () => {
     await expect(log).toContainText('Checked by the test');
     expect(await lines.first().evaluate(el => (el as any).keptByTest === true),
       'the lines were rebuilt for the new event').toBe(false);
+    // New lines carry no mark until the replay view is told of them.
+    await expect(log.locator('[data-entry].rv-cur'), 'the replay marked its line in the rebuilt log').toHaveCount(1);
   });
 
   test('the Log tab: plays that come back from the server reading the same leave the lines standing, and the replay shows and edits them as they are now', async ({ page }) => {
@@ -237,7 +275,7 @@ test.describe('shown as typed', () => {
       el.scrollTop = 0;
       firstLine().keptByTest = true;
       document.dispatchEvent(new CustomEvent('breakside:game-replaced', {
-        detail: { gameId: game.id, reason: 'wake' },
+        detail: { gameId: game.id, source: 'wake' },
       }));
       const now = currentGame();
       return {
@@ -281,33 +319,63 @@ test.describe('shown as typed', () => {
       const result = await refreshGameStateFromCloud(game.id);
       firstLine().keptByTest = true;
       document.dispatchEvent(new CustomEvent('breakside:game-replaced', {
-        detail: { gameId: game.id, reason: 'wake' },
+        detail: { gameId: game.id, source: 'wake' },
       }));
       return { sent: sent.status, refreshed: result.refreshed, kept: firstLine().keptByTest === true };
     });
     expect(moved).toEqual({ sent: 200, refreshed: true, kept: true });
     expect(await disc(), 'the field shows the play where it is now').not.toEqual(discBefore);
 
-    // The replay has to be working on the plays the game holds now, not on
-    // the ones it held before. Its editor shows which: it changes a play
-    // only if that play is in the game, and says so when it is not.
-    const lastReceiver = () => page.evaluate(async () => {
-      const { currentGame } = await import('/utils/helpers.js');
-      const game = currentGame();
-      const point = game.points[game.points.length - 1];
-      const possession = point.possessions[point.possessions.length - 1];
-      const event = possession.events[possession.events.length - 1];
-      return event.receiver ? event.receiver.name : null;
-    });
-    expect(await lastReceiver()).toBe(ODD_NAME);
-    await page.click('.rv-editbtn');
-    const sheet = page.locator('.rv-edit');
-    await expect(sheet).toBeVisible();
-    await sheet.locator('.rv-edit-row[data-role="receiver"] .fp-chip[data-pname="Bob"]').click();
-    await expect.poll(lastReceiver, 'the play in the game was changed').toBe('Bob');
-    await expect(page.locator('#toastContainer .toast').filter({ hasText: 'no longer in the game' })).toHaveCount(0);
+    // And a correction made from the log lands on the play the game holds now.
+    expect(await lastReceiver(page)).toBe(ODD_NAME);
+    await correctReceiverFromTheLog(page, 'Bob');
     // The line for the play reads the new name: this change does rebuild the log.
     await expect(lines.last()).toContainText('Bob');
+  });
+
+  test('the Log tab: a coach who leaves the game and joins it again corrects a play from the log', async ({ page }) => {
+    // Joining builds the game anew from what the device holds: the same
+    // plays, as new objects, shown in the Log tab the visit before left
+    // behind, and by the replay that goes with it.
+    const tag = Date.now().toString(36);
+    const team = `Rejoin Team ${tag}`;
+    const { lines } = await logTabWithOnePlacedPlay(page, { coach: `rejoin-coach-${tag}`, team });
+    const lineCount = await lines.count();
+    // Nothing of the game is still waiting to be sent.
+    await expect.poll(() => page.evaluate(() => {
+      const queue = JSON.parse(localStorage.getItem('breakside_sync_queue') || '[]');
+      const pending = JSON.parse(localStorage.getItem('breakside_local_games') || '{}');
+      return queue.length + Object.keys(pending).length;
+    }), { message: 'the sync queue never drained', timeout: 15_000, intervals: [250] }).toBe(0);
+    await page.evaluate(async () => {
+      const { currentGame } = await import('/utils/helpers.js');
+      (window as any).gameBeforeLeaving = currentGame();
+    });
+
+    page.on('dialog', (dialog) => dialog.accept());   // "Leave this game?"
+    await page.click('#gameMenuBtn');
+    await page.click('#menuLeaveGame');
+    await expect(page.locator('#selectTeamScreen')).toBeVisible({ timeout: 10_000 });
+    const section = page.locator('.team-section', {
+      has: page.locator('.team-header-name', { hasText: team }),
+    });
+    await expect(section).toBeVisible({ timeout: 15_000 });
+    const games = section.locator('.team-games-container');
+    if (!(await games.isVisible())) await section.locator('.team-header-name').click();
+    await section.locator('.game-item button', { hasText: 'Join' }).click();
+    await expect(page.locator('.game-screen-container')).toBeVisible({ timeout: 8_000 });
+
+    await page.click('#headerSegControl button[data-tab="log"]');
+    await expect(lines).toHaveCount(lineCount);
+    expect(await page.evaluate(async () => {
+      const { currentGame } = await import('/utils/helpers.js');
+      return currentGame() !== (window as any).gameBeforeLeaving;
+    }), 'the game on screen was built anew').toBe(true);
+
+    await lines.last().click();
+    expect(await lastReceiver(page)).toBe(ODD_NAME);
+    await correctReceiverFromTheLog(page, 'Carol');
+    await expect(lines.last()).toContainText('Carol');
   });
 
   test('the replay field: a player icon is drawn from a name and a number', async ({ page }) => {
