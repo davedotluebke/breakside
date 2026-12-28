@@ -2729,7 +2729,7 @@ env var away, and the abuse case is unchanged.
 
 ```
 auth/
-├── config.js         # Supabase URL and anon key
+├── config.js         # Supabase URL and public (publishable) API key
 ├── auth.js           # Supabase client, session management
 └── loginScreen.js    # Login/signup UI component
 
