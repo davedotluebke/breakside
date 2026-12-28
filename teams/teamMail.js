@@ -370,8 +370,13 @@ function plural(count, noun) {
     return `${count} ${noun}${count === 1 ? '' : 's'}`;
 }
 
+/** "first" to "fifth", then the number with the ending it takes when read out: 6th, 21st, 112th. */
 function ordinal(n) {
-    return ['first', 'second', 'third', 'fourth', 'fifth'][n - 1] || `${n}th`;
+    const word = ['first', 'second', 'third', 'fourth', 'fifth'][n - 1];
+    if (word) return word;
+    const teen = n % 100 >= 11 && n % 100 <= 13;
+    const ending = teen ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' }[n % 10] || 'th');
+    return `${n}${ending}`;
 }
 
 /**
