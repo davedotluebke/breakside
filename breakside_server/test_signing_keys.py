@@ -1400,6 +1400,33 @@ class TestOneClientForEveryFetch:
         monkeypatch.setattr(signing_keys, "_transport", httpx.MockTransport(answering))
         return seen
 
+    def test_what_the_key_address_sets_as_a_cookie_is_not_sent_back(self, monkeypatch, clock):
+        """One client for every fetch must not turn into one session: a
+        client made per fetch never returned a cookie, and this one does not
+        either."""
+        import httpx
+
+        seen = []
+        document = json.dumps({"keys": [public_jwk(EC_KEY, "ec-1")]}).encode()
+
+        def answering(request):
+            seen.append(request)
+            return httpx.Response(
+                200, content=body(document),
+                headers=[("Set-Cookie", "edge=abc123; Path=/; Max-Age=3600"),
+                         ("Set-Cookie", "other=1")])
+
+        monkeypatch.setattr(signing_keys, "_transport", httpx.MockTransport(answering))
+
+        async def three():
+            for _ in range(3):
+                assert await signing_keys.refresh() is True
+                clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+
+        asyncio.run(three())
+        assert len(seen) == 3
+        assert all("cookie" not in request.headers for request in seen)
+
     def test_two_fetches_share_one_client(self, monkeypatch, clock, built):
         seen = self._serving(monkeypatch)
 
@@ -1616,6 +1643,83 @@ class TestTheSavedCopy:
         assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
         assert any("copy of the signing keys" in r.getMessage() for r in caplog.records)
 
+    def _no_room(self, monkeypatch):
+        def refuse(path, document):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(signing_keys, "_write_json", refuse)
+
+    def test_a_write_that_fails_takes_the_earlier_copy_away(
+        self, published, clock, copy_file, monkeypatch
+    ):
+        """The copy on disk names a key. The project then stops publishing
+        that key, and the new set cannot be written. What must not stay
+        behind is the earlier copy: after a restart that meets an outage it
+        would vouch for a key the project has taken back."""
+        verify(signed(EC_KEY, "ec-1"))
+        assert self.kids(copy_file) == ["ec-1"]
+
+        self._no_room(monkeypatch)
+        published.publish(public_jwk(OTHER_EC_KEY, "ec-2"))
+        clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+        assert asyncio.run(signing_keys.refresh()) is True
+        assert verify(signed(OTHER_EC_KEY, "ec-2"))["id"] == "keys-user-1"   # memory is right
+        assert not copy_file.exists()
+
+        self.restart()
+        self.down(published)
+        assert rejected(signed(EC_KEY, "ec-1")).status_code == 503
+
+    def test_the_same_when_the_project_stops_publishing_keys_altogether(
+        self, published, clock, copy_file, monkeypatch
+    ):
+        verify(signed(EC_KEY, "ec-1"))
+        self._no_room(monkeypatch)
+        published.publish()
+        clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+        assert asyncio.run(signing_keys.refresh()) is True
+        assert not copy_file.exists()
+
+    def test_an_earlier_copy_that_cannot_be_removed_either_is_an_error_in_the_log(
+        self, published, clock, copy_file, monkeypatch, caplog
+    ):
+        verify(signed(EC_KEY, "ec-1"))
+        self._no_room(monkeypatch)
+
+        def refuse(path):
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(signing_keys, "_remove_file", refuse)
+        caplog.set_level(logging.WARNING)
+        for kid in ("ec-2", "ec-3", "ec-4"):
+            published.publish(public_jwk(OTHER_EC_KEY, kid))
+            clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+            assert asyncio.run(signing_keys.refresh()) is True
+
+        loud = [r for r in caplog.records
+                if r.levelno >= logging.ERROR and "copy of the signing keys" in r.getMessage()]
+        assert len(loud) == 1, "once, not at every fetch"
+        assert "could not be removed" in loud[0].getMessage()
+        assert self.kids(copy_file) == ["ec-1"]   # what the line is about
+
+    def test_a_write_that_works_again_puts_the_copy_back(
+        self, published, clock, copy_file, monkeypatch
+    ):
+        verify(signed(EC_KEY, "ec-1"))
+        with monkeypatch.context() as broken:
+            self._no_room(broken)
+            published.publish(public_jwk(OTHER_EC_KEY, "ec-2"))
+            clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+            assert asyncio.run(signing_keys.refresh()) is True
+            assert not copy_file.exists()
+
+        # The same set as the one last written, and still no file: it is
+        # written, not taken for unchanged.
+        published.publish(public_jwk(EC_KEY, "ec-1"))
+        clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+        assert asyncio.run(signing_keys.refresh()) is True
+        assert self.kids(copy_file) == ["ec-1"]
+
     def test_no_place_for_a_copy_means_no_copy(self, published, monkeypatch):
         """The whole suite runs like this (conftest.py)."""
         monkeypatch.setattr(signing_keys, "_saved_file", lambda: None)
@@ -1714,9 +1818,103 @@ class TestTheSavedCopy:
         self.down(published)
         caplog.set_level(logging.WARNING)
         verify(signed(EC_KEY, "ec-1"))
-        lines = [r.getMessage() for r in caplog.records if "saved" in r.getMessage()]
-        assert len(lines) == 1
-        assert "ec-1" in lines[0]
+        records = [r for r in caplog.records if "saved" in r.getMessage()]
+        assert len(records) == 1
+        assert "ec-1" in records[0].getMessage()
+        # An error, not a warning: a server that starts like this is running
+        # on borrowed time, and whoever restarted it should see the line.
+        assert records[0].levelno == logging.ERROR
+
+    def test_the_log_does_not_claim_more_than_it_knows(self, published, copy_file, caplog):
+        """The key address may answer, only not with a key set."""
+        verify(signed(EC_KEY, "ec-1"))
+        self.restart()
+        published.error = ValueError("HTTP 500")
+        caplog.set_level(logging.WARNING)
+        verify(signed(EC_KEY, "ec-1"))
+        line = next(r.getMessage() for r in caplog.records if "saved" in r.getMessage())
+        assert "cannot be reached" not in line
+        assert "no key set" in line.lower()
+
+    # ---- for a day, counted from when it was saved --------------------------
+
+    def _outage_after_a_restart(self, published, copy_file, monkeypatch, *, copy_age):
+        wall = Clock()
+        wall.now = time.time()
+        monkeypatch.setattr(signing_keys, "_wall_clock", wall)
+        self.write(copy_file, public_jwk(EC_KEY, "ec-1"), savedAt=wall.now - copy_age)
+        self.down(published)
+        return wall
+
+    def test_keys_from_the_copy_count_for_a_day_from_when_it_was_saved(
+        self, published, clock, copy_file, monkeypatch, caplog
+    ):
+        hour = 3600
+        wall = self._outage_after_a_restart(published, copy_file, monkeypatch, copy_age=20 * hour)
+        assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
+
+        wall.advance(3 * hour)        # 23 hours old
+        clock.advance(3 * hour)
+        assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
+
+        caplog.clear()
+        caplog.set_level(logging.WARNING)
+        wall.advance(1 * hour + 60)   # a day and a minute
+        clock.advance(1 * hour + 60)
+        error = rejected(signed(EC_KEY, "ec-1"))
+        assert error.status_code == 503
+        assert "Retry-After" in error.headers
+        assert signing_keys._keys == {}
+        loud = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert len(loud) == 1
+        assert "no longer used" in loud[0].getMessage()
+
+    def test_they_do_not_come_back_until_a_set_loads(
+        self, published, clock, copy_file, monkeypatch
+    ):
+        hour = 3600
+        wall = self._outage_after_a_restart(published, copy_file, monkeypatch, copy_age=23 * hour)
+        verify(signed(EC_KEY, "ec-1"))
+        wall.advance(2 * hour)
+        clock.advance(2 * hour)
+        for _ in range(3):
+            assert rejected(signed(EC_KEY, "ec-1")).status_code == 503
+            clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+
+        published.error = None
+        clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+        assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
+
+    def test_the_keeper_drops_them_with_nobody_signed_in(
+        self, published, clock, copy_file, monkeypatch
+    ):
+        """The day is over when it is over, not when the next token arrives."""
+        hour = 3600
+        wall = self._outage_after_a_restart(published, copy_file, monkeypatch, copy_age=23 * hour)
+        asyncio.run(signing_keys.refresh())
+        assert list(signing_keys._keys) == ["ec-1"]
+
+        wall.advance(2 * hour)
+        clock.advance(2 * hour)
+        asyncio.run(signing_keys.refresh())
+        assert signing_keys._keys == {}
+
+    def test_a_set_that_loads_is_not_dropped_a_day_later(
+        self, published, clock, copy_file, monkeypatch
+    ):
+        """The day is the copy's. A set the key address gave stays in memory
+        for as long as the server runs, as it always did."""
+        hour = 3600
+        wall = self._outage_after_a_restart(published, copy_file, monkeypatch, copy_age=23 * hour)
+        verify(signed(EC_KEY, "ec-1"))
+        published.error = None
+        clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+        assert asyncio.run(signing_keys.refresh()) is True
+
+        self.down(published)
+        wall.advance(30 * hour)
+        clock.advance(30 * hour)
+        assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
 
     # ---- not using it ------------------------------------------------------
 
@@ -1737,6 +1935,20 @@ class TestTheSavedCopy:
         clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
         assert rejected(signed(OTHER_EC_KEY, "from-the-file")).status_code == 503
         assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
+
+    def test_nor_once_a_set_with_no_keys_has_loaded(self, published, clock, copy_file):
+        """The project publishes no key, and the server knows it: that answer
+        is a loaded set. A file that turns up afterwards does not overrule
+        it when a later fetch fails."""
+        published.publish()
+        assert asyncio.run(signing_keys.refresh()) is True
+        assert signing_keys.loaded_without_keys() is True
+
+        self.write(copy_file, public_jwk(EC_KEY, "ec-1"))
+        self.down(published)
+        clock.advance(signing_keys.MIN_SECONDS_BETWEEN_FETCHES + 1)
+        assert rejected(signed(EC_KEY, "ec-1")).status_code == 503
+        assert signing_keys._keys == {}
 
     def test_an_old_copy_is_not_used(self, published, copy_file, monkeypatch):
         verify(signed(EC_KEY, "ec-1"))
@@ -1764,17 +1976,33 @@ class TestTheSavedCopy:
         b"[]",
         b"null",
         b'{"version": 1}',
-        json.dumps({"version": 2, "source": KEYS_ADDRESS, "savedAt": 1.0, "keys": []}).encode(),
-        json.dumps({"version": 1, "source": KEYS_ADDRESS, "savedAt": "today", "keys": []}).encode(),
-        json.dumps({"version": 1, "source": KEYS_ADDRESS, "savedAt": True, "keys": []}).encode(),
-        json.dumps({"version": 1, "source": KEYS_ADDRESS, "savedAt": 1e400, "keys": []}).encode(),
-        json.dumps({"version": 1, "source": 7, "savedAt": 1.0, "keys": []}).encode(),
         b"\xff\xfe\x00binary",
     ])
     def test_a_file_that_makes_no_sense_is_ignored(self, published, copy_file, content):
         copy_file.write_bytes(content)
         self.down(published)
         assert rejected(signed(EC_KEY, "ec-1")).status_code == 503
+
+    @pytest.mark.parametrize("overrides", [
+        {"version": 2}, {"version": 0}, {"version": "1"}, {"version": None},
+        {"version": 1.5}, {"version": [1]},
+        {"savedAt": "today"}, {"savedAt": None}, {"savedAt": True}, {"savedAt": [1.0]},
+        {"savedAt": float("inf")}, {"savedAt": float("nan")}, {"savedAt": -1.0},
+        {"savedAt": 1.0}, {"source": 7}, {"source": None}, {"source": KEYS_ADDRESS + "/"},
+    ], ids=repr)
+    def test_a_good_key_in_a_file_that_is_off_in_one_field_is_not_used(
+        self, published, copy_file, overrides
+    ):
+        """Each of these is a file that would bring back a key that verifies,
+        if the one field were not looked at."""
+        self.write(copy_file, public_jwk(EC_KEY, "ec-1"), **overrides)
+        self.down(published)
+        assert rejected(signed(EC_KEY, "ec-1")).status_code == 503
+
+    def test_the_same_file_with_every_field_right_is_used(self, published, copy_file):
+        self.write(copy_file, public_jwk(EC_KEY, "ec-1"))
+        self.down(published)
+        assert verify(signed(EC_KEY, "ec-1"))["id"] == "keys-user-1"
 
     def test_keys_that_are_not_a_list_are_ignored(self, published, copy_file):
         self.write(copy_file, keys={"ec-1": public_jwk(EC_KEY, "ec-1")})

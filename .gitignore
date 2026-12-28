@@ -30,6 +30,11 @@ data/invites/
 data/users/
 data/mail/
 data/index.json
+data/events/
+data/sessions/
+data/erased.json
+data/deleted-accounts.json
+data/signing-keys.json
 
 # Feature worktrees (parallel Claude Code sessions)
 .worktrees/

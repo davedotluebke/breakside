@@ -32,7 +32,10 @@ What it guarantees (ARCHITECTURE.md § Token verification has the reasoning):
   only: no set has loaded since the start and a fetch has just failed. A copy
   older than ``SAVED_COPY_MAX_AGE_SECONDS``, or one saved for another key
   address, is not used, and the first fetch that works replaces what came
-  from it. To drop every key at once while the endpoint is down, delete that
+  from it. If no fetch works, the keys from the copy are dropped when the
+  copy reaches that age, counted from when it was saved. A write that fails
+  removes the earlier copy: none at all is safe, one that has fallen behind
+  is not. To drop every key at once while the endpoint is down, delete that
   file and restart.
 - **"Cannot tell" is not "invalid".** A token naming an unknown key while the
   set could not be fetched raises ``KeySetUnavailable`` (the caller answers
@@ -80,7 +83,7 @@ MIN_RSA_KEY_BITS = 2048
 # The copy of the key set on disk (module docstring, "A restart during such
 # an outage").
 SAVED_FILE_NAME = "signing-keys.json"
-SAVED_COPY_MAX_AGE_SECONDS = 24 * 60 * 60    # an older copy is not used
+SAVED_COPY_MAX_AGE_SECONDS = 24 * 60 * 60    # an older copy is not used, and its keys are dropped at this age
 SAVED_COPY_RESTAMP_SECONDS = 60 * 60         # an unchanged set is written again this often, for its date
 SAVED_COPY_CLOCK_SLACK_SECONDS = 300         # a copy dated further ahead of the clock than this is not used
 _SAVED_COPY_VERSION = 1
@@ -125,6 +128,7 @@ _client_transport: Any = None
 _closing: "Set[asyncio.Task[None]]" = set()   # clients being closed after a broken fetch
 _copy_tried = False                       # the copy on disk has been looked at since the start
 _from_copy = False                        # the keys in memory came from it; no fetch has worked yet
+_copy_until: Optional[float] = None       # wall clock: keys that came from the copy are dropped then
 _written: Optional[Tuple[str, List[Dict[str, Any]], float]] = None   # what the copy holds: address, keys, date
 _write_failed = False                     # the last attempt to write the copy failed
 
@@ -389,6 +393,9 @@ async def _fetch() -> Dict[str, SigningKey]:
     headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
     client = _shared_client()
     try:
+        # One client, not one session: whatever an earlier answer set as a
+        # cookie is not sent back.
+        client.cookies.clear()
         async with client.stream("GET", url, headers=headers) as response:
             if response.status_code != 200:
                 raise ValueError(f"HTTP {response.status_code}")
@@ -434,11 +441,19 @@ def _write_json(path: Path, document: Dict[str, Any]) -> None:
     atomic_write_json(path, document)
 
 
+def _remove_file(path: Path) -> None:
+    path.unlink(missing_ok=True)
+
+
 def _save_copy() -> None:
     """Write the set in memory to the copy on disk: when it differs from what
     the copy holds, and otherwise once in ``SAVED_COPY_RESTAMP_SECONDS`` so
-    that its date stays recent. Never raises; a copy that cannot be written
-    costs nothing until a restart meets an outage."""
+    that its date stays recent. Never raises.
+
+    When the write fails, the earlier copy is removed: no copy is the safe
+    state (a restart that meets an outage starts without keys), and a copy
+    that has fallen behind is not (it would vouch for a key the project may
+    have withdrawn since)."""
     global _written, _write_failed
     path, source = _saved_file(), jwks_url()
     if path is None or source is None:
@@ -461,12 +476,29 @@ def _save_copy() -> None:
         })
         _written, _write_failed = (source, entries, now), False
     except Exception as exc:
-        if not _write_failed:  # once, not every ten minutes
-            _write_failed = True
+        _written = None
+        removed = True
+        try:
+            _remove_file(path)
+        except Exception:
+            removed = False
+        if _write_failed:  # said once already, not every ten minutes
+            return
+        _write_failed = True
+        if removed:
             logger.warning(
                 "The copy of the signing keys could not be written to the data directory "
-                "(%s). Sign-ins are not affected; a restart while the key address cannot be "
-                "reached would start without keys.", type(exc).__name__,
+                "(%s), and the earlier copy was removed so that it cannot fall behind. "
+                "Sign-ins are not affected; a restart while the key address gives no key "
+                "set would start without keys.", type(exc).__name__,
+            )
+        else:
+            logger.error(
+                "The copy of the signing keys could not be written to the data directory "
+                "(%s) and the earlier copy could not be removed either. A restart while the "
+                "key address gives no key set would trust that earlier copy, whatever the "
+                "project has published since. Remove %s from the data directory by hand.",
+                type(exc).__name__, path.name,
             )
 
 
@@ -504,8 +536,10 @@ def _restore_copy() -> None:
     read. ``_loaded_at`` stays unset, so the server goes on asking as if it
     had no keys, a key the copy does not hold is "cannot tell" (503) and not
     "unknown" (401), and the first fetch that works replaces these keys.
+    If none works, they are dropped once the copy is
+    ``SAVED_COPY_MAX_AGE_SECONDS`` old (``_drop_copy_keys_when_due``).
     """
-    global _keys, _copy_tried, _from_copy
+    global _keys, _copy_tried, _from_copy, _copy_until
     _copy_tried = True
     path, source = _saved_file(), jwks_url()
     if path is None or source is None:
@@ -521,10 +555,33 @@ def _restore_copy() -> None:
     if not keys:
         return
     _keys, _from_copy = keys, True
-    logger.warning(
-        "No key set has loaded since the start and the key address cannot be reached. "
-        "Using the signing keys saved %d min ago until it answers: %s",
-        int(age // 60), describe(),
+    _copy_until = _wall_clock() - age + SAVED_COPY_MAX_AGE_SECONDS
+    # An error, not a warning: sign-ins work, but on borrowed time, and a
+    # restart that left the server like this is one somebody should look at.
+    logger.error(
+        "No key set has loaded since the start: the key address gives none. Using the "
+        "signing keys saved %d min ago until it does, for %d more min at most: %s",
+        int(age // 60), int((SAVED_COPY_MAX_AGE_SECONDS - age) // 60), describe(),
+    )
+
+
+def _drop_copy_keys_when_due() -> None:
+    """Stop using keys that came from the copy once the copy is a day old.
+
+    The copy is trusted for ``SAVED_COPY_MAX_AGE_SECONDS`` from the moment it
+    was saved, not from the restart that read it. Without this a server whose
+    fetches never work again would go on trusting the copy for as long as it
+    runs, and nothing but log lines would say so.
+    """
+    global _keys, _from_copy, _copy_until
+    if not _from_copy or _copy_until is None or _wall_clock() < _copy_until:
+        return
+    _keys, _from_copy, _copy_until = {}, False, None
+    logger.error(
+        "The signing keys taken from the saved copy are no longer used: the copy is %d "
+        "hours old and no key set has loaded since the start. Tokens signed with a public "
+        "key are answered 503 until the key address gives one.",
+        SAVED_COPY_MAX_AGE_SECONDS // 3600,
     )
 
 
@@ -556,9 +613,10 @@ async def refresh() -> bool:
     particular key looks in memory afterwards either way: another request may
     have fetched while this one waited for the lock.
     """
-    global _keys, _loaded_at, _next_fetch_at, _failures_in_a_row, _from_copy
+    global _keys, _loaded_at, _next_fetch_at, _failures_in_a_row, _from_copy, _copy_until
     if not configured():
         return False
+    _drop_copy_keys_when_due()
 
     async with _refresh_lock():
         now = _now()
@@ -601,7 +659,7 @@ async def refresh() -> bool:
         new = [kid for kid in keys if kid not in _keys]
         _keys, _loaded_at = keys, _now()
         _next_fetch_at = _loaded_at + MIN_SECONDS_BETWEEN_FETCHES
-        _from_copy = False
+        _from_copy, _copy_until = False, None
         _save_copy()
 
         no_longer = ", ".join(printable(kid) for kid in gone)
@@ -634,6 +692,7 @@ async def find(kid: str) -> SigningKey:
         KeySetUnavailable: the key is not in memory and the set could not be
             fetched, so the token can be neither accepted nor called invalid.
     """
+    _drop_copy_keys_when_due()
     key = _keys.get(kid)
     if key is not None:
         return key
@@ -794,7 +853,7 @@ def reset() -> None:
     global _keys, _loaded_at, _next_fetch_at, _failures_in_a_row
     global _lock, _lock_loop, _rejected_url
     global _client, _client_loop, _client_transport
-    global _copy_tried, _from_copy, _written, _write_failed
+    global _copy_tried, _from_copy, _copy_until, _written, _write_failed
     stop()
     _keys = {}
     _loaded_at = _next_fetch_at = None
@@ -803,4 +862,4 @@ def reset() -> None:
     _rejected_url = None
     _client = _client_loop = _client_transport = None
     _copy_tried = _from_copy = _write_failed = False
-    _written = None
+    _written = _copy_until = None
