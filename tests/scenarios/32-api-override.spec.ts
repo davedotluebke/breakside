@@ -124,3 +124,80 @@ test.describe('API override', () => {
     await expect.poll(() => apiCalls).toEqual(['https://api.breakside.pro/api/invites/ABCD1234/info']);
   });
 });
+
+test.describe('API override, the app on a public host', () => {
+  // The app registers its service worker on any host but localhost, and a
+  // worker's own requests are not answered by this test: none may be
+  // registered from a page that is served here as the production site.
+  test.use({ serviceWorkers: 'block' });
+
+  test('a saved local address is dropped, a typed one is not kept, and neither is ever asked for', async ({ page }) => {
+    const LAN = 'http://192.168.1.100:8000';
+    // The page is served to the browser under the production host name, from
+    // the local files; nothing in this test leaves the machine.
+    const asked: string[] = [];
+    page.on('request', request => asked.push(request.url()));
+    await page.route('**/*', route => route.abort());
+    await page.route('https://api.breakside.pro/**', route => route.fulfill({
+      status: 404,
+      contentType: 'application/json',
+      headers: { 'access-control-allow-origin': '*' },
+      body: JSON.stringify({ detail: 'Not found' }),
+    }));
+    await page.route('https://www.breakside.pro/**', async (route) => {
+      const { pathname } = new URL(route.request().url());
+      try {
+        const response = await page.request.get(`${FRONTEND_URL}${pathname}`);
+        const body = await response.body();
+        await route.fulfill({ status: response.status(), headers: response.headers(), body });
+      } catch {
+        // The page had moved on (to the landing page) before this file was
+        // answered; the browser no longer wants it.
+      }
+    });
+
+    // What happens to the saved value, and on which page: the app's own
+    // page is left for the landing page as soon as it finds nobody signed
+    // in, so the page says it while it is still there.
+    const changes: Array<{ on: string; value: string | null }> = [];
+    await page.exposeFunction('__savedOverrideChanged', (change: { on: string; value: string | null }) => { changes.push(change); });
+    await page.addInitScript(([key, lan]) => {
+      // A value saved on an earlier visit; put there once, before the first page.
+      if (!sessionStorage.getItem('__seeded')) {
+        sessionStorage.setItem('__seeded', '1');
+        localStorage.setItem(key, lan);
+      }
+      const { setItem, removeItem } = Storage.prototype;
+      Storage.prototype.setItem = function (name: string, value: string) {
+        if (this === localStorage && name === key) (window as any).__savedOverrideChanged({ on: location.pathname, value });
+        return setItem.call(this, name, value);
+      };
+      Storage.prototype.removeItem = function (name: string) {
+        if (this === localStorage && name === key) (window as any).__savedOverrideChanged({ on: location.pathname, value: null });
+        return removeItem.call(this, name);
+      };
+    }, [SAVED_KEY, LAN]);
+
+    // A saved LAN address, from before the rule or from another page.
+    await page.goto('https://www.breakside.pro/');
+    await page.waitForURL(url => url.pathname.startsWith('/landing/'));
+    expect(changes).toEqual([{ on: '/', value: null }]);
+    expect(await savedOverride(page)).toBeNull();
+
+    // A local address typed into the address of the production site.
+    changes.length = 0;
+    await page.goto(`https://www.breakside.pro/?api=${encodeURIComponent(BACKEND_URL)}`);
+    await page.waitForURL(url => url.pathname.startsWith('/landing/'));
+    expect(changes).toEqual([]);
+    expect(await savedOverride(page)).toBeNull();
+
+    // Neither address was asked for at any point, by any page on the way.
+    const hosts = [...new Set(asked.map(url => new URL(url).host))];
+    expect(hosts).not.toContain(new URL(LAN).host);
+    expect(hosts).not.toContain(new URL(BACKEND_URL).host);
+    // What was asked of an API went to the production one.
+    for (const url of asked.filter(candidate => new URL(candidate).pathname.startsWith('/api/'))) {
+      expect(url.startsWith('https://api.breakside.pro/')).toBe(true);
+    }
+  });
+});
