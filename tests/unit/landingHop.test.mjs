@@ -127,6 +127,19 @@ test('every hop the app makes to the landing page goes through the helper', () =
     assert.ok(direct.test("window.location.href = '/landing/';"));
     assert.ok(direct.test('location.replace("/landing/#x")'));
     assert.ok(direct.test("location = '/landing/index.html'"));
+    // That scan reads an address written out where the page is sent. A hop
+    // put together from the helper's own pieces would get past it, so those
+    // stay in the helper: no other script names the address or its constant.
+    const pieces = /\b(?:LANDING_PAGE|landingHopAddress|HOP_MARK)\b/;
+    for (const path of scripts) {
+        if (path === 'utils/landingHop.js') continue;
+        assert.ok(!pieces.test(code(path)), `${path} takes the landing page's address from the helper`);
+    }
+    assert.ok(pieces.test('location.href = LANDING_PAGE;'));
+    // What neither sees: an address assembled out of parts at run time, and
+    // the links a visitor follows (index.html has three to /landing/). A
+    // link is not the app leaving; off line it comes back to the app's page
+    // like any address that cannot be had, and the app goes on from there.
 
     for (const path of ['main.js', 'teams/accountDeletion.js', 'auth/auth.js']) {
         assert.match(code(path), /leaveForLanding\(window\.location\)/, path);

@@ -52,7 +52,7 @@ test.describe('controls wired by name', () => {
     expect(copied.length).toBeGreaterThan(20);
   });
 
-  test('Update Now, in the connection toast once a newer build is out, starts the update', async ({ page }) => {
+  test('Update Now is in the connection toast once a newer build is out, and pressing it reaches the updater', async ({ page }) => {
     // From here on the server's copy is a build the page is not.
     let newerIsOut = false;
     await page.route('**/version.json*', async (route) => {
@@ -70,8 +70,10 @@ test.describe('controls wired by name', () => {
     const button = info.locator('[data-app-action="update-app"]');
     await expect(button).toHaveText('Update Now');
 
-    // A development host registers no service worker, so the update says so
-    // and stops there. That it says anything is the control doing its work.
+    // A development host registers no service worker, so the updater says so
+    // and stops there. That it says anything is the control reaching it,
+    // which is all this test shows: what the updater does where there is a
+    // worker (asks first during a game, then reloads) is not run here.
     const said = new Promise<string>((resolve) => {
       page.once('dialog', async (dialog) => {
         const message = dialog.message();

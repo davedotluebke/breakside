@@ -161,6 +161,13 @@ const answerOf = async (request) => {
 /**
  * The highest stacking order any shipped stylesheet, script or page gives an
  * element, the sign-in check's own two files left out.
+ *
+ * It can be read off only where each order is written out as a number, so
+ * the scan also fails on one that is not (a custom property, a calculation,
+ * a variable). What it cannot weigh is the browser's top layer, which lies
+ * above every stacking order: the scan fails on a modal <dialog> or a
+ * popover too, and the app has neither. (A video gone full screen is in that
+ * layer; the home page has one, and nobody signs in under it.)
  */
 function highestStackingOrderElsewhere() {
     const skip = new Set(['node_modules', 'tests', 'docs', 'data', 'scripts', 'breakside_server', 'breakside_vision']);
@@ -174,9 +181,15 @@ function highestStackingOrderElsewhere() {
             if (entry.isDirectory()) { walk(path); continue; }
             if (!/\.(css|js|html)$/.test(entry.name) || own.has(path)) continue;
             filesRead += 1;
-            for (const m of read(path).matchAll(/z-index['"]?\s*[:,]\s*['"]?(\d+)|zIndex\s*[=:]\s*['"]?(\d+)/g)) {
+            const text = read(path);
+            for (const m of text.matchAll(/z-index['"]?\s*[:,]\s*['"]?(\d+)|zIndex\s*[=:]\s*['"]?(\d+)/g)) {
                 highest = Math.max(highest, Number(m[1] || m[2]));
             }
+            for (const m of text.matchAll(/z-index\s*:\s*(\S)|zIndex\s*[=:]\s*['"]?(\S)/g)) {
+                assert.match(m[1] || m[2], /[\d-]/, `${path} gives a stacking order that is not written as a number`);
+            }
+            assert.ok(!/\.showModal\(|\.showPopover\(|<[a-zA-Z][^<>]*\spopover[=\s>]|setAttribute\(\s*['"]popover['"]/.test(text),
+                `${path} puts something in the top layer, above every stacking order`);
         }
     };
     walk('');
