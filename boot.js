@@ -99,9 +99,7 @@
     // the app starts as a guest: the whole value of ?share= is a hash, or it
     // is none. utils/theme.js has the third copy, and tests/unit/boot.test.mjs
     // runs the three side by side.
-    var shareParam = typeof window.URLSearchParams === 'function'
-        ? new window.URLSearchParams(location.search).get('share')
-        : null;
+    var shareParam = new window.URLSearchParams(location.search).get('share');
     var isShare = /^\/view\/[A-Za-z0-9]+\/?$/.test(location.pathname)
         || (!!shareParam && /^[A-Za-z0-9]+$/.test(shareParam));
     if (isShare) pref = 'auto';
