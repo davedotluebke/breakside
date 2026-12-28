@@ -151,6 +151,8 @@ test('safeHttpsUrl accepts an absolute https address and nothing else', () => {
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
 // Not app modules: dependencies, tests, prototypes, the server, tooling.
+// These are the folders at the top of the tree; one of the same name
+// further down is read.
 const SKIP_DIRS = new Set([
     'node_modules', 'tests', 'vendor', 'mockups', 'breakside_server', 'breakside_vision',
     'scripts', 'docs', 'data', 'images', 'css', 'fonts',
@@ -169,7 +171,7 @@ function appModules(dir = ROOT, found = []) {
         if (entry.name.startsWith('.')) continue;
         const full = join(dir, entry.name);
         if (entry.isDirectory()) {
-            if (!SKIP_DIRS.has(entry.name)) appModules(full, found);
+            if (!SKIP_DIRS.has(relative(ROOT, full).split(sep).join('/'))) appModules(full, found);
         } else if (entry.name.endsWith('.js')) {
             found.push(relative(ROOT, full).split(sep).join('/'));
         }

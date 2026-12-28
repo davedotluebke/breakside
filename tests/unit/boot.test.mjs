@@ -15,7 +15,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runBoot, BOOT_SOURCE, repoRoot } from './bootPage.mjs';
-import { scriptCode } from './sourceText.mjs';
+import { pageCode, scriptCode } from './sourceText.mjs';
 
 const settings = theme => ({ breakside_advanced_settings: JSON.stringify({ 'display.theme': theme }) });
 const themeOf = page => page.html.getAttribute('data-theme');
@@ -556,7 +556,7 @@ test('index.html loads it by absolute path, after the tag it edits and before ev
     assert.ok(appTitle > 0 && appTitle < at);
 
     // Nothing that fetches or styles comes first.
-    const before = html.slice(0, at).replace(/<!--[\s\S]*?-->/g, '');
+    const before = pageCode(html.slice(0, at));
     assert.ok(!/<link\b/.test(before), 'no <link> before boot.js');
     assert.ok(!/<script\b/.test(before), 'no other script before boot.js');
     assert.ok(html.indexOf('<body') > at, 'in the head');

@@ -36,7 +36,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, relative } from 'node:path';
-import { scriptCode } from './sourceText.mjs';
+import { pageCode, scriptCode, stylesheetCode } from './sourceText.mjs';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const read = path => readFileSync(join(repoRoot, path), 'utf8');
@@ -250,7 +250,8 @@ test('the list of pages above is every page of the site', () => {
     (function walk(dir) {
         for (const name of readdirSync(join(repoRoot, dir))) {
             const rel = dir ? `${dir}/${name}` : name;
-            if (/^(node_modules|tests|mockups|scripts|breakside_server|data|vendor|\..*)$/.test(name)) continue;
+            // The folders at the top of the tree that are not the site.
+            if (name.startsWith('.') || ['node_modules', 'tests', 'mockups', 'scripts', 'breakside_server', 'data', 'vendor'].includes(rel)) continue;
             if (statSync(join(repoRoot, rel)).isDirectory()) walk(rel);
             else if (name.endsWith('.html')) found.push(rel);
         }
@@ -258,8 +259,8 @@ test('the list of pages above is every page of the site', () => {
     assert.deepEqual(found.sort(), [...PAGES].sort());
 });
 
-/** A page's markup with its comments taken out. */
-const markup = page => read(page).replace(/<!--[\s\S]*?-->/g, '');
+/** A page's markup with its comments taken out, as a browser takes them (./sourceText.mjs). */
+const markup = page => pageCode(read(page));
 
 for (const page of PAGES) {
     test(`${page} has no inline script, no inline handler and no javascript: link`, () => {
@@ -303,14 +304,17 @@ for (const page of PAGES) {
 
 // ── Shipped code ────────────────────────────────────────────────────────
 
+const NOT_SHIPPED = new Set(['node_modules', 'tests', 'mockups', 'scripts', 'breakside_server', 'breakside_vision', 'data', 'vendor', 'docs']);
+
 /** Every file of ours that the site serves and that can hold markup or an address. */
 function shippedFiles() {
     const files = [];
     (function walk(dir) {
         for (const name of readdirSync(join(repoRoot, dir))) {
             const rel = dir ? `${dir}/${name}` : name;
-            // Not deployed, not ours (vendor/), or not part of the site (mockups/).
-            if (/^(node_modules|tests|mockups|scripts|breakside_server|breakside_vision|data|vendor|docs|\..*)$/.test(name)) continue;
+            // Not deployed, not ours (vendor/), or not part of the site
+            // (mockups/): the folders of these names at the top of the tree.
+            if (name.startsWith('.') || NOT_SHIPPED.has(rel)) continue;
             if (statSync(join(repoRoot, rel)).isDirectory()) walk(rel);
             else if (/\.(js|html|css)$/.test(name)) files.push(rel);
         }
@@ -319,14 +323,14 @@ function shippedFiles() {
 }
 
 /**
- * Source with its comments taken out: a page's and a stylesheet's by their
- * one comment form, a script's a line at a time (./sourceText.mjs says why).
+ * Source with its comments taken out, by the reader for its kind
+ * (./sourceText.mjs says what each leaves in, and why).
  */
 function code(path) {
     const text = read(path);
-    if (path.endsWith('.html')) return text.replace(/<!--[\s\S]*?-->/g, '');
+    if (path.endsWith('.html')) return pageCode(text);
     if (path.endsWith('.js')) return scriptCode(text);
-    return text.replace(/\/\*[\s\S]*?\*\//g, '');
+    return stylesheetCode(text);
 }
 
 test('the scan below sees the app (so an empty result means something)', () => {

@@ -16,7 +16,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runBoot, repoRoot } from './bootPage.mjs';
-import { scriptCode } from './sourceText.mjs';
+import { pageCode, scriptCode } from './sourceText.mjs';
 import { isAppAddress, appAddressFor, leaveUnlessAtAppAddress } from '../../utils/appAddress.js';
 
 const MODULE_PATH = join(repoRoot, 'utils', 'appAddress.js');
@@ -121,7 +121,7 @@ test('it is the first module main.js imports', () => {
     assert.equal(imports[0].trim(), "import './utils/appAddress.js';");
     // Nothing runs before the imports of a module but the imports themselves;
     // and index.html has one module script, main.js.
-    const html = readFileSync(join(repoRoot, 'index.html'), 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+    const html = pageCode(readFileSync(join(repoRoot, 'index.html'), 'utf8'));
     const modules = html.match(/<script\b[^>]*type="module"[^>]*>/g) || [];
     assert.deepEqual(modules, ['<script type="module" src="main.js">']);
     assert.ok(!/rel="modulepreload"/.test(html), 'a preloaded module is not evaluated, but keep the page simple');
@@ -166,7 +166,7 @@ test('index.html loads these four scripts and no other', () => {
     // was opened at. So the page has the start-up script, which does its own
     // check first, the two vendored libraries, and nothing else outside the
     // module graph; a new script is a module imported by main.js.
-    const html = readFileSync(join(repoRoot, 'index.html'), 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+    const html = pageCode(readFileSync(join(repoRoot, 'index.html'), 'utf8'));
     assert.deepEqual(html.match(/<script\b[^>]*>/g), [
         '<script src="/boot.js">',
         '<script src="vendor/supabase-js.min.js">',
