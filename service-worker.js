@@ -126,17 +126,18 @@ self.addEventListener('fetch', e => {
         });
 
     if (e.request.mode === 'navigate') {
-        // A NAVIGATION (address bar, a tapped link, a home-screen launch) is
-        // always answered by the app shell: this is a single-page app, so
-        // any in-scope path — including ones that exist only as an S3 404
-        // fallback, like /view/<hash> share links — boots index.html and
-        // routes from there. So when the network fails or times out, fall
-        // back to the precached shell rather than to a cached copy of that
-        // exact URL, which never exists for a fresh path. Before this, an
-        // installed PWA opening a share link from Messages on a slow cold
-        // start died with "no cached response found" (2026-09-02).
+        // A NAVIGATION (address bar, a tapped link, a home-screen launch)
+        // that the network fails or is too slow for is answered from what
+        // this worker holds: the page asked for if it has it, else the app
+        // shell (navigationFallbacks() below has the order and the reasons).
+        // The shell is the last resort and not an error: a path that exists
+        // only as the origin's 404 fallback, like a /view/<hash> share link,
+        // has no copy of its own, and the shell's start-up script sends it
+        // where it belongs. Before the shell was a fallback, an installed
+        // PWA opening a share link from Messages on a slow cold start died
+        // with "no cached response found" (2026-09-02).
         e.respondWith(
-            networkFirst.catch(() => matchFirst([e.request, '/index.html', '/'])
+            networkFirst.catch(() => matchFirst(navigationFallbacks(e.request, requestUrl))
                 .then(hit => hit || Promise.reject('No cached app shell')))
         );
         return;
@@ -178,6 +179,32 @@ function reloadRequest(request) {
     } catch (_) {
         return request;
     }
+}
+
+/**
+ * What may answer a navigation the network did not, best first:
+ *
+ *   1. the address as asked for;
+ *   2. the same page without its query. The precache holds each page under
+ *      its bare path, and a page reads its query from the address itself
+ *      (/landing/join.html?code=...);
+ *   3. for a directory, its index file. The precache lists files, so it
+ *      holds /landing/index.html and not /landing/, the address every link
+ *      and redirect uses;
+ *   4. the app shell.
+ *
+ * 2 and 3 are not niceties. The shell runs at one address only and sends a
+ * page opened anywhere else to / (utils/appAddress.js); the app at / sends a
+ * visitor who is not signed in to /landing/. Answering /landing/ with the
+ * shell, when the landing page itself is held under its file name, would
+ * turn those two rules into a circle for as long as the network is away.
+ */
+function navigationFallbacks(request, url) {
+    const keys = [request];
+    if (url.search) keys.push(url.pathname);
+    if (url.pathname.endsWith('/') && url.pathname !== '/') keys.push(url.pathname + 'index.html');
+    keys.push('/index.html', '/');
+    return keys;
 }
 
 /** The first cache hit among `keys` (Request objects or URL strings), else undefined. */

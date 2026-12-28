@@ -1059,6 +1059,36 @@ regenerates the fonts). Never add a third-party `<link>` or `<script>` to
 `index.html`, or a remote `url()` to a shell stylesheet: vendor it instead.
 `breakside_server/test_precache_manifest.py` fails on either.
 
+**A page opened with the network away.** For a navigation the worker looks in
+the cache for, in order: the address as asked; the same page without its
+query (`/landing/join.html?code=…`); for a directory, its `index.html` (the
+precache lists files, so it holds `/landing/index.html` and not `/landing/`,
+the address every link uses); and last the app shell (`navigationFallbacks()`
+in `service-worker.js`). The middle two are needed, not just nice: the shell
+runs at one address only (§ Module Loading, "one address") and the app sends a
+visitor who is not signed in to `/landing/`, so answering `/landing/` with the
+shell would send the page round in a circle for as long as the network is
+away.
+
+**Signed out, and the landing page out of reach.** The app has no page of its
+own for a visitor who is not signed in: it leaves for the landing page. Every
+such hop goes through `leaveForLanding()`
+([utils/landingHop.js](utils/landingHop.js)) and carries a mark as the
+fragment of the address, `/landing/#from-app`. A fragment is never sent to a
+server and no cache keys on it. The landing page takes the mark off when it
+loads (`landing/landing.js`). If the app's own page answers instead (no
+network and no copy of the landing page held, or a site that has none), that
+page goes back to `/` with the mark still on it, and `main.js`, finding the
+mark, takes it off and stays: it shows the app's own sign-in screen with a
+line saying that the home page could not be loaded. Nothing is stored and no
+clock is read, so the next load of the app tries the landing page again.
+Tests: `tests/unit/landingHop.test.mjs` (every hop goes through the one
+function, and the landing page's copy of the mark is the same),
+`tests/unit/serviceWorkerFetch.test.mjs` (the order above), and two tests in
+`tests/scenarios/35-content-security-policy.spec.ts` that install the worker,
+take the server away and open the app with nobody signed in, once with the
+landing page held and once without.
+
 ---
 
 ## Backend Architecture
@@ -2841,7 +2871,7 @@ Coaches poll the ping endpoint to maintain role claims and detect other coaches.
 
 | Path | Purpose |
 |------|---------|
-| `/` | The PWA. Signed out, `main.js` bounces to `/landing/`. (`/app/` was the entry point until 2026-09 and is no longer a route; see docs/dev-notes/password-change.md § Things that bit.) |
+| `/` | The PWA. Signed out, `main.js` leaves for `/landing/#from-app` (§ Offline Support, "Signed out, and the landing page out of reach"). (`/app/` was the entry point until 2026-09 and is no longer a route; see docs/dev-notes/password-change.md § Things that bit.) |
 | `/landing/` | Landing page (intro, login, download instructions) |
 | `/?open=mail&team={id}` | Deep link into the signed-in app: the team's Email Lists screen. Minted by the held-mail notice (`mail/relay.py review_url`), read by `utils/deepLink.js` at boot, stashed in sessionStorage across the sign-in round trip, opened by `main.js openPendingDeepLink()` once the team list is up. `open` is an allowlist of screens (only `mail` so far) and `team` must look like an id; anything else is ignored. |
 | `/view/{game-hash}` | Game share link → the PWA in a read-only guest session (no auth); the head shim boots it as `/?share={hash}` |

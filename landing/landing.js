@@ -4,6 +4,17 @@
  */
 
 // =============================================================================
+// Arriving from the app
+// =============================================================================
+
+// The app marks the address when it sends a visitor who is not signed in
+// here ('#from-app', utils/landingHop.js), so that it can tell a visit that
+// never arrived. This one has arrived, and the mark has done its work.
+if (window.location.hash === '#from-app') {
+    history.replaceState(history.state, '', window.location.pathname + window.location.search);
+}
+
+// =============================================================================
 // Supabase Configuration
 // =============================================================================
 

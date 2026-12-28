@@ -24,6 +24,9 @@
  *   - with the service worker in control, another origin's stylesheet and
  *     script still load (the worker leaves them to the browser), the worker
  *     fills its cache, and the app loads through it;
+ *   - with the network gone and nobody signed in, the installed app comes to
+ *     rest: on the landing page if the worker holds it, and on its own
+ *     sign-in screen if not. It does not go round between the two;
  *   - on the staging host, the page is marked as staging before it is drawn.
  *
  * The only changes made to the policy are the ones a local run needs and a
@@ -37,6 +40,7 @@
  * Background: ARCHITECTURE.md § Content security policy.
  */
 import { test as base, expect, Page } from '@playwright/test';
+import { execFileSync } from 'child_process';
 import fs from 'fs';
 import http from 'http';
 import { AddressInfo } from 'net';
@@ -83,6 +87,15 @@ const TYPES: Record<string, string> = {
 
 interface Site {
   url: string;
+  /**
+   * The same site by its IPv6 loopback address, or null on a machine without
+   * one. A different origin from `url`, and one where the app keeps its
+   * service worker: main.js leaves it out on "localhost" and "127.0.0.1"
+   * only, its development switch.
+   */
+  v6: string | null;
+  /** Take the network away (every request is cut off unanswered), or give it back. */
+  network(up: boolean): void;
   /** Sources to allow on top of the policy, until the next call. */
   allow(extra: Extra): void;
   /** Serve the service worker with this precache list, as a deploy stamps one in. */
@@ -107,7 +120,7 @@ function listen(server: http.Server, host: string, port = 0): Promise<number> {
  * there is one, ::1, which is the first a browser tries for "localhost"):
  * the working tree is not something to offer the local network.
  */
-async function listenOnThisMachine(handler: http.RequestListener): Promise<{ port: number; close(): Promise<void> }> {
+async function listenOnThisMachine(handler: http.RequestListener): Promise<{ port: number; v6: boolean; close(): Promise<void> }> {
   const v4 = http.createServer(handler);
   const port = await listen(v4, '127.0.0.1');
   const servers = [v4];
@@ -116,7 +129,7 @@ async function listenOnThisMachine(handler: http.RequestListener): Promise<{ por
     await listen(v6, '::1', port);
     servers.push(v6);
   } catch { /* no IPv6 here, or the port is taken there: 127.0.0.1 will do */ }
-  return { port, close: async () => { await Promise.all(servers.map(closeServer)); } };
+  return { port, v6: servers.length === 2, close: async () => { await Promise.all(servers.map(closeServer)); } };
 }
 
 const closeServer = (server: http.Server) => new Promise<void>((resolve) => {
@@ -140,7 +153,9 @@ async function startSite(): Promise<Site> {
   let precacheUrls: string[] = [];
   let held: Promise<void> | null = null;
   let askedForTheRoot = 0;
+  let networkUp = true;
   const handler: http.RequestListener = async (request, response) => {
+    if (!networkUp) { request.socket.destroy(); return; }
     let pathname = '/';
     try { pathname = decodeURIComponent(new URL(request.url || '/', 'http://site').pathname); } catch { /* served as / */ }
     if (pathname === '/' && held) {
@@ -185,9 +200,11 @@ async function startSite(): Promise<Site> {
       'Content-Length': String(body.length),
     }).end(body);
   };
-  const { port, close } = await listenOnThisMachine(handler);
+  const { port, v6, close } = await listenOnThisMachine(handler);
   return {
     url: `http://localhost:${port}`,
+    v6: v6 ? `http://[::1]:${port}` : null,
+    network(up: boolean) { networkUp = up; },
     allow(more: Extra) { extra = more; },
     precache(urls: string[]) { precacheUrls = urls; },
     holdTheRoot() {
@@ -281,6 +298,7 @@ const test = base.extend<{ refused: Violation[]; unanswered: string[] }, { site:
   refused: async ({ page, site, unanswered }, use) => {
     site.allow({});
     site.precache([]);
+    site.network(true);
     await use(await watchPolicy(page));
   },
 });
@@ -777,6 +795,134 @@ test.describe('the site under its content security policy, enforced', () => {
   });
 });
 
+// ─── The installed app with the network gone ────────────────────────────────
+
+/** The files a deploy has the worker keep, from the deploy's own function. */
+function deployPrecacheList(): string[] {
+  const listed = execFileSync('python3', ['-c', `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location('stamp', sys.argv[1] + '/increment-version.py')
+stamp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(stamp)
+print(json.dumps(stamp.build_precache_manifest(sys.argv[1])[0]))
+`, REPO_ROOT], { encoding: 'utf8' });
+  return JSON.parse(listed);
+}
+
+/**
+ * Install the worker with `precache` as a deploy would stamp it, take the
+ * network away, and open the app with nobody signed in. Hands back every
+ * address the tab then went to, in order, as it happens.
+ */
+async function openTheAppOffLine(page: Page, site: Site, precache: string[]): Promise<string[]> {
+  const origin = site.v6!;
+  // Whatever may be listening on the default API port of this machine is no
+  // part of this test.
+  await page.route('http://localhost:8000/**', route => route.abort());
+  site.precache(precache);
+  // Register from a page that starts nothing, as main.js does on a live
+  // host, and wait until the worker has filled its cache and taken control.
+  await page.goto(`${origin}/privacy.html`);
+  await page.evaluate(async () => {
+    await navigator.serviceWorker.register('/service-worker.js');
+    await navigator.serviceWorker.ready;
+    if (!navigator.serviceWorker.controller) {
+      await new Promise(resolve => navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }));
+    }
+  });
+  const kept = await page.evaluate(async () => {
+    const paths: string[] = [];
+    for (const name of await caches.keys()) {
+      for (const request of await (await caches.open(name)).keys()) paths.push(new URL(request.url).pathname);
+    }
+    return paths;
+  });
+  // The whole list, and (as on a live site that the visitor has not opened
+  // the landing page of since the deploy) no entry for the directory itself.
+  expect(kept.sort()).toEqual(expect.arrayContaining(precache));
+  expect(kept).not.toContain('/landing/');
+
+  site.network(false);
+  const wentTo: string[] = [];
+  page.on('framenavigated', (frame) => {
+    if (frame !== page.mainFrame()) return;
+    const url = new URL(frame.url());
+    wentTo.push(url.pathname + url.search + url.hash);
+  });
+  await page.goto(`${origin}/`, { waitUntil: 'commit' });
+  return wentTo;
+}
+
+/** The tab has stopped going anywhere: no new address for a second and a half. */
+async function expectAtRest(page: Page, wentTo: string[]) {
+  const before = wentTo.length;
+  await page.waitForTimeout(1_500);
+  expect(wentTo.slice(before), 'addresses the tab went to while it should have been at rest').toEqual([]);
+}
+
+test.describe('the installed app, with the network gone and nobody signed in', () => {
+  // The app sends a visitor who is not signed in to the landing page, and
+  // the app's page, opened anywhere but at its own address, goes back there.
+  // With no network the worker answers both requests, so what it answers
+  // them with decides whether those two rules meet in a circle.
+  test.beforeEach(({ site }) => {
+    test.skip(!site.v6, 'this machine has no IPv6 loopback address, the one local origin where the app keeps its worker');
+  });
+
+  test('it shows the landing page the worker holds', async ({ page, site, refused, unanswered }) => {
+    const precache = deployPrecacheList();
+    expect(precache).toContain('/landing/index.html');
+    try {
+      const wentTo = await openTheAppOffLine(page, site, precache);
+
+      await expect(page).toHaveURL(`${site.v6}/landing/`);
+      await expect(page.locator('#loginBtn')).toBeVisible();
+      await expect(page).toHaveTitle('Breakside - Ultimate Frisbee Stats Tracker');
+      expect(await page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true);
+      await expectAtRest(page, wentTo);
+      // The app once, the hop, and the landing page taking the mark off.
+      expect(wentTo).toEqual(['/', '/landing/#from-app', '/landing/']);
+      expect(refused).toEqual([]);
+    } finally {
+      site.network(true);
+    }
+    // With the network gone no outside host answered either (the landing
+    // page's fonts); that is the situation, not a failure.
+    unanswered.length = 0;
+  });
+
+  test('and when the worker does not hold it, the app stays on its own sign-in screen', async ({ page, site, refused, unanswered }) => {
+    // A cache without the landing page: an install that could not fetch it,
+    // or a site that has none.
+    const precache = deployPrecacheList().filter(url => url !== '/landing/index.html');
+    try {
+      const wentTo = await openTheAppOffLine(page, site, precache);
+
+      await expect(page.locator('#authScreen')).toBeVisible();
+      await expect(page.locator('#authError')).toHaveText(/home page couldn't be loaded/);
+      await expect(page.locator('#splashScreen')).toHaveCount(0);
+      await expect(page).toHaveURL(`${site.v6}/`);
+      await expectAtRest(page, wentTo);
+      // The app, the hop, the app's page answering in the landing page's
+      // place and going back with the mark, and the mark taken off: once
+      // round, and no further.
+      expect(wentTo).toEqual(['/', '/landing/#from-app', '/#from-app', '/']);
+      expect(refused).toEqual([]);
+
+      // Loaded again by hand, it tries the landing page once more, and no
+      // more than once.
+      wentTo.length = 0;
+      await page.reload({ waitUntil: 'commit' });
+      await expect(page.locator('#authScreen')).toBeVisible();
+      await expectAtRest(page, wentTo);
+      expect(wentTo).toEqual(['/', '/landing/#from-app', '/#from-app', '/']);
+    } finally {
+      site.network(true);
+    }
+    unanswered.length = 0;
+  });
+});
+
 test.describe('the staging site, under the same policy', () => {
   // The page below is served as if from the staging host. No worker may be
   // registered from it: a worker's own requests are not answered by this
@@ -790,8 +936,14 @@ test.describe('the staging site, under the same policy', () => {
     // local server.
     await page.route(`${STAGING}/**`, async (route) => {
       const asked = new URL(route.request().url());
-      const response = await route.fetch({ url: `${site.url}${asked.pathname}${asked.search}` });
-      await route.fulfill({ response });
+      try {
+        const response = await route.fetch({ url: `${site.url}${asked.pathname}${asked.search}` });
+        await route.fulfill({ response });
+      } catch {
+        // The page had moved on, or the test had ended, before this answer
+        // came: the app leaves for the landing page while files it asked for
+        // are still on their way. Nobody is waiting for it.
+      }
     });
 
     // The state of the page right after the parser added the splash: long
@@ -841,5 +993,7 @@ test.describe('the staging site, under the same policy', () => {
     // sign-in service) was stopped, as meant; none of it is a test failure.
     expect(unanswered.filter(url => new URL(url).hostname === 'staging.breakside.pro')).toEqual([]);
     unanswered.length = 0;
+    // Answers still on their way are let go of here, not when the page closes.
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
   });
 });

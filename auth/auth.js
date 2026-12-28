@@ -25,6 +25,7 @@ import { makeSignOutBackup } from './signOutBackup.js';
 import { TEAM_LIST_PREFS_KEY } from '../store/teamListPrefs.js';
 import { SYNC_CONFLICTS_KEY } from '../store/syncConflicts.js';
 import { log } from '../utils/logger.js';
+import { leaveForLanding } from '../utils/landingHop.js';
 
 // =============================================================================
 // State
@@ -567,7 +568,7 @@ function redirectToLogin() {
     sessionStorage.setItem('breakside_return_url', returnUrl);
     
     // Redirect to landing page
-    window.location.href = '/landing/';
+    leaveForLanding(window.location);
 }
 
 /**

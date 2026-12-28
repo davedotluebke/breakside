@@ -27,6 +27,7 @@ import { authFetch, API_BASE_URL } from '../store/sync.js';
 import { escapeHtml, safeNumber } from '../utils/escapeHtml.js';
 import { registerAction } from '../utils/actions.js';
 import { log } from '../utils/logger.js';
+import { leaveForLanding } from '../utils/landingHop.js';
 import { buildAccountPasswordHTML } from './accountPassword.js';
 
 // The last preview the dialog rendered. The DELETE call reads its
@@ -270,7 +271,7 @@ async function confirmDeleteAccount() {
         if (btn) btn.style.display = 'none';
 
         await window.breakside?.auth?.signOutAfterAccountDeletion?.();
-        window.location.href = '/landing/';
+        leaveForLanding(window.location);
     } catch (error) {
         console.error('Account deletion failed:', error);
         deleteInFlight = false;
