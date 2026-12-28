@@ -94,9 +94,16 @@
     var pref = 'dark';   // default; see getPreference() in utils/theme.js
     // A share-link guest (/view/<hash>, teams/shareGuest.js) follows the
     // device instead: the dark default is for sideline battery life, not a
-    // spectator's phone. A stored preference still wins.
+    // spectator's phone. A stored preference still wins. Which addresses are
+    // a share link is matchShareRoute()'s rule there, and it decides whether
+    // the app starts as a guest: the whole value of ?share= is a hash, or it
+    // is none. utils/theme.js has the third copy, and tests/unit/boot.test.mjs
+    // runs the three side by side.
+    var shareParam = typeof window.URLSearchParams === 'function'
+        ? new window.URLSearchParams(location.search).get('share')
+        : null;
     var isShare = /^\/view\/[A-Za-z0-9]+\/?$/.test(location.pathname)
-        || /[?&]share=[A-Za-z0-9]+/.test(location.search);
+        || (!!shareParam && /^[A-Za-z0-9]+$/.test(shareParam));
     if (isShare) pref = 'auto';
     try {
         var s = JSON.parse(window.localStorage.getItem('breakside_advanced_settings') || '{}') || {};

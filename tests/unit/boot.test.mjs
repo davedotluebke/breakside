@@ -178,35 +178,73 @@ test('boot.js reads the theme from the storage keys utils/theme.js names', () =>
     })), 'light');
 });
 
-test('boot.js and utils/theme.js agree on which addresses are a share link', () => {
-    // Each has its own copy of the rule. On a share link the guest's own
-    // choice is read; anywhere else it means nothing and the default is
-    // dark. So with the guest's choice set to light and nothing else
-    // stored, "light" says the address was taken for a share link.
+/**
+ * matchShareRoute() of teams/shareGuest.js, lifted out of the file and run
+ * at an address: the share hash, or null where the app does not start as a
+ * share guest.
+ */
+function appFindsShareHashAt(href) {
+    const url = new URL(href);
+    const source = readFileSync(join(repoRoot, 'teams', 'shareGuest.js'), 'utf8');
+    const declared = source.match(/^function matchShareRoute\(\) \{\n[\s\S]*?\n\}\n/m);
+    assert.ok(declared, 'teams/shareGuest.js is not laid out as this test expects');
+    const run = new Function('location', `${declared[0]}\nreturn matchShareRoute();`);
+    return run({ pathname: url.pathname, search: url.search });
+}
+
+test('boot.js, utils/theme.js and the app agree on which addresses are a share link', () => {
+    // Three copies of one rule. matchShareRoute() in teams/shareGuest.js
+    // decides whether the app starts as a share guest, and main.js asks
+    // nothing else. The other two decide the theme, before the first paint
+    // and after it: on a share link the guest's own choice is read; anywhere
+    // else it means nothing and the default is dark. So with the guest's
+    // choice set to light and nothing else stored, "light" says the address
+    // was taken for a share link.
+    assert.match(readFileSync(join(repoRoot, 'main.js'), 'utf8'), /const shareHash = matchShareRoute\(\);/);
     const guestKey = themeConstant('GUEST_KEY');
+    // Address -> the hash the app starts with, or null.
     const expected = {
-        '/?share=a8f3e2b1c9d4': true,
-        '/?share=A8F3e2B1': true,
-        '/?game=abc&share=a8f3e2b1c9d4': true,
-        '/?share=a8f3e2b1c9d4&game=abc': true,
-        '/view/a8f3e2b1c9d4': true,
-        '/view/a8f3e2b1c9d4/': true,
-        '/': false,
-        '/?shared=1': false,
-        '/?share=': false,
-        '/?share=_a8f3': false,
-        '/?xshare=a8f3e2b1c9d4': false,
-        '/?game=share=a8f3': false,
-        '/#share=a8f3e2b1c9d4': false,
-        '/view/': false,
-        '/view/a8f3-e2b1': false,
-        '/view/a8f3e2b1c9d4/more': false,
-        '/viewer/a8f3e2b1c9d4': false,
-        '/x/view/a8f3e2b1c9d4': false,
+        '/?share=a8f3e2b1c9d4': 'a8f3e2b1c9d4',
+        '/?share=A8F3e2B1': 'A8F3e2B1',
+        '/?game=abc&share=a8f3e2b1c9d4': 'a8f3e2b1c9d4',
+        '/?share=a8f3e2b1c9d4&game=abc': 'a8f3e2b1c9d4',
+        '/index.html?share=a8f3e2b1c9d4': 'a8f3e2b1c9d4',
+        '/view/a8f3e2b1c9d4': 'a8f3e2b1c9d4',
+        '/view/a8f3e2b1c9d4/': 'a8f3e2b1c9d4',
+        // The path is looked at first.
+        '/view/a8f3e2b1c9d4?share=b7c2': 'a8f3e2b1c9d4',
+        '/view/a8f3e2b1c9d4?share=-': 'a8f3e2b1c9d4',
+        // The value is read out of the query the way a browser reads it.
+        '/?share=%61%38f3': 'a8f3',
+        // Of two, the first.
+        '/?share=a8f3&share=b7c2': 'a8f3',
+        '/?share=a8f3&share=-': 'a8f3',
+        '/': null,
+        '/?shared=1': null,
+        '/?share=': null,
+        '/?share': null,
+        '/?share=_a8f3': null,
+        // The whole value is the hash, or there is none.
+        '/?share=a8f3-e2b1': null,
+        '/?share=a8f3e2b1c9d4.': null,
+        '/?share=a8f3%20': null,
+        '/?share=a8f3+b7c2': null,
+        '/?share=a8f3/': null,
+        '/?share=-&share=a8f3e2b1c9d4': null,
+        '/?xshare=a8f3e2b1c9d4': null,
+        '/?game=share=a8f3': null,
+        '/#share=a8f3e2b1c9d4': null,
+        '/view/': null,
+        '/view/a8f3-e2b1': null,
+        '/view/a8f3e2b1c9d4/more': null,
+        '/viewer/a8f3e2b1c9d4': null,
+        '/x/view/a8f3e2b1c9d4': null,
     };
-    for (const [address, isShare] of Object.entries(expected)) {
-        const scene = { href: `https://www.breakside.pro${address}`, storage: { [guestKey]: 'light' }, prefersDark: true };
-        const wanted = isShare ? 'light' : 'dark';
+    for (const [address, hash] of Object.entries(expected)) {
+        const href = `https://www.breakside.pro${address}`;
+        const scene = { href, storage: { [guestKey]: 'light' }, prefersDark: true };
+        const wanted = hash ? 'light' : 'dark';
+        assert.equal(appFindsShareHashAt(href), hash, `teams/shareGuest.js at ${address}`);
         assert.equal(themeModuleResolves(scene), wanted, `utils/theme.js at ${address}`);
         assert.equal(themeOf(runBoot(scene)), wanted, `boot.js at ${address}`);
     }

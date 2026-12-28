@@ -77,6 +77,11 @@ const $ = id => document.getElementById(id);
  * The share hash when the current URL is a share link, else null.
  * /view/<hash> is the canonical form (what the Share dialog mints);
  * ?share=<hash> is accepted too.
+ *
+ * The theme asks the same question twice, before the first paint (/boot.js)
+ * and after it (isShareRoute() in utils/theme.js), each with a copy of this
+ * rule. tests/unit/boot.test.mjs runs the three side by side, address by
+ * address; a change here is a change in all three.
  */
 function matchShareRoute() {
     const m = location.pathname.match(/^\/view\/([A-Za-z0-9]+)\/?$/);

@@ -79,12 +79,16 @@ function getPreference() {
     return share ? 'auto' : 'dark';
 }
 
-// Share links (/view/<hash>, booted as /?share=<hash> — see
-// teams/shareGuest.js matchShareRoute, which must agree with this).
+// Share links (/view/<hash>, booted as /?share=<hash>). The rule is
+// matchShareRoute()'s in teams/shareGuest.js, which decides whether the app
+// starts as a guest: the whole value of ?share= is a hash, or it is none.
+// The pre-paint copy in /boot.js is the third; tests/unit/boot.test.mjs runs
+// the three side by side.
 const GUEST_KEY = 'breakside_share_theme';
 function isShareRoute() {
-    return /^\/view\/[A-Za-z0-9]+\/?$/.test(location.pathname)
-        || /[?&]share=[A-Za-z0-9]+/.test(location.search);
+    if (/^\/view\/[A-Za-z0-9]+\/?$/.test(location.pathname)) return true;
+    const q = new URLSearchParams(location.search).get('share');
+    return !!q && /^[A-Za-z0-9]+$/.test(q);
 }
 
 /** The preference collapsed against the OS: always 'light' or 'dark'. */
