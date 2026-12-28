@@ -4,7 +4,8 @@ Share link endpoints (public no-auth game and event viewing).
 The public share URL is https://www.breakside.pro/view/{hash} — see
 ARCHITECTURE.md § Share Links for how that path resolves on each origin
 (the PWA's head shim boots a guest session from /?share={hash} on
-www/staging; static_files.py 302s to the canonical URL on the API host).
+www/staging; routers/app_redirects.py 302s to the canonical URL on the API
+host).
 
 A hash opens either one game or one event (storage/share_storage.py
 ``share_kind``). The URL shape is the same for both; GET /api/share/{hash}

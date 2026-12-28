@@ -2598,32 +2598,50 @@ few other paths it knows are in `routers/app_redirects.py`:
 | `/`, `/app`, `/app/...` | 301 to the root of the app's site, query string kept |
 | `/landing`, `/landing/...` | 301 to the same path on the app's site, query string kept. A path that is not plain file-name segments is a 404 |
 | `/join/{code}`, `/view/{hash}` | 302 to the invite or share link the app hands out (`invite_url`, `share_url`); anything but letters and digits is a 404 |
-| `/service-worker.js` | A small script kept in the module, never cached, that retires the service worker of an install made on this host (below) |
+| `/service-worker.js`, `/app/service-worker.js` | A small script kept in the module, never cached, that retires the service worker of an install made on this host (below) |
 | anything else | 404 |
 
 The app's site is one setting, `BREAKSIDE_APP_ORIGIN` (`config.APP_ORIGIN`,
 default `https://www.breakside.pro`): a scheme and a host, nothing after it,
-and a value that is anything else refuses the start. Invite links, share
-links and every redirect above are built on it, and nothing in a request
-(host header, path, query) can send a redirect anywhere else. A local backend
-that should send people to a local frontend sets it, for example
-`BREAKSIDE_APP_ORIGIN=http://localhost:3000`. The 301s carry
-`Cache-Control: max-age=3600`, so a browser forgets them within the hour.
+and a value that is anything else refuses the start (one left blank is the
+default). Invite links, share links and every redirect above are built on it,
+and nothing in a request (host header, path, query) can send a redirect
+anywhere else. That includes the framework's own redirect for a path with
+one slash too many, which is built from the request's `Host` header: the app
+is created with `redirect_slashes=False`, so `/join/ABC12/` or `/api/teams/`
+is a 404. A local backend that should send people to a local frontend sets
+the origin, for example `BREAKSIDE_APP_ORIGIN=http://localhost:3000`. The
+301s carry `Cache-Control: max-age=3600`, so a browser forgets them within
+the hour.
 
-Until December 2026 the API host also served the app out of its checkout, so
-a browser may still hold a home-screen install made there, with a service worker that
-answers from its cache. The browser asks for the worker's script again
-whenever one of its pages is opened, and the app itself asks every five
-minutes. What it gets now has no `fetch` handler: on activation it deletes the
-worker's caches and removes the registration, and from then on every request
-reaches the server, which redirects it. It does not reload an open window.
-The app's page already reloads when its worker is replaced, unless a game is
-on screen (`main.js`, the `controllerchange` listener), and a coach in the
-middle of a point keeps the page: the API it talks to has not moved. Such an
-install has to sign in again on the app's site, and a game it had not synced
-stays behind in the old address's storage. `test_app_redirects.py` pins all
-of this; the hand-over itself was checked in a browser (old worker and cache
-present, one visit, then neither).
+Until December 2026 the API host also served the app out of its checkout, at
+the root and under `/app/`, so a browser may still hold a home-screen install
+made there, with a service worker that answers from its cache. The app asks
+for its worker's script again when one of its pages loads and every five
+minutes while it is open. What it gets now is the same script at both
+addresses (a browser does not accept a worker script through a redirect, so
+`/app/service-worker.js` is answered and not moved). It has no `fetch`
+handler and does not call `skipWaiting`:
+
+- A page that is open keeps the worker and the cache it was loaded with. A
+  coach in the middle of a game loses nothing, a reload without a connection
+  still works, and the API the page talks to has not moved.
+- When the last such page has closed, the new worker becomes the active one.
+  It deletes the caches and removes the registration, and from then on every
+  request reaches the server, which redirects it.
+- A visit that the server redirects before any page of the old copy has
+  loaded does not start this (seen in Chromium, which checks for a new worker
+  only after a page under the worker's scope has loaded). The install then
+  stays on the device and runs again only without a connection, from its
+  cache; its first update check with a connection retires it as above.
+
+Such an install has to sign in again on the app's site, and a game it had not
+synced stays behind in the old address's storage. `test_app_redirects.py`
+pins the routes and, where Node is installed, runs the worker script against
+stand-ins for the browser's objects. The hand-over itself was checked in
+headless Chromium against the real server: an install at the root and one
+under `/app/`, each with a page open across the change, and one with nothing
+open.
 
 ### Game info and status (`store/gameInfo.js`)
 

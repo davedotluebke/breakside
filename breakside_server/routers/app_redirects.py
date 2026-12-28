@@ -9,12 +9,16 @@ What it does answer here:
   (``/``, ``/app/...``, ``/landing/...``) are redirected to the app's site;
 - invite and share short links (``/join/<code>``, ``/view/<hash>``) go to the
   same link the app hands out;
-- ``/service-worker.js`` is a small script, kept in this module, that makes
-  the service worker of an install made on this host remove itself.
+- ``/service-worker.js`` and ``/app/service-worker.js`` are a small script,
+  kept in this module, that makes the service worker of an install made on
+  this host remove itself.
 
 Every other path is not found. A redirect always goes to ``APP_ORIGIN``;
 nothing of a request can choose another host, and a path that is not made of
-plain file-name characters is not redirected at all.
+plain file-name characters is not redirected at all. The app is created with
+``redirect_slashes=False`` (``main.py``) for the same reason: the framework's
+own redirect for a path with one slash too many is built from the ``Host``
+header of the request.
 """
 import re
 
@@ -69,6 +73,61 @@ def _link_code(value: str) -> str:
 
 
 # =============================================================================
+# An install made on this host
+# =============================================================================
+
+# A browser that installed the app from this host still runs the service
+# worker it got then, which answers from its cache when the network fails. The
+# app asks for its worker's script again when one of its pages loads and every
+# few minutes while it is open; this is what it gets now.
+#
+# It does not push the old worker aside (no ``skipWaiting``). A page that is
+# open keeps the worker and the cache it was loaded with, so a coach in the
+# middle of a game loses nothing, and the API that page talks to has not
+# moved. When the last such page has closed the browser makes this worker the
+# active one, and all it does then is delete the caches and remove the
+# registration. It has no request handler, so from then on every request goes
+# to the network, where the redirects below answer.
+#
+# What does not start this: a visit that the server redirects before any page
+# of the old copy has loaded. The install then stays on the device until the
+# old copy next runs, which it can only do from its cache.
+RETIRING_SERVICE_WORKER = """\
+// The app is no longer served from this address.
+// This worker replaces the one an earlier install left here. It waits until
+// the pages that worker serves have closed. Then it deletes the caches and
+// removes the registration, and it answers no request itself, so the next
+// page this browser loads here comes from the server, which sends it on to
+// the app's own address.
+self.addEventListener('activate', (event) => {
+    event.waitUntil((async () => {
+        try {
+            const names = await caches.keys();
+            await Promise.all(names.map((name) => caches.delete(name)));
+        } catch (_) {
+            // Nothing cached, or no cache storage here.
+        }
+        await self.registration.unregister();
+    })());
+});
+"""
+
+
+# Both addresses a page of the old copy registered its worker at: the root,
+# and ``/app/``, where the copy was also served. A browser does not accept a
+# worker script through a redirect, so the second one is answered here, ahead
+# of the route that moves everything else under ``/app/``.
+@router.api_route("/service-worker.js", methods=["GET", "HEAD"], include_in_schema=False)
+@router.api_route("/app/service-worker.js", methods=["GET", "HEAD"], include_in_schema=False)
+async def retiring_service_worker():
+    return Response(
+        content=RETIRING_SERVICE_WORKER,
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+# =============================================================================
 # The app and its landing pages
 # =============================================================================
 
@@ -113,48 +172,3 @@ async def view_link(hash: str):
     return RedirectResponse(url=share_url(_link_code(hash)), status_code=302)
 
 
-# =============================================================================
-# An install made on this host
-# =============================================================================
-
-# A browser that installed the app from this host still runs the service
-# worker it got then, which answers from its cache when the network fails. A
-# browser asks for a worker's script again when one of its pages is opened
-# (and the app asks every few minutes while it is open); this is what it gets.
-#
-# It has no request handler: once it is active every request goes to the
-# network, where the redirects above answer. It does not reload a window that
-# is open. The app's own page already reloads when its worker is replaced,
-# unless a game is on screen, and that is the page's call to make: a coach in
-# the middle of a point keeps the page, and the API it talks to has not moved.
-RETIRING_SERVICE_WORKER = """\
-// The app is no longer served from this address.
-// This worker replaces the one an earlier install left here. It deletes that
-// worker's caches and removes the registration, and it answers no request
-// itself, so the next page this browser loads here comes from the server,
-// which sends it on to the app's own address.
-self.addEventListener('install', () => {
-    self.skipWaiting();
-});
-
-self.addEventListener('activate', (event) => {
-    event.waitUntil((async () => {
-        try {
-            const names = await caches.keys();
-            await Promise.all(names.map((name) => caches.delete(name)));
-        } catch (_) {
-            // Nothing cached, or no cache storage here.
-        }
-        await self.registration.unregister();
-    })());
-});
-"""
-
-
-@router.api_route("/service-worker.js", methods=["GET", "HEAD"], include_in_schema=False)
-async def retiring_service_worker():
-    return Response(
-        content=RETIRING_SERVICE_WORKER,
-        media_type="application/javascript",
-        headers={"Cache-Control": "no-store"},
-    )

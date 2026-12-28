@@ -110,6 +110,12 @@ app = FastAPI(
     docs_url="/docs" if DEBUG else None,
     redoc_url="/redoc" if DEBUG else None,
     openapi_url="/openapi.json" if DEBUG else None,
+    # A path with one slash too many (or too few) is not found. The default
+    # is a redirect to the other spelling, built from the request's own Host
+    # header: an address this server would be sending people to on the say-so
+    # of whoever wrote the request. No route here is spelled with a slash at
+    # the end, and the app asks for none that way.
+    redirect_slashes=False,
 )
 
 # CORS middleware.

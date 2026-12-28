@@ -3,7 +3,7 @@ Configuration for the Breakside server.
 """
 import os
 import re
-from typing import Dict
+from typing import Dict, Optional
 from pathlib import Path
 
 # Data directory - can be overridden via environment variable
@@ -95,7 +95,19 @@ def _app_origin(value: str) -> str:
 # anyone who asks it for the app there (routers/app_redirects.py). A local
 # backend that should point at a local frontend sets it, for example
 # BREAKSIDE_APP_ORIGIN=http://localhost:3000.
-APP_ORIGIN = _app_origin(os.getenv("BREAKSIDE_APP_ORIGIN", "https://www.breakside.pro"))
+DEFAULT_APP_ORIGIN = "https://www.breakside.pro"
+
+
+def _configured_app_origin(value: Optional[str]) -> str:
+    """The setting as the environment gives it. One that is missing or left
+    blank (``BREAKSIDE_APP_ORIGIN=``) is the default; anything else has to be
+    usable."""
+    if value is None or not value.strip():
+        return DEFAULT_APP_ORIGIN
+    return _app_origin(value)
+
+
+APP_ORIGIN = _configured_app_origin(os.getenv("BREAKSIDE_APP_ORIGIN"))
 
 # Git versioning (optional)
 ENABLE_GIT_VERSIONING = os.getenv("BREAKSIDE_ENABLE_GIT_VERSIONING", "false").lower() == "true"
