@@ -129,8 +129,10 @@ async def delete_current_user(
     so a user can never end up with their data gone and a login that still
     works.
 
-    From the moment this answers 200 the token that made the request is
-    refused, like any other token of the account (``storage/deleted_accounts``).
+    The token that made the request is refused while this runs, like any
+    other token of the account, and for good once it answers 200
+    (``storage/deleted_accounts``). If it answers anything else the token is
+    good again, so the request can be sent again.
     """
     try:
         result = await account_deletion.execute_account_deletion(
@@ -154,17 +156,38 @@ async def delete_current_user(
                 "teams": exc.teams,
             },
         )
+    except account_deletion.TeamsChanged as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "reason": "teams_changed",
+                "message": str(exc),
+                "teams": exc.teams,
+            },
+        )
+    except account_deletion.AnotherDeletionRunning as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "reason": "another_deletion_running",
+                "message": str(exc),
+                "deletedAnything": False,
+            },
+            headers={"Retry-After": "60"},
+        )
     except account_deletion.AuthIdentityDeletionFailed as exc:
         # 503 = this deployment cannot delete Supabase accounts at all;
-        # 502 = the call was made and the auth service refused or was
-        # unreachable. Either way nothing local was deleted, which the
+        # 502 = the call was made and the auth service refused, failed or
+        # was unreachable. Either way nothing local was deleted, which the
         # message says out loud so the client does not sign the user out.
+        # ``deletedAnything`` is null when the call was sent and its result
+        # is not known: the sign-in may be gone.
         raise HTTPException(
             status_code=503 if not exc.configured else 502,
             detail={
                 "reason": "auth_identity_deletion_failed",
                 "message": str(exc),
-                "deletedAnything": False,
+                "deletedAnything": False if exc.outcome_known else None,
             },
         )
 

@@ -32,6 +32,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Literal
 
+from . import tombstones
 from ._config import config
 from .file_utils import atomic_write_json, entity_lock
 from .json_index import JsonIndex, add_to_bucket, remove_from_bucket
@@ -302,8 +303,12 @@ def redeem_invite(code: str, user_id: str) -> Dict[str, Any]:
         return {"success": False, "error": "Invite not found", "reason": "not_found"}
 
     # Serialize the validity-check + use-increment so two simultaneous redeems
-    # of the same code can't both pass a maxUses check and double-count.
-    with entity_lock(f"invite:{invite['id']}"):
+    # of the same code can't both pass a maxUses check and double-count. The
+    # write gate comes first, as it must: a team that is being erased or
+    # deleted takes no new member, and whoever closes a team holds the gate
+    # while closing it, so the answer below holds until the membership is
+    # written.
+    with tombstones.write_gate(), entity_lock(f"invite:{invite['id']}"):
         # Re-read fresh under the lock in case another redeem just updated it.
         invite = get_invite(invite["id"]) or invite
 
@@ -328,6 +333,13 @@ def redeem_invite(code: str, user_id: str) -> Dict[str, Any]:
                 "success": False,
                 "error": "You're already a member of this team",
                 "reason": "already_member"
+            }
+
+        if tombstones.is_team_closed(invite["teamId"]):
+            return {
+                "success": False,
+                "error": "This team is being deleted",
+                "reason": "team_closed"
             }
 
         # Create membership

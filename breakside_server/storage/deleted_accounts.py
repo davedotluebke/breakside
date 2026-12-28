@@ -30,6 +30,11 @@ The list is read with one ``stat`` per request and re-parsed only when the
 file has changed. If it cannot be read it is treated as empty, loudly: the
 few accounts on it would be let in again until their tokens expire, which is
 the lesser failure next to refusing everybody.
+
+WHILE A DELETION RUNS
+---------------------
+Deleting an account is several steps, and its token is good throughout. Two
+more things are kept for that time; see "A deletion that is under way" below.
 """
 
 import hashlib
@@ -37,7 +42,9 @@ import json
 import logging
 import os
 import secrets
+import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -67,9 +74,11 @@ def list_path() -> Path:
 
 
 def forget_cache() -> None:
-    """Drop the parsed copy, as a restart would."""
+    """Drop what this process remembers, as a restart would."""
     global _cache
     _cache = None
+    with _held_lock:
+        _held.clear()
 
 
 def _stat_key(path: Path) -> Optional[tuple]:
@@ -126,6 +135,8 @@ def is_deleted(user_id: Any) -> bool:
     """Whether this account was deleted and a token of it may still be about."""
     if not isinstance(user_id, str) or not user_id:
         return False
+    if user_id in _held:
+        return True
     data = _load()
     accounts = data["accounts"]
     if not accounts:
@@ -166,3 +177,92 @@ def remember(user_id: str) -> None:
             "accounts": accounts,
         })
         _cache = None
+
+
+# ==========================================================================
+# A deletion that is under way
+# ==========================================================================
+#
+# In this process: that the account is being deleted. ``is_deleted`` answers
+# yes for it meanwhile, so a request made with its token can neither read
+# what is on its way out nor store something new behind the deletion. When
+# the deletion stops without finishing the account is let in again, and the
+# person can send the request again.
+#
+# On disk: the account's ID and when its deletion began, from just before
+# the first step that cannot be taken back until the deletion has finished.
+# It is the one place the ID is written down, and it normally lasts seconds.
+# A deletion that failed leaves it there until a retry or an operator
+# finishes the job, and so does one the process did not live to finish: the
+# next start reports those (``main.py``), because nothing else would.
+
+UNFINISHED_FILE_NAME = "account-deletions-unfinished.json"
+_UNFINISHED_LOCK_KEY = "account-deletions-unfinished"
+
+# Account ID -> how many deletions of it hold it.
+_held: Dict[str, int] = {}
+_held_lock = threading.Lock()
+
+
+def hold(user_id: str) -> None:
+    """Refuse the account's token in this process until ``release``."""
+    with _held_lock:
+        _held[user_id] = _held.get(user_id, 0) + 1
+
+
+def release(user_id: str) -> None:
+    """Undo one ``hold``. After a deletion that finished the account is on
+    the list above by now, and stays refused."""
+    with _held_lock:
+        left = _held.get(user_id, 0) - 1
+        if left > 0:
+            _held[user_id] = left
+        else:
+            _held.pop(user_id, None)
+
+
+def unfinished_path() -> Path:
+    return Path(config.DATA_DIR) / UNFINISHED_FILE_NAME
+
+
+def unfinished() -> Dict[str, str]:
+    """The deletions that began and are not recorded as finished: account ID
+    to the time each began. Empty if the file is missing or unreadable."""
+    try:
+        with open(unfinished_path(), "r") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {account: since for account, since in data.items()
+            if isinstance(account, str) and isinstance(since, str)}
+
+
+def note_started(user_id: str) -> None:
+    """Write down that a deletion of this account has begun. A later start
+    of the same deletion keeps the first time."""
+    with entity_lock(_UNFINISHED_LOCK_KEY):
+        started = unfinished()
+        if user_id in started:
+            return
+        started[user_id] = datetime.now().isoformat(timespec="seconds")
+        atomic_write_json(unfinished_path(), started)
+
+
+def note_finished(user_id: str) -> None:
+    """Take the account off that record: its deletion finished, or stopped
+    before anything was deleted. The file goes with its last entry."""
+    with entity_lock(_UNFINISHED_LOCK_KEY):
+        path = unfinished_path()
+        if not path.exists():
+            return
+        started = unfinished()
+        if user_id not in started:
+            return
+        del started[user_id]
+        if started:
+            atomic_write_json(path, started)
+        else:
+            path.unlink(missing_ok=True)
+

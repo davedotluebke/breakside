@@ -26,6 +26,7 @@ try:
     from storage.mail_storage import purge_expired_quarantine_everywhere
     from storage.tombstones import TeamClosed
     from auth.dependencies import team_closed_error
+    import account_deletion
     from narration import router as narration_router
     from narration_lineup import router as narration_lineup_router
     from narration_squads import router as narration_squads_router
@@ -42,6 +43,7 @@ except ImportError:
     from breakside_server.storage.mail_storage import purge_expired_quarantine_everywhere
     from breakside_server.storage.tombstones import TeamClosed
     from breakside_server.auth.dependencies import team_closed_error
+    from breakside_server import account_deletion
     from breakside_server.narration import router as narration_router
     from breakside_server.narration_lineup import router as narration_lineup_router
     from breakside_server.narration_squads import router as narration_squads_router
@@ -89,6 +91,13 @@ async def lifespan(app: FastAPI):
             logger.info("mail: cleared out %d held message(s) past their time", cleared)
     except Exception:
         logger.warning("mail: could not clear out held mail past its time", exc_info=True)
+    # An account deletion that began and was never finished, by a process
+    # that failed or was stopped in the middle of one. Said at every start
+    # until somebody finishes it.
+    try:
+        account_deletion.report_unfinished()
+    except Exception:
+        logger.warning("could not look for unfinished account deletions", exc_info=True)
     # Team mailing lists: long-poll the inbound queue while the app runs.
     # build_poller() returns None unless BREAKSIDE_MAIL_TRANSPORT=ses and a
     # queue URL are configured, so dev backends and tests start nothing.

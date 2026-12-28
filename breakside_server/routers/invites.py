@@ -168,6 +168,8 @@ async def redeem_invite_endpoint(
             "revoked": 410,
             "max_uses": 410,
             "already_member": 409,
+            # Not 409, which the app reads as "you are on this team already".
+            "team_closed": 410,
             "membership_error": 400,
         }
         status = status_map.get(result.get("reason"), 400)

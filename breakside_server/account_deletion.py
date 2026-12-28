@@ -30,11 +30,19 @@ What the server does after the identity is gone is ``delete_local_data``. If
 it fails part-way the person may not be able to sign in again to retry, so
 the failure is logged for an operator under ``INCOMPLETE_MARKER``, and the
 function can be run again on its own to finish.
+
+A deletion does not have the server to itself. While one runs
+(``execute_account_deletion``): no other account deletion runs beside it, the
+account's own token is refused, and the teams that go with the account take
+no writes and no new member. An account whose deletion began stays written
+down until it has finished (``storage/deleted_accounts.py``).
 """
 
+import asyncio
 import json
 import logging
 import secrets
+import threading
 from typing import Any, Dict, List, Optional
 
 from starlette.concurrency import run_in_threadpool
@@ -127,18 +135,58 @@ class TeamCascadeNotConfirmed(AccountDeletionError):
         )
 
 
+class TeamsChanged(AccountDeletionError):
+    """Somebody joined a team that was to go with the account, between the
+    look at the teams and the hold on them. Nothing was deleted; what the
+    deletion would do now is a different thing from what was confirmed."""
+
+    def __init__(self, teams: List[Dict[str, Any]]):
+        self.teams = teams
+        super().__init__(
+            "Somebody joined one of your teams while this was being checked. "
+            "Nothing was deleted. Look at what would be deleted now, and "
+            "confirm again."
+        )
+
+
+class AnotherDeletionRunning(AccountDeletionError):
+    """Another account's deletion did not finish in the time this one was
+    prepared to wait for it. Nothing was deleted."""
+
+    def __init__(self):
+        super().__init__(
+            "Another account is being deleted on this server right now. "
+            "Nothing was deleted. Try again in a minute."
+        )
+
+
 class AuthIdentityDeletionFailed(AccountDeletionError):
     """The Supabase auth user could not be deleted, so nothing else was.
 
     ``configured`` distinguishes "the server cannot do this at all" (no
     service key — an operator problem, 503) from "the call was made and
     failed" (502).
+
+    ``outcome_known`` is False when the call was sent and nothing came back
+    that settles it: the identity may be gone all the same. Nothing on this
+    server was deleted either way.
     """
 
-    def __init__(self, reason: str, configured: bool = True):
+    def __init__(self, reason: str, configured: bool = True,
+                 outcome_known: bool = True):
         self.reason = reason
         self.configured = configured
+        self.outcome_known = outcome_known
         super().__init__(reason)
+
+
+# What the person is told when the call was sent and its result is not known.
+# A second try settles it: an identity that is gone answers "not found", which
+# counts as done.
+_SIGN_IN_UNSETTLED = (
+    "Your sign-in may or may not have been deleted; nothing stored on this "
+    "server was. Try again to finish deleting your account."
+)
 
 
 def _empty_counts() -> Dict[str, int]:
@@ -178,6 +226,9 @@ async def delete_supabase_auth_user(user_id: str) -> None:
     Raises:
         AuthIdentityDeletionFailed: on missing config, transport error, or a
             non-2xx/404 response. The caller must abort without touching disk.
+            Its ``outcome_known`` says whether the identity is certainly
+            still there: yes if the call never connected or was refused, no
+            if it was sent and not answered, or answered with a server error.
     """
     # Read through the module so a test (or a runtime env change) can patch it.
     # Each value is trimmed on its own: a blank SUPABASE_SECRET_KEY must not
@@ -205,15 +256,26 @@ async def delete_supabase_auth_user(user_id: str) -> None:
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             response = await client.delete(url, headers=headers)
-    except httpx.HTTPError as exc:
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
         raise AuthIdentityDeletionFailed(
             f"Could not reach the authentication service ({exc}). "
             "Nothing was deleted."
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise AuthIdentityDeletionFailed(
+            f"The authentication service did not answer ({exc}). "
+            + _SIGN_IN_UNSETTLED, outcome_known=False,
         ) from exc
 
     if response.status_code == 404:
         logger.info("The sign-in identity of an account being deleted was already gone")
         return
+    if response.status_code >= 500:
+        raise AuthIdentityDeletionFailed(
+            "The authentication service failed while deleting this account "
+            f"(HTTP {response.status_code}). " + _SIGN_IN_UNSETTLED,
+            outcome_known=False,
+        )
     if response.status_code >= 400:
         raise AuthIdentityDeletionFailed(
             "The authentication service refused to delete this account "
@@ -710,6 +772,32 @@ def _surviving_share_count(team_ids: List[str], user_id: str) -> int:
 # Execution
 # =============================================================================
 
+# One account deletion at a time, from its look at the teams to the end of
+# what it deletes. Two coaches of one team who delete their accounts in the
+# same moment would otherwise each be told that the other is still there, and
+# the team would be left with no coach. The second waits, and is then looked
+# at as things are once the first is gone.
+#
+# A plain lock that is asked for again and again, not an asyncio one: the
+# wait must not block the event loop, and an asyncio lock belongs to the loop
+# that first waited on it.
+_TURN = threading.Lock()
+_TURN_POLL_SECONDS = 0.05
+# A deletion is one call to the sign-in service, which gives up after fifteen
+# seconds, and some seconds of work here. Whoever waits longer than this is
+# told to try again instead of being kept waiting.
+_TURN_WAIT_SECONDS = 60.0
+
+
+async def _wait_for_turn() -> None:
+    waited = 0.0
+    while not _TURN.acquire(blocking=False):
+        if waited >= _TURN_WAIT_SECONDS:
+            raise AnotherDeletionRunning()
+        await asyncio.sleep(_TURN_POLL_SECONDS)
+        waited += _TURN_POLL_SECONDS
+
+
 async def execute_account_deletion(
     user_id: str,
     confirm_erase_teams: bool = False,
@@ -720,30 +808,120 @@ async def execute_account_deletion(
         TeamHandoverRequired: sole coach of a team others still use.
         TeamCascadeNotConfirmed: teams would be erased and the caller has not
             confirmed that.
-        AuthIdentityDeletionFailed: the Supabase identity survived, so nothing
-            local was touched.
+        TeamsChanged: somebody joined one of those teams in the meantime.
+        AnotherDeletionRunning: another account's deletion is taking too long.
+        AuthIdentityDeletionFailed: the Supabase identity was not deleted, or
+            may not have been; nothing local was touched.
     """
-    # Everything but the one network call runs in a worker thread. It reads
-    # every game at least once, and the event loop is the only one there is.
-    plan = await run_in_threadpool(plan_account_deletion, user_id)
-    _refuse_unless_ready(plan, confirm_erase_teams)
-
-    # Step 1 — the auth identity. Anything raised here leaves disk untouched.
-    await delete_supabase_auth_user(user_id)
-
+    await _wait_for_turn()
     try:
+        return await _delete_account(user_id, confirm_erase_teams)
+    finally:
+        _TURN.release()
+
+
+async def _delete_account(user_id: str, confirm_erase_teams: bool) -> Dict[str, Any]:
+    held_teams: List[str] = []
+    # How far it got, for what is said if it stops: "looking" has changed
+    # nothing, "sign-in" has sent the one call that cannot be taken back, and
+    # "deleting" is the work on this server once that call has succeeded.
+    stage = "looking"
+    # From here on the account's own token is refused. Whatever else it sends
+    # (another device, a sync still queued) is answered as if it were gone
+    # already, so it can write nothing new behind this.
+    deleted_accounts.hold(user_id)
+    try:
+        # Everything but the one network call runs in a worker thread. It
+        # reads every game at least once, and the event loop is the only one
+        # there is.
+        plan = await run_in_threadpool(
+            _plan_and_hold, user_id, confirm_erase_teams, held_teams)
+
+        # Step 1 — the auth identity. Anything raised here leaves disk
+        # untouched, but for the note that a deletion began.
+        deleted_accounts.note_started(user_id)
+        stage = "sign-in"
+        await delete_supabase_auth_user(user_id)
+
+        stage = "deleting"
         return await run_in_threadpool(_delete_local_data, user_id, plan)
-    except Exception as exc:
-        # From here on the person may be unable to sign in and try again, so
-        # somebody else has to hear about it. The account ID is in this line
-        # on purpose: it is what an operator needs to finish the job.
-        logger.error(
-            "%s for account %s: the sign-in identity is deleted and the data "
-            "on this server is not all gone (%s: %s). Finish it with "
-            "account_deletion.delete_local_data.",
-            INCOMPLETE_MARKER, user_id, type(exc).__name__, exc,
-        )
+    except BaseException as exc:
+        # BaseException: a cancelled request and a process told to stop end
+        # the work as surely as an error does.
+        if stage == "looking" or (
+                stage == "sign-in" and getattr(exc, "outcome_known", False)):
+            # Nothing was deleted, here or at the sign-in service.
+            deleted_accounts.note_finished(user_id)
+        elif stage == "sign-in":
+            # Only somebody who can look at the sign-in service can tell.
+            # The account ID is in this line on purpose, as in the next.
+            logger.error(
+                "%s for account %s: the call that deletes the sign-in "
+                "identity was sent and its result is not known (%s: %s). "
+                "Nothing on this server was deleted. If the identity is "
+                "gone, finish with account_deletion.delete_local_data.",
+                INCOMPLETE_MARKER, user_id, type(exc).__name__, exc,
+            )
+        else:
+            # From here on the person may be unable to sign in and try again,
+            # so somebody else has to hear about it. The account ID is what
+            # an operator needs to finish the job.
+            logger.error(
+                "%s for account %s: the sign-in identity is deleted and the data "
+                "on this server is not all gone (%s: %s). Finish it with "
+                "account_deletion.delete_local_data.",
+                INCOMPLETE_MARKER, user_id, type(exc).__name__, exc,
+            )
         raise
+    finally:
+        for team_id in held_teams:
+            tombstones.reopen_team(team_id)
+        # After a deletion that finished, the account is on the list of
+        # deleted accounts by now and stays refused. After one that did not,
+        # the person can send the request again.
+        deleted_accounts.release(user_id)
+
+
+def _plan_and_hold(user_id: str, confirm_erase_teams: bool,
+                   held_teams: List[str]) -> Dict[str, Any]:
+    """The plan, with the teams it erases closed to writes and to new
+    members. Appends each team it closes to ``held_teams``, for the caller to
+    open again whatever happens.
+
+    The call to the sign-in service comes next and takes a moment. A team
+    that is to go with the account must still be the account's alone when
+    that call returns, because by then nothing can be refused any more.
+    """
+    plan = plan_account_deletion(user_id)
+    _refuse_unless_ready(plan, confirm_erase_teams)
+    for team in plan["teamsToErase"]:
+        tombstones.close_team_for_delete(team["teamId"])
+        held_teams.append(team["teamId"])
+    # Closed now. Whoever joined between the look above and here is a member.
+    joined = [team for team in plan["teamsToErase"]
+              if _other_members(team["teamId"], user_id)]
+    if joined:
+        raise TeamsChanged(joined)
+    return plan
+
+
+def _other_members(team_id: str, user_id: str) -> List[Dict[str, Any]]:
+    return [m for m in get_team_memberships(team_id) if m["userId"] != user_id]
+
+
+def report_unfinished() -> int:
+    """Log, for an operator, each deletion that began and is not recorded as
+    finished; returns how many. For when the server starts: one that failed
+    was logged when it did, one whose process was killed was not."""
+    started = deleted_accounts.unfinished()
+    for account, since in started.items():
+        logger.error(
+            "%s for account %s: its deletion began at %s and is not recorded "
+            "as finished. The sign-in identity may be gone. If it is, finish "
+            "with account_deletion.delete_local_data.",
+            INCOMPLETE_MARKER, account, since,
+        )
+    return len(started)
 
 
 def _refuse_unless_ready(plan: Dict[str, Any], confirm_erase_teams: bool) -> None:
@@ -760,6 +938,10 @@ def delete_local_data(user_id: str, confirm_erase_teams: bool = False) -> Dict[s
     For finishing a deletion that stopped part-way (see ``INCOMPLETE_MARKER``):
     the identity is already gone then, and what is left is whatever the first
     run did not reach. Refuses exactly as a deletion does.
+
+    Run by hand it has no hold on anything a running server does meanwhile.
+    A team that has gained a member by the time it is reached is kept, and
+    named in ``teamsKept``.
     """
     plan = plan_account_deletion(user_id)
     _refuse_unless_ready(plan, confirm_erase_teams)
@@ -769,8 +951,17 @@ def delete_local_data(user_id: str, confirm_erase_teams: bool = False) -> Dict[s
 def _delete_local_data(user_id: str, plan: Dict[str, Any]) -> Dict[str, Any]:
     erased = _empty_counts()
 
-    # Step 2 — teams whose only member was this account.
-    cascaded_team_ids = [t["teamId"] for t in plan["teamsToErase"]]
+    # Step 2 — teams whose only member was this account. A deletion made
+    # through the API has held them closed since it looked, so nobody else is
+    # on one of them. One run by hand looks again: a team somebody has joined
+    # since is theirs as well now, and nothing can be refused any more.
+    planned = [t["teamId"] for t in plan["teamsToErase"]]
+    teams_kept = [team_id for team_id in planned if _other_members(team_id, user_id)]
+    if teams_kept:
+        logger.warning(
+            "Account deletion: %d team(s) that were to go with the account "
+            "have another member by now and are kept", len(teams_kept))
+    cascaded_team_ids = [team_id for team_id in planned if team_id not in teams_kept]
     for position, team_id in enumerate(cascaded_team_ids):
         team_counts, _ = _erase_team_for_account(
             team_id, cascaded_team_ids, cascaded_team_ids[:position], dry_run=False)
@@ -807,21 +998,24 @@ def _delete_local_data(user_id: str, plan: Dict[str, Any]) -> Dict[str, Any]:
     # on record; who asked does not.
     tombstones.forget_requester(user_id)
 
+    if cascaded_team_ids:
+        # Cheap enough for a once-per-account operation, and it cannot leave a
+        # stale bucket pointing at an erased team the way targeted edits can.
+        rebuild_index()
+
     # Step 7 — the user record itself. Last, so a crash before here leaves a
     # user whose memberships are gone rather than memberships pointing at a
     # user who isn't there. Reported outside ``erased``, which keeps exactly
     # the spec's counter keys.
     user_record_deleted = delete_user(user_id)
 
-    if cascaded_team_ids:
-        # Cheap enough for a once-per-account operation, and it cannot leave a
-        # stale bucket pointing at an erased team the way targeted edits can.
-        rebuild_index()
-
     # Step 8 — from now on a token of this account is refused, however long
-    # it still has to run. Only once everything above is done: until then the
-    # person can send the request again and have it finish.
+    # it still has to run. Straight after the record goes, with nothing in
+    # between: a request made with the token would write the record afresh.
+    # And only once everything above is done: until then the person can send
+    # the request again and have it finish.
     deleted_accounts.remember(user_id)
+    deleted_accounts.note_finished(user_id)
 
     # Counts only. The log outlives the account, and a team's ID is its name.
     logger.info(
@@ -834,4 +1028,5 @@ def _delete_local_data(user_id: str, plan: Dict[str, Any]) -> Dict[str, Any]:
         "warnings": plan["warnings"],
         "userRecordDeleted": user_record_deleted,
         "referencesScrubbed": references_scrubbed,
+        "teamsKept": teams_kept,
     }

@@ -1312,6 +1312,7 @@ breakside_server/
 ├── index.json                # Cross-entity index
 ├── erased.json               # Erased player and team IDs, as digests (§ Erasure)
 ├── deleted-accounts.json     # Accounts deleted in the last eight days, as digests (§ Erasure)
+├── account-deletions-unfinished.json   # Only while an account deletion runs, or after one that did not finish (§ Erasure)
 └── signing-keys.json         # Last key set that loaded, public keys only (§ Token verification)
 ```
 
@@ -2485,6 +2486,16 @@ Two things are not exact. A tournament event, invite, share link, email list or 
 - Erasures the account asked for stay on the list without naming it.
 - The access token already in the browser stays validly signed until it expires, so the account goes on a second list, `deleted-accounts.json` (`storage/deleted_accounts.py`: a salted digest and an end date, eight days, longer than any token can live). A verified token of a listed account is a `401`, on every route, so it can neither read anything nor write the user record back.
 - If a step fails after the identity is gone, the person cannot sign in to try again. The log then carries a line beginning `ACCOUNT DELETION INCOMPLETE`, and `account_deletion.delete_local_data(user_id, confirm_erase_teams=True)` finishes the job; it is safe to run twice.
+
+**While an account is being deleted.** The deletion is a look at the account's teams, one call to the sign-in service, and then the work on this server, with other requests arriving in between (`account_deletion.execute_account_deletion`):
+
+- One account deletion runs at a time, from its look to its last step. Two coaches of one team who delete their accounts in the same moment are taken one after the other, so the second is answered as the team's last coach (`409`). A deletion that waits a minute for its turn gives up with a `503`.
+- The account's own token is a `401` from the first step on, not only once the account is gone. If the deletion is refused or fails, the token is good again and the request can be sent again.
+- The teams that go with the account take no writes and no new member from the look onwards: an invite to one of them answers `410` (not `409`, which the app reads as "already a member"). Whoever joined between the look and that hold is a member, and the deletion is then refused before anything is deleted (`409`, `teams_changed`). If the deletion does not go ahead the teams are open again.
+- The call to the sign-in service has three outcomes, not two. Refused, or never connected: nothing was deleted (`deletedAnything: false`). Sent and not answered, or answered with a server error: the identity may be gone, so the answer says that (`deletedAnything: null`) and the log carries the `ACCOUNT DELETION INCOMPLETE` line. Sending the request again settles it, because an identity that is gone counts as deleted.
+- From just before that call until the deletion has finished, the account's ID is in `account-deletions-unfinished.json`, the one place it is written down. A deletion that failed leaves it there until a retry or `delete_local_data` finishes the job, and so does one whose process was stopped in the middle; every server start logs the `ACCOUNT DELETION INCOMPLETE` line for what it finds there.
+
+`delete_local_data` run by hand has none of these holds on a running server. A team that has gained a member by the time it gets there is kept and named in its result (`teamsKept`).
 
 The previews and the erasures read every stored game, so they run off the event loop.
 

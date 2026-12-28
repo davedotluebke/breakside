@@ -1250,3 +1250,584 @@ class TestEmailListsInThePreview:
         warnings = self._warnings(client, SOLO)
 
         assert "email" not in warnings.lower()
+
+
+# =============================================================================
+# While a deletion is running
+# =============================================================================
+
+def _invite_code(team_id):
+    from storage import invite_storage
+    return invite_storage.list_team_invites(team_id)[0]["code"]
+
+
+def _sign_in_service(monkeypatch, *, failure=None, status=200):
+    """Let the call to the sign-in service be made, against a stand-in that
+    raises ``failure`` or answers ``status``. Returns the list of calls."""
+    import httpx
+
+    import config
+
+    calls = []
+
+    async def _delete(client, url, **kwargs):
+        calls.append(url)
+        if failure is not None:
+            raise failure
+        return httpx.Response(status, json={})
+
+    monkeypatch.setattr(httpx.AsyncClient, "delete", _delete)
+    monkeypatch.setattr(config, "SUPABASE_URL", "https://project.example.test")
+    monkeypatch.setattr(config, "SUPABASE_SECRET_KEY", SECRET_API_KEY)
+    monkeypatch.setattr(config, "SUPABASE_SERVICE_KEY", "")
+    return calls
+
+
+def _operator_lines(caplog, user):
+    return [record.getMessage() for record in caplog.records
+            if record.levelno >= logging.ERROR
+            and "ACCOUNT DELETION INCOMPLETE" in record.getMessage()
+            and user["id"] in record.getMessage()]
+
+
+class TestWhileADeletionIsRunning:
+    """A deletion is several steps, and other requests arrive in between.
+    From its first step to its last the account's own token is refused, and
+    nobody joins a team that is going with the account."""
+
+    def test_the_accounts_own_token_is_refused_meanwhile(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        import account_deletion
+        from starlette.concurrency import run_in_threadpool
+        from storage import user_storage
+
+        _signed_in_for_real()
+        headers = _bearer(SOLO)
+        seen = {}
+
+        def _ask(moment):
+            seen[moment] = client.get("/api/auth/me", headers=headers).status_code
+
+        async def _sign_in_gone(user_id):
+            # From another thread, so that the app is free to answer.
+            await run_in_threadpool(_ask, "while the sign-in goes")
+
+        real_erase = account_deletion._erase_team_for_account
+
+        def _erase(team_id, going, gone, *, dry_run):
+            if not dry_run:
+                _ask("while a team goes")
+                seen["a new team"] = client.post(
+                    "/api/teams", json={"name": "Team E"}, headers=headers).status_code
+            return real_erase(team_id, going, gone, dry_run=dry_run)
+
+        real_delete_user = account_deletion.delete_user
+
+        def _delete_user(user_id):
+            done = real_delete_user(user_id)
+            _ask("once the record is gone")
+            return done
+
+        monkeypatch.setattr(account_deletion, "delete_supabase_auth_user", _sign_in_gone)
+        monkeypatch.setattr(account_deletion, "_erase_team_for_account", _erase)
+        monkeypatch.setattr(account_deletion, "delete_user", _delete_user)
+
+        response = client.request(
+            "DELETE", "/api/auth/me?confirm_erase_teams=true", headers=headers)
+
+        assert response.status_code == 200, response.text
+        assert seen == {
+            "while the sign-in goes": 401,
+            "while a team goes": 401,
+            "a new team": 401,
+            "once the record is gone": 401,
+        }
+        assert user_storage.get_user(SOLO["id"]) is None
+        assert not list((seeded["data_dir"] / "teams").glob("Team-E-*.json"))
+
+    def test_a_refused_deletion_leaves_the_token_as_it_was(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        _allow_auth_delete(monkeypatch)
+        _signed_in_for_real()
+        headers = _bearer(SOLO)
+
+        refused = client.request("DELETE", "/api/auth/me", headers=headers)
+
+        assert refused.status_code == 409
+        assert client.get("/api/auth/me", headers=headers).status_code == 200
+
+    def test_nobody_can_join_a_team_that_is_going_with_the_account(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        import account_deletion
+        from starlette.concurrency import run_in_threadpool
+        from storage import membership_storage, team_storage
+
+        code = _invite_code(seeded["solo_team"])
+        _signed_in_for_real()
+        seen = {}
+
+        async def _sign_in_gone(user_id):
+            seen["join"] = await run_in_threadpool(
+                lambda: client.post(f"/api/invites/{code}/redeem", headers=_bearer(VIEWER)))
+
+        monkeypatch.setattr(account_deletion, "delete_supabase_auth_user", _sign_in_gone)
+        response = client.request(
+            "DELETE", "/api/auth/me?confirm_erase_teams=true", headers=_bearer(SOLO))
+
+        assert response.status_code == 200, response.text
+        # Not 409: the app reads that as "you are on this team already".
+        assert seen["join"].status_code == 410, seen["join"].text
+        assert isinstance(seen["join"].json()["detail"], str)
+        assert not team_storage.team_exists(seeded["solo_team"])
+        assert membership_storage.get_user_team_membership(
+            VIEWER["id"], seeded["solo_team"]) is None
+
+    def test_the_team_can_be_joined_again_if_the_deletion_does_not_go_ahead(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        import account_deletion
+        from starlette.concurrency import run_in_threadpool
+        from storage import membership_storage, tombstones
+
+        code = _invite_code(seeded["solo_team"])
+        _signed_in_for_real()
+        seen = {}
+
+        def _join():
+            return client.post(f"/api/invites/{code}/redeem", headers=_bearer(VIEWER))
+
+        async def _refuses(user_id):
+            seen["join"] = (await run_in_threadpool(_join)).status_code
+            raise account_deletion.AuthIdentityDeletionFailed("boom")
+
+        monkeypatch.setattr(account_deletion, "delete_supabase_auth_user", _refuses)
+        response = client.request(
+            "DELETE", "/api/auth/me?confirm_erase_teams=true", headers=_bearer(SOLO))
+
+        assert response.status_code == 502
+        assert seen == {"join": 410}
+        assert not tombstones.is_team_closed(seeded["solo_team"])
+        assert _join().status_code == 200
+        assert membership_storage.get_user_team_membership(
+            VIEWER["id"], seeded["solo_team"])["role"] == "viewer"
+
+    def test_somebody_who_joined_a_moment_earlier_stops_the_deletion(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        """Looking at the teams and holding them are two steps. Whoever joins
+        in between is a member, and the deletion is refused before anything
+        is deleted."""
+        import account_deletion
+        from storage import (
+            game_storage, invite_storage, membership_storage, team_storage, tombstones,
+        )
+
+        code = _invite_code(seeded["solo_team"])
+        recorder = []
+        _allow_auth_delete(monkeypatch, recorder)
+        real_plan = account_deletion.plan_account_deletion
+
+        def _a_look_and_then_a_join(user_id):
+            plan = real_plan(user_id)
+            invite_storage.redeem_invite(code, VIEWER["id"])
+            return plan
+
+        monkeypatch.setattr(
+            account_deletion, "plan_account_deletion", _a_look_and_then_a_join)
+        _as(SOLO)
+        response = client.request("DELETE", "/api/auth/me?confirm_erase_teams=true")
+
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"]["reason"] == "teams_changed"
+        assert recorder == []
+        assert team_storage.team_exists(seeded["solo_team"])
+        assert game_storage.game_exists(SOLO_GAME)
+        assert sorted(m["userId"] for m in membership_storage.get_team_memberships(
+            seeded["solo_team"])) == sorted([SOLO["id"], VIEWER["id"]])
+        assert not tombstones.is_team_closed(seeded["solo_team"])
+
+    def test_a_join_under_way_is_finished_before_the_team_is_held(
+        self, seeded, monkeypatch
+    ):
+        """Joining is a look at the team and then a write. Holding the team
+        waits for a join that has looked already, and then finds the new
+        member."""
+        import threading
+
+        import account_deletion
+        from storage import invite_storage, membership_storage, tombstones
+
+        code = _invite_code(seeded["solo_team"])
+        held, outcome = [], {}
+
+        def _hold():
+            try:
+                outcome["plan"] = account_deletion._plan_and_hold(SOLO["id"], True, held)
+            except account_deletion.AccountDeletionError as refused:
+                outcome["refused"] = refused
+
+        holding = threading.Thread(target=_hold, daemon=True)
+        real_create = invite_storage.create_membership
+
+        def _a_hold_beside_the_write(**membership):
+            holding.start()
+            holding.join(0.5)      # as far as it gets while the join is at work
+            return real_create(**membership)
+
+        monkeypatch.setattr(invite_storage, "create_membership", _a_hold_beside_the_write)
+        try:
+            joined = invite_storage.redeem_invite(code, VIEWER["id"])
+            holding.join(10)
+        finally:
+            for team_id in held:
+                tombstones.reopen_team(team_id)
+
+        assert joined["success"] is True
+        assert not holding.is_alive()
+        assert isinstance(outcome.get("refused"), account_deletion.TeamsChanged), outcome
+        assert membership_storage.get_user_team_membership(
+            VIEWER["id"], seeded["solo_team"]) is not None
+
+    def test_run_by_hand_it_keeps_a_team_somebody_has_joined(self, seeded, monkeypatch):
+        """``delete_local_data`` is run after the sign-in is gone, so it can
+        refuse nothing any more. A team that has another member by the time
+        it gets there is that member's too, and stays."""
+        import account_deletion
+        from storage import (
+            game_storage, invite_storage, membership_storage, team_storage,
+            user_storage,
+        )
+
+        code = _invite_code(seeded["solo_team"])
+        real_plan = account_deletion.plan_account_deletion
+
+        def _a_look_and_then_a_join(user_id):
+            plan = real_plan(user_id)
+            invite_storage.redeem_invite(code, VIEWER["id"])
+            return plan
+
+        monkeypatch.setattr(
+            account_deletion, "plan_account_deletion", _a_look_and_then_a_join)
+
+        result = account_deletion.delete_local_data(SOLO["id"], confirm_erase_teams=True)
+
+        assert result["teamsKept"] == [seeded["solo_team"]]
+        assert result["erased"]["teams"] == 0
+        assert team_storage.team_exists(seeded["solo_team"])
+        assert game_storage.game_exists(SOLO_GAME)
+        assert [m["userId"] for m in membership_storage.get_team_memberships(
+            seeded["solo_team"])] == [VIEWER["id"]]
+        assert user_storage.get_user(SOLO["id"]) is None
+
+
+class TestTwoDeletionsAtOnce:
+    def test_two_coaches_of_a_team_cannot_both_leave_it_at_once(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        """Either of two coaches may delete their account while the other is
+        there. The second is looked at only once the first is done, and by
+        then it is the team's last coach."""
+        import asyncio
+        import threading
+
+        import account_deletion
+        from storage import membership_storage, team_storage
+
+        team = team_storage.save_team({"name": "Team B", "playerIds": []})
+        membership_storage.create_membership(team, CO_COACH["id"], "coach")
+        membership_storage.create_membership(team, OUTSIDER["id"], "coach")
+        membership_storage.create_membership(team, VIEWER["id"], "viewer")
+        _signed_in_for_real()
+        answers = {}
+
+        def _delete(user):
+            answers[user["id"]] = client.request(
+                "DELETE", "/api/auth/me", headers=_bearer(user))
+
+        second = threading.Thread(target=_delete, args=(OUTSIDER,), daemon=True)
+
+        async def _sign_in_gone(user_id):
+            if user_id == CO_COACH["id"]:
+                second.start()
+                # Time for the other request to get as far as it can.
+                await asyncio.sleep(0.5)
+
+        monkeypatch.setattr(account_deletion, "delete_supabase_auth_user", _sign_in_gone)
+        _delete(CO_COACH)
+        second.join(15)
+        assert not second.is_alive()
+
+        assert answers[CO_COACH["id"]].status_code == 200, answers[CO_COACH["id"]].text
+        assert answers[OUTSIDER["id"]].status_code == 409, answers[OUTSIDER["id"]].text
+        assert answers[OUTSIDER["id"]].json()["detail"]["reason"] == "team_handover_required"
+        assert membership_storage.get_team_coaches(team) == [OUTSIDER["id"]]
+
+
+    def test_one_that_cannot_get_its_turn_gives_up_and_says_so(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        import account_deletion
+
+        recorder = []
+        _allow_auth_delete(monkeypatch, recorder)
+        monkeypatch.setattr(account_deletion, "_TURN_WAIT_SECONDS", 0.2)
+        before = _snapshot(seeded["data_dir"])
+        _as(SOLO)
+
+        assert account_deletion._TURN.acquire(blocking=False)
+        try:
+            response = client.request("DELETE", "/api/auth/me?confirm_erase_teams=true")
+        finally:
+            account_deletion._TURN.release()
+
+        assert response.status_code == 503, response.text
+        assert response.json()["detail"]["reason"] == "another_deletion_running"
+        assert response.json()["detail"]["deletedAnything"] is False
+        assert recorder == []
+        assert _snapshot(seeded["data_dir"]) == before
+        # Nothing of the attempt is left in the way of the next.
+        assert client.request(
+            "DELETE", "/api/auth/me?confirm_erase_teams=true").status_code == 200
+
+
+# =============================================================================
+# A deletion that does not finish
+# =============================================================================
+
+class TestTheSignInServiceCall:
+    """What is known afterwards about the sign-in, which decides what the
+    person is told."""
+
+    def _call(self, monkeypatch, **service):
+        import asyncio
+
+        import account_deletion
+
+        _sign_in_service(monkeypatch, **service)
+        with pytest.raises(account_deletion.AuthIdentityDeletionFailed) as caught:
+            asyncio.run(account_deletion.delete_supabase_auth_user("user-123"))
+        return caught.value
+
+    def test_a_call_that_never_connected_deleted_nothing(self, monkeypatch):
+        import httpx
+
+        failed = self._call(monkeypatch, failure=httpx.ConnectError("no route to host"))
+
+        assert failed.outcome_known is True
+        assert "Nothing was deleted" in str(failed)
+
+    def test_a_call_that_was_sent_and_not_answered_may_have_gone_through(self, monkeypatch):
+        import httpx
+
+        failed = self._call(monkeypatch, failure=httpx.ReadTimeout("timed out"))
+
+        assert failed.outcome_known is False
+        assert "Nothing was deleted" not in str(failed)
+        assert "may" in str(failed)
+
+    def test_a_refusal_deleted_nothing(self, monkeypatch):
+        failed = self._call(monkeypatch, status=403)
+
+        assert failed.outcome_known is True
+        assert "Nothing was deleted" in str(failed)
+
+    def test_an_error_at_the_service_may_have_gone_through(self, monkeypatch):
+        failed = self._call(monkeypatch, status=500)
+
+        assert failed.outcome_known is False
+        assert "Nothing was deleted" not in str(failed)
+
+
+class TestADeletionThatDoesNotFinish:
+    def _run(self, user=SOLO):
+        import asyncio
+
+        import account_deletion
+
+        return asyncio.run(account_deletion.execute_account_deletion(
+            user["id"], confirm_erase_teams=True))
+
+    def test_a_failure_that_is_no_ordinary_error_is_logged_for_an_operator_too(
+        self, seeded, monkeypatch, caplog
+    ):
+        """A cancelled request and a process told to stop both end the work
+        with something that is not an ``Exception``."""
+        import account_deletion
+        from storage import deleted_accounts
+
+        class Stopped(BaseException):
+            pass
+
+        def _stopped(user_id):
+            raise Stopped()
+
+        _allow_auth_delete(monkeypatch)
+        monkeypatch.setattr(account_deletion, "delete_user", _stopped)
+        caplog.set_level(logging.DEBUG)
+
+        with pytest.raises(Stopped):
+            self._run()
+
+        assert _operator_lines(caplog, SOLO)
+        assert list(deleted_accounts.unfinished()) == [SOLO["id"]]
+        # The person can still send the request again.
+        assert deleted_accounts.is_deleted(SOLO["id"]) is False
+
+    def test_the_account_is_written_down_only_while_its_deletion_runs(
+        self, seeded, monkeypatch
+    ):
+        import account_deletion
+        from storage import deleted_accounts
+
+        during = {}
+
+        async def _sign_in_gone(user_id):
+            during["written down"] = list(deleted_accounts.unfinished())
+
+        monkeypatch.setattr(account_deletion, "delete_supabase_auth_user", _sign_in_gone)
+        assert deleted_accounts.unfinished() == {}
+
+        self._run()
+
+        assert during == {"written down": [SOLO["id"]]}
+        assert deleted_accounts.unfinished() == {}
+        assert not (seeded["data_dir"] / deleted_accounts.UNFINISHED_FILE_NAME).exists()
+
+    def test_what_is_written_down_is_kept_per_account(self, seeded, monkeypatch):
+        from datetime import datetime
+
+        from storage import deleted_accounts
+
+        deleted_accounts.note_started(SOLO["id"])
+        began = deleted_accounts.unfinished()[SOLO["id"]]
+        monkeypatch.setattr(deleted_accounts, "datetime", SimpleNamespace(
+            now=lambda: datetime(2031, 1, 1)))
+
+        # A second try at the same deletion, and another account's.
+        deleted_accounts.note_started(SOLO["id"])
+        deleted_accounts.note_started(OUTSIDER["id"])
+        assert deleted_accounts.unfinished() == {
+            SOLO["id"]: began, OUTSIDER["id"]: "2031-01-01T00:00:00"}
+
+        deleted_accounts.note_finished(SOLO["id"])
+        assert list(deleted_accounts.unfinished()) == [OUTSIDER["id"]]
+
+    def test_one_the_server_did_not_live_to_finish_is_reported_when_it_next_starts(
+        self, seeded, caplog
+    ):
+        from main import app
+        from storage import deleted_accounts
+
+        # As far as a process got that was then killed.
+        deleted_accounts.note_started(SOLO["id"])
+        caplog.set_level(logging.DEBUG)
+
+        with TestClient(app):
+            pass
+
+        assert _operator_lines(caplog, SOLO)
+
+    def test_a_start_with_nothing_unfinished_reports_nothing(self, seeded, caplog):
+        from main import app
+
+        caplog.set_level(logging.DEBUG)
+        with TestClient(app):
+            pass
+
+        assert "ACCOUNT DELETION INCOMPLETE" not in _log_text(caplog)
+
+    def test_a_failed_one_stays_written_down_until_it_is_finished(
+        self, quiet_client, seeded, monkeypatch, no_supabase_calls
+    ):
+        import account_deletion
+        from storage import deleted_accounts
+
+        real_delete_user = account_deletion.delete_user
+
+        def _unwritable(user_id):
+            raise OSError("read-only file system")
+
+        _allow_auth_delete(monkeypatch)
+        monkeypatch.setattr(account_deletion, "delete_user", _unwritable)
+        _as(SOLO)
+        failed = quiet_client.request("DELETE", "/api/auth/me?confirm_erase_teams=true")
+        assert failed.status_code == 500
+        assert list(deleted_accounts.unfinished()) == [SOLO["id"]]
+
+        monkeypatch.setattr(account_deletion, "delete_user", real_delete_user)
+        account_deletion.delete_local_data(SOLO["id"], confirm_erase_teams=True)
+
+        assert deleted_accounts.unfinished() == {}
+
+    def test_an_unanswered_sign_in_call_is_told_as_it_is(
+        self, client, seeded, monkeypatch, caplog
+    ):
+        """Nothing on this server was deleted. Whether the sign-in still
+        exists, nobody here knows: the person is told so, and so is an
+        operator, who is the only one able to look."""
+        import httpx
+
+        from storage import deleted_accounts, team_storage, user_storage
+
+        calls = _sign_in_service(monkeypatch, failure=httpx.ReadTimeout("timed out"))
+        caplog.set_level(logging.DEBUG)
+        _signed_in_for_real()
+        headers = _bearer(SOLO)
+
+        response = client.request(
+            "DELETE", "/api/auth/me?confirm_erase_teams=true", headers=headers)
+
+        assert len(calls) == 1
+        assert response.status_code == 502
+        detail = response.json()["detail"]
+        assert detail["deletedAnything"] is None
+        assert "Nothing was deleted" not in detail["message"]
+        assert user_storage.get_user(SOLO["id"]) is not None
+        assert team_storage.team_exists(seeded["solo_team"])
+        assert _operator_lines(caplog, SOLO)
+        assert list(deleted_accounts.unfinished()) == [SOLO["id"]]
+        assert client.get("/api/auth/me", headers=headers).status_code == 200
+
+    def test_sending_the_request_again_finishes_it(
+        self, client, seeded, monkeypatch
+    ):
+        import httpx
+
+        from storage import deleted_accounts, user_storage
+
+        _sign_in_service(monkeypatch, failure=httpx.ReadTimeout("timed out"))
+        _signed_in_for_real()
+        headers = _bearer(SOLO)
+        assert client.request(
+            "DELETE", "/api/auth/me?confirm_erase_teams=true",
+            headers=headers).status_code == 502
+
+        # The first call had gone through after all.
+        _sign_in_service(monkeypatch, status=404)
+        again = client.request(
+            "DELETE", "/api/auth/me?confirm_erase_teams=true", headers=headers)
+
+        assert again.status_code == 200, again.text
+        assert user_storage.get_user(SOLO["id"]) is None
+        assert deleted_accounts.unfinished() == {}
+
+    def test_a_sign_in_call_that_failed_for_certain_leaves_nothing_written_down(
+        self, client, seeded, monkeypatch
+    ):
+        import httpx
+
+        from storage import deleted_accounts
+
+        _sign_in_service(monkeypatch, failure=httpx.ConnectError("no route to host"))
+        before = _snapshot(seeded["data_dir"])
+        _as(SOLO)
+
+        response = client.request("DELETE", "/api/auth/me?confirm_erase_teams=true")
+
+        assert response.status_code == 502
+        assert response.json()["detail"]["deletedAnything"] is False
+        assert deleted_accounts.unfinished() == {}
+        assert _snapshot(seeded["data_dir"]) == before
