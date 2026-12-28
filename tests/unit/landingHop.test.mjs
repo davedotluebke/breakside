@@ -16,7 +16,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { runBoot, repoRoot } from './bootPage.mjs';
-import { scriptCode, scriptLines } from './sourceText.mjs';
+import { pageCode, scriptCode, scriptLines, statementLines } from './sourceText.mjs';
 import { leaveUnlessAtAppAddress } from '../../utils/appAddress.js';
 import {
     LANDING_PAGE, HOP_MARK, landingHopAddress, leaveForLanding, cameBackFromLanding, addressWithoutHopMark,
@@ -43,19 +43,26 @@ function code(path) {
     return scriptCode(read(path));
 }
 
-/** Every script of ours that the site serves. */
-function shippedScripts() {
+/**
+ * Every script of the app's that the site serves, or every page. The
+ * folders left out are those at the top of the tree; one of the same name
+ * further down is read. The design mockups are served as well and are left
+ * out: they are pages of their own, and no part of the app.
+ */
+function shipped(ending) {
+    const notOurs = new Set(['node_modules', 'tests', 'mockups', 'scripts', 'breakside_server', 'breakside_vision', 'data', 'vendor', 'docs']);
     const files = [];
     (function walk(dir) {
         for (const name of readdirSync(join(repoRoot, dir))) {
             const rel = dir ? `${dir}/${name}` : name;
-            if (/^(node_modules|tests|mockups|scripts|breakside_server|breakside_vision|data|vendor|docs|\..*)$/.test(name)) continue;
+            if (name.startsWith('.') || notOurs.has(rel)) continue;
             if (statSync(join(repoRoot, rel)).isDirectory()) walk(rel);
-            else if (name.endsWith('.js')) files.push(rel);
+            else if (name.endsWith(ending)) files.push(rel);
         }
     })('');
     return files.sort();
 }
+const shippedScripts = () => shipped('.js');
 
 test('the hop goes to the landing page, marked in the fragment', () => {
     assert.equal(LANDING_PAGE, '/landing/');
@@ -128,14 +135,21 @@ const ADDRESS_SPELLED_ELSEWHERE = {
     'main.js': ["instructionsLink.href = '/landing/#install'"],
 };
 
-/** The landing page's address as text: /landing, and no more of a name after it. */
-const ADDRESS_TEXT = /\/landing(?![\w-])/;
 /**
- * The same address written without its first slash, where it opens a string
- * ('landing/', 'landing', 'landing#x'). The app runs at the root, so from
- * there it is the same page.
+ * The landing page's address as text: /landing, and no more of a name after
+ * it. A backslash counts as the slash a browser reads it as.
  */
-const ADDRESS_TEXT_BARE = /['"`]landing(?=[/'"`#?])/;
+const ADDRESS_TEXT = /[/\\]landing(?![\w-])/;
+/**
+ * The same address written without its first slash. The app runs at the
+ * root, so from there it is the same page. Two shapes: the word with a
+ * slash after it, wherever it stands ('landing/', ' landing/',
+ * `${root}landing/`), unless it is the end of a longer name (my-landing/,
+ * a.landing/); and the word where a string or a ${ } ends before it and
+ * the string, a fragment or a query follows ('landing', 'landing#x',
+ * `${root}landing`). A message that ends with the word is neither.
+ */
+const ADDRESS_TEXT_BARE = /(?<![\w$.#/\\-])landing(?=[/\\])|['"`}]landing(?=['"`#?])/;
 /** The helper's own names for the address, the hop and the mark. */
 const HELPER_PIECES = /\b(?:LANDING_PAGE|landingHopAddress|HOP_MARK)\b/;
 
@@ -160,8 +174,8 @@ test('every hop the app makes to the landing page goes through the helper', () =
     // no served script spells the landing page's address, or uses the
     // helper's names for it, anywhere but in the places listed above. That
     // covers an address assigned to the page, to its path, opened as a
-    // window, kept in a variable first, or written without its last slash
-    // or its first.
+    // window, kept in a variable first, or written without its last slash,
+    // or without its first in the two shapes ADDRESS_TEXT_BARE names.
     const scripts = shippedScripts();
     for (const path of ['main.js', 'teams/accountDeletion.js', 'landing/join.js', 'service-worker.js']) {
         assert.ok(scripts.includes(path), `the scan sees ${path}`);
@@ -191,6 +205,12 @@ test('every hop the app makes to the landing page goes through the helper', () =
         "location.href = new URL('landing/', location.href).href;",
         'location.href = `landing#${mark}`;',
         "location.href = './landing/';",
+        'location.href = `${APP_ROOT}landing/`;',
+        "location.href = ' landing/';",
+        "location.href = '\\\\landing\\\\';",
+        "location.href = base + 'landing';",
+        'location.href = `${APP_ROOT}landing`;',
+        'location.href = `${APP_ROOT}landing#top`;',
         "window.open('/landing/', '_self');",
         "window.location.href = window.location.origin + '/landing/';",
         'location.href = LANDING_PAGE;',
@@ -213,31 +233,61 @@ test('every hop the app makes to the landing page goes through the helper', () =
         "fetch('landing-pages.json');",
         "el.classList.add('landingHero');",
         "const where = 'the landing page';",
+        "document.querySelector('.landing');",
+        "document.querySelector('#landing');",
+        "fetch('my-landing/page.json');",
+        "label.textContent = seconds + 's — tap on landing';",
+        "label.textContent = 'Tap on landing?';",
         'leaveForLanding(window.location);',
     ]) {
         assert.deepEqual(addressLines('x.js', fine), [], fine);
     }
     // What it cannot see: an address put together at run time from pieces
-    // that do not spell it, and the links in the pages themselves
-    // (index.html has three to /landing/). A link is not the app leaving;
-    // off line it comes back to the app's page like any address that cannot
-    // be had, and the app goes on from there. And the price of reading
-    // whole lines: a comment at the end of a line of code may not spell the
-    // address or the helper's names either, and neither may a message, nor
-    // a string that is the one word "landing" for some other reason.
+    // that do not spell it (also one with a tab or a line end inside the
+    // word, which a browser drops), and the links in the pages themselves
+    // (index.html has three to /landing/), whether the visitor follows one
+    // or a script clicks it. A link is not the app leaving; off line it
+    // comes back to the app's page like any address that cannot be had,
+    // and the app goes on from there. (A page that sent itself on would be
+    // another way round; the test after this one holds that none does.)
+    // And the price of reading whole lines: a comment at the end of a line
+    // of code may not spell the address or the helper's names either, and
+    // neither may a message, nor a string that is the one word "landing"
+    // for some other reason.
 
     // These three have to make the hop, and with the helper. The call counts
-    // only as a statement on a line of its own: the reader keeps a comment
-    // after code on a line, and one that spelled the call would otherwise
-    // stand in for it.
+    // only as a statement on a line of its own, outside any template or
+    // string: the reader keeps a comment after code on a line, and one that
+    // spelled the call would otherwise stand in for it, as would a line of
+    // a template that read like it. (Whether the statement is reached, no
+    // scan can say; for main.js the test below holds it in its place.)
     const hopStatement = /^[ \t]*leaveForLanding\(window\.location\);[ \t]*$/m;
+    const statements = source => statementLines(source).join('\n');
     for (const path of ['main.js', 'teams/accountDeletion.js', 'auth/auth.js']) {
-        assert.match(code(path), hopStatement, path);
+        assert.match(statements(read(path)), hopStatement, path);
     }
-    assert.match(scriptCode('if (signedOut) {\n    leaveForLanding(window.location);\n}'), hopStatement);
-    assert.doesNotMatch(scriptCode('stay(); // leaveForLanding(window.location);'), hopStatement);
-    assert.doesNotMatch(scriptCode('stay(); /* leaveForLanding(window.location); */'), hopStatement);
-    assert.doesNotMatch(scriptCode('// leaveForLanding(window.location);'), hopStatement);
+    assert.match(statements('if (signedOut) {\n    leaveForLanding(window.location);\n}'), hopStatement);
+    assert.doesNotMatch(statements('stay(); // leaveForLanding(window.location);'), hopStatement);
+    assert.doesNotMatch(statements('stay(); /* leaveForLanding(window.location); */'), hopStatement);
+    assert.doesNotMatch(statements('// leaveForLanding(window.location);'), hopStatement);
+    assert.doesNotMatch(statements('const how = `\n    leaveForLanding(window.location);\n    `;\nreturn how;'), hopStatement);
+});
+
+test('no page sends itself on', () => {
+    // A refresh in a page's head is a hop no script makes, with no mark on
+    // it, and to anywhere. No page of the site has one.
+    const REFRESH = /<meta\b[^>]*\shttp-equiv\s*=\s*["']?\s*refresh/i;
+    const pages = shipped('.html');
+    for (const path of ['index.html', 'landing/index.html', 'landing/join.html']) {
+        assert.ok(pages.includes(path), `the scan sees ${path}`);
+    }
+    for (const path of pages) {
+        assert.doesNotMatch(pageCode(read(path)), REFRESH, path);
+    }
+    assert.match('<meta http-equiv="refresh" content="0; url=/landing/">', REFRESH);
+    assert.match("<META CONTENT='0;URL=/landing/' HTTP-EQUIV=Refresh>", REFRESH);
+    assert.doesNotMatch('<meta http-equiv="content-type" content="text/html">', REFRESH);
+    assert.doesNotMatch(pageCode('<!-- <meta http-equiv="refresh" content="5"> -->'), REFRESH);
 });
 
 test('main.js reads the mark once, takes it off, and stays when it was there', () => {
