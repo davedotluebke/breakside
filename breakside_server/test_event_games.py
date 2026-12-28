@@ -260,6 +260,57 @@ class TestJoiningAnEvent:
         assert response.status_code == 200, response.text
         assert game_ids(world["event_a"]) == [GAME_A1, GAME_A2]
 
+    def test_a_first_sync_that_does_not_own_the_play_still_joins_its_event(
+            self, client, world):
+        """A game's first write is stored as sent, whoever holds the play
+        (there is nothing stored to keep instead). So it is on the list of
+        the event it names."""
+        from storage import controller_storage, membership_storage
+        other = {"id": "evg-coach-a2", "email": "coach-a2@test", "role": "authenticated"}
+        membership_storage.create_membership(TEAM_A, other["id"], "coach")
+        new_game = "2026-10-05_Team-A_vs_Team-I_1791000000005"
+        controller_storage._controller_states.clear()
+        controller_storage.claim_role(new_game, "activeCoach", COACH_A["id"], "Coach A")
+        act_as(other)
+
+        try:
+            response = client.post(f"/api/games/{new_game}/sync", json=game_body(
+                TEAM_A, "Team A", "Team I", world["event_a"],
+                started="2026-10-05T10:00:00Z"))
+        finally:
+            controller_storage._controller_states.clear()
+
+        assert response.status_code == 200, response.text
+        assert "play" not in response.json()
+        assert response.json()["eventListed"] is True
+        assert game_ids(world["event_a"]) == [GAME_A1, GAME_A2, new_game]
+
+    def test_a_list_that_cannot_be_written_does_not_fail_the_sync(
+            self, client, world, monkeypatch):
+        """The game is stored by then, and a coach's points with it. The
+        lists catch up at a later sync."""
+        from routers import games
+        from storage import game_storage
+
+        def broken(*_args):
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr(games, "add_game_to_event", broken)
+        monkeypatch.setattr(games, "remove_game_from_event", broken)
+        act_as(COACH_A)
+        new_game = "2026-10-05_Team-A_vs_Team-I_1791000000008"
+
+        joined = client.post(f"/api/games/{new_game}/sync", json=game_body(
+            TEAM_A, "Team A", "Team I", world["event_a"]))
+        left = client.post(f"/api/games/{GAME_A1}/sync", json=game_body(
+            TEAM_A, "Team A", "Team F", None))
+
+        assert joined.status_code == 200, joined.text
+        assert left.status_code == 200, left.text
+        assert "eventListed" not in joined.json()
+        assert game_storage.get_game_current(new_game)["eventId"] == world["event_a"]
+        assert game_storage.get_game_current(GAME_A1)["eventId"] is None
+
     def test_an_update_cannot_move_an_event_to_another_team(self, client, world):
         from storage import event_storage, membership_storage
         membership_storage.create_membership(TEAM_B, COACH_A["id"], "coach")
@@ -438,6 +489,27 @@ def reads(monkeypatch):
 
 
 class TestWatchingASharedEvent:
+    def test_a_game_that_is_not_an_object_is_left_out_and_read_once(
+            self, client, world, reads):
+        from pathlib import Path
+        from storage import game_storage
+        odd = "2026-10-05_Team-A_vs_Team-I_1791000000007"
+        game_storage.save_game_version(odd, {
+            "id": odd, **game_body(TEAM_A, "Team A", "Team I", world["event_a"])})
+        list_directly(world["event_a"], odd)
+        (Path(game_storage.GAMES_DIR) / odd / "current.json").write_text('["not", "a", "game"]')
+        link = share_of(client, COACH_A, world["event_a"])
+
+        payload = client.get(f"/api/share/{link}")
+
+        assert payload.status_code == 200, payload.text
+        assert [card["id"] for card in payload.json()["games"]] == [GAME_A1, GAME_A2]
+        reads.clear()
+        for _ in range(2):
+            assert client.get(f"/api/share/{link}/poll").json() == {
+                "version": payload.json()["version"]}
+        assert reads == []
+
     def test_the_poll_loads_no_game_and_agrees_with_the_full_view(self, client, world, reads):
         link = share_of(client, COACH_A, world["event_a"])
         version = client.get(f"/api/share/{link}").json()["version"]

@@ -506,10 +506,8 @@ def _game_card(game_id: str, stamp: int) -> Optional[Tuple[Optional[str], Option
     except (OSError, ValueError):
         _card_cache.pop(game_id, None)
         return None
-    if not isinstance(game, dict):
-        return None
 
-    team_id = game.get("teamId")
+    team_id = game.get("teamId") if isinstance(game, dict) else None
     team_id = team_id if isinstance(team_id, str) and team_id else None
     try:
         card = _card_of(game_id, game, stamp)
@@ -572,8 +570,8 @@ def _event_game_cards(event: dict) -> Tuple[list, List[Tuple[str, int]]]:
 
 
 def _event_version(event_id: str, stamps: List[Tuple[str, int]]) -> str:
-    """Change stamp for a shared event: moves when the event document or any
-    listed game changes, or a game joins or leaves the event.
+    """Change stamp for a shared event: moves when the event document or one
+    of the games its link shows changes, or a game joins or leaves the event.
 
     Built from the stamps alone, so the poll computes it without opening a
     game and the full view arrives at the same value.

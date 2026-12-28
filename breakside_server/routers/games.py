@@ -114,6 +114,7 @@ async def sync_game(
             incoming["teamId"] = stored_team_id
         team_id = incoming.get("teamId")
         stored["team"] = team_id
+        stored["first"] = existing is None
         stored["event"] = existing.get("eventId") if isinstance(existing, dict) else None
 
         # May this caller still record for the team? It can have been
@@ -152,27 +153,35 @@ async def sync_game(
     # Keep the events' lists of games in step with the game as it is stored
     # now. After the save, so that a game that was refused is on no list.
     #
-    # Which event the stored game names: this body's, if this writer's play
-    # was stored (``outcome`` then carries its token); otherwise the stored
-    # copy was kept (another coach holds the play, or it had the more recent
-    # play) and names what it named before.
-    event_id = game_data.get('eventId') if "play" in outcome else stored.get("event")
+    # Which event the stored game names: this body's, if this body is what
+    # was stored (the game's first write, or this writer's play was stored
+    # and ``outcome`` carries its token); otherwise the stored copy was kept
+    # (another coach holds the play, or it had the more recent play) and
+    # names what it named before.
+    body_stored = stored.get("first") or "play" in outcome
+    event_id = game_data.get('eventId') if body_stored else stored.get("event")
     previous_event = stored.get("event")
     listing: Dict[str, Any] = {}
-    try:
-        if isinstance(event_id, str) and event_id:
+    if isinstance(event_id, str) and event_id:
+        try:
             listing = _list_in_event(game_id, event_id, stored.get("team"))
-        if (isinstance(previous_event, str) and previous_event
-                and previous_event != event_id):
-            # Taken out of an event, or moved to another: off the old list,
-            # which is what that event's share link shows.
+        except Exception:
+            # Non-fatal: log but don't fail the sync
+            logger.warning(
+                "Could not put game %s on the list of event %s",
+                game_id, event_id, exc_info=True,
+            )
+    if (isinstance(previous_event, str) and previous_event
+            and previous_event != event_id):
+        # Taken out of an event, or moved to another: off the old list,
+        # which is what that event's share link shows.
+        try:
             remove_game_from_event(previous_event, game_id)
-    except Exception:
-        # Non-fatal: log but don't fail the sync
-        logger.warning(
-            "Could not bring the event lists in step for game %s", game_id,
-            exc_info=True,
-        )
+        except Exception:
+            logger.warning(
+                "Could not take game %s off the list of event %s",
+                game_id, previous_event, exc_info=True,
+            )
 
     version_timestamp = Path(version_file).stem
 
