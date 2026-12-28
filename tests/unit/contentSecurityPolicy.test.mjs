@@ -10,16 +10,24 @@
  *
  *   - a page of the site grows an inline script or an inline event handler,
  *     or generated markup grows one (the policy allows neither);
- *   - the code loads from, frames, or connects to a host the policy does not
- *     name under the right directive;
- *   - any other outside address appears in shipped code without somebody
- *     deciding whether the policy has to know about it;
+ *   - a page loads a script, stylesheet, image, clip, frame or manifest from
+ *     an address the policy does not allow for that kind of thing;
+ *   - a script writes out an outside address that nobody has said the use
+ *     of, or one whose stated use the policy does not allow (host AND path);
+ *   - the list of outside hosts under any directive changes at all: each
+ *     list is written out below, so widening one is a change to this file;
+ *   - a script makes an object address, a worker or a socket in a place
+ *     nobody has looked at;
  *   - the function itself would not run, or the two copies of the policy
  *     disagree.
  *
- * What a real browser does under the policy is
- * tests/scenarios/35-content-security-policy.spec.ts. Background:
- * ARCHITECTURE.md § Content security policy.
+ * What they cannot see: an address put together from parts at run time,
+ * a constant reused for another purpose than the one stated here, and what
+ * the vendored scripts or an outside script do once loaded. They read
+ * source text; they do not follow a value to where it is used. What a real
+ * browser refuses under the policy is
+ * tests/scenarios/35-content-security-policy.spec.ts, for the flows it
+ * drives. Background: ARCHITECTURE.md § Content security policy.
  *
  * Run: node --test 'tests/unit/*.test.mjs'
  */
@@ -149,6 +157,45 @@ test('the fixed protections are in place', () => {
     assert.deepEqual(policy.get('img-src'), ["'self'", 'data:']);
 });
 
+test('the outside hosts under each directive, written out', () => {
+    // Written out on purpose. A host added to one of these lists, or a path
+    // widened, has to show here as a change somebody chose to make: the
+    // scans further down read what the code names and cannot tell a use the
+    // policy allows from one that merely names a host it knows.
+    const api = constant('auth/config.js', 'BREAKSIDE_API_BASE_URL');
+    const signIn = constant('auth/config.js', 'BREAKSIDE_SUPABASE_URL');
+    assert.deepEqual(policy.get('script-src'), [
+        "'self'",
+        'https://challenges.cloudflare.com',        // the sign-in check's script
+        'https://accounts.google.com/gsi/client',   // Google's sign-in script, that one file
+    ]);
+    assert.deepEqual(policy.get('frame-src'), [
+        'https://challenges.cloudflare.com',        // the sign-in check's widget
+        'https://accounts.google.com/gsi/',         // Google's sign-in script's own frames
+    ]);
+    assert.deepEqual(policy.get('connect-src'), [
+        "'self'",
+        api,                                        // the API
+        signIn,                                     // the sign-in service
+        'wss://api.openai.com',                     // the narration socket
+        'https://sheets.googleapis.com',            // the Sheets export
+        'https://accounts.google.com/gsi/',         // Google's sign-in script's own calls
+    ]);
+    assert.deepEqual(policy.get('style-src'), [
+        "'self'",
+        "'unsafe-inline'",                          // style attributes in generated markup
+        'https://fonts.googleapis.com',             // the landing, join, docs and privacy pages
+        'https://accounts.google.com/gsi/style',    // Google's sign-in script's stylesheet
+    ]);
+    assert.deepEqual(policy.get('font-src'), ["'self'", 'https://fonts.gstatic.com']);
+    assert.deepEqual(policy.get('media-src'), ["'self'"]);
+    // And there is no directive this file does not know.
+    assert.deepEqual([...policy.keys()].sort(), [
+        'base-uri', 'connect-src', 'default-src', 'font-src', 'form-action', 'frame-ancestors', 'frame-src',
+        'img-src', 'manifest-src', 'media-src', 'object-src', 'script-src', 'style-src', 'worker-src',
+    ]);
+});
+
 // ── The policy against the hosts the code uses ──────────────────────────
 
 test('the sign-in check: its script and its frame are allowed', () => {
@@ -217,7 +264,8 @@ for (const page of PAGES) {
     test(`${page} has no inline script, no inline handler and no javascript: link`, () => {
         const html = markup(page);
         for (const tag of html.match(/<script\b[^>]*>/gi) || []) {
-            assert.ok(/\bsrc\s*=/.test(tag), `inline script block in ${page}: ${tag}. Put it in a file.`);
+            // \s, not \b: data-src="..." is not a source.
+            assert.ok(/\ssrc\s*=/.test(tag), `inline script block in ${page}: ${tag}. Put it in a file.`);
         }
         const handlers = html.match(/<[^>]*\son[a-z]+\s*=[^>]*>/gi) || [];
         assert.deepEqual(handlers.map(tag => tag.slice(0, 80)), [],
@@ -361,6 +409,116 @@ test('every outside address in shipped code is either allowed by the policy or k
     }
 });
 
+// Every outside address a shipped script writes out, and what the script
+// does with it: the directive it has to be allowed under (checked against
+// the policy by host and path), or, for an address no page loads, frames or
+// connects to, the reason in words. A new address, or an old one put to a
+// new use, is a change to this table.
+const SCRIPT_ADDRESSES = {
+    'https://api.breakside.pro': 'connect-src',
+    [constant('auth/config.js', 'BREAKSIDE_SUPABASE_URL')]: 'connect-src',
+    'wss://api.openai.com/v1/realtime': 'connect-src',
+    'https://sheets.googleapis.com/v4/spreadsheets': 'connect-src',
+    'https://accounts.google.com/gsi/client': 'script-src',
+    'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit': 'script-src',
+    'https://www.googleapis.com/auth/drive.file': 'a name: the permission the Sheets export asks Google for',
+    'https://www.breakside.pro/join/': 'a link: the address an invite is shared as',
+    'http://www.w3.org/2000/svg': 'a name: the SVG namespace',
+    'http://localhost:8000': 'the API of a page that is itself on localhost, where no policy is sent',
+};
+
+const DIRECTIVE = /^[a-z]+-src$/;
+
+test('every outside address a shipped script writes out has a stated use, and the policy allows that use', () => {
+    const found = new Map();   // address -> first file
+    for (const path of shippedFiles().filter(file => file.endsWith('.js'))) {
+        for (const m of code(path).matchAll(/\b(?:https?|wss?):\/\/[^\s'"`<>\\)]+/g)) {
+            // A template string: the fixed part, up to the first value put into it.
+            const address = m[0].split('${')[0];
+            if (!found.has(address)) found.set(address, path);
+        }
+    }
+    assert.ok(found.size >= 8, 'the scan found too little to be working');
+
+    const unstated = [...found].filter(([address]) => !(address in SCRIPT_ADDRESSES))
+        .map(([address, path]) => `${address} (${path})`);
+    assert.deepEqual(unstated, [],
+        'A script writes out an outside address this test has no use for. Add it to SCRIPT_ADDRESSES with the '
+        + `directive it is used under (and to ${FUNCTION_PATH}, if the policy does not allow it yet; the function `
+        + 'then needs publishing), or with the reason no page loads it.');
+
+    for (const [address, use] of Object.entries(SCRIPT_ADDRESSES)) {
+        assert.ok(found.has(address), `SCRIPT_ADDRESSES lists ${address}, which no shipped script writes out any more`);
+        if (DIRECTIVE.test(use)) assertAllowed(use, address, `${found.get(address)} uses it that way.`);
+    }
+    // The table is checked by host AND path: these would each be refused.
+    assert.ok(!allowed('connect-src', 'https://fonts.googleapis.com/css2'));
+    assert.ok(!allowed('connect-src', 'https://challenges.cloudflare.com/turnstile/v0/api.js'));
+    assert.ok(!allowed('connect-src', 'https://accounts.google.com/o/oauth2/v2/auth'));
+    assert.ok(!allowed('script-src', 'https://accounts.google.com/gsi/other.js'));
+    assert.ok(!allowed('script-src', 'https://fonts.googleapis.com/x.js'));
+});
+
+/** Each place in shipped scripts where `pattern` matches, as "file: the line". */
+function places(pattern) {
+    const hits = [];
+    for (const path of shippedFiles().filter(file => file.endsWith('.js'))) {
+        const text = code(path);
+        for (const m of text.matchAll(pattern)) {
+            const line = text.slice(text.lastIndexOf('\n', m.index) + 1).split('\n')[0].trim();
+            hits.push(`${path}: ${line.slice(0, 90)}`);
+        }
+    }
+    return hits;
+}
+
+test('object addresses are made only for downloads', () => {
+    // blob: is in no directive: an image, a clip, a worker or a script with
+    // an object address as its source is refused. A download (a link with
+    // the download attribute, clicked) is not something the policy governs.
+    // Each of these three makes one for that and nothing else.
+    assert.deepEqual(places(/\bcreateObjectURL\s*\(/g), [
+        'game/gameLogic.js: const url = URL.createObjectURL(blob);',
+        'narration/clipRecorder.js: const url = URL.createObjectURL(file);',
+        'ui/exportDialog.js: const url = URL.createObjectURL(new Blob([text], { type }));',
+    ]);
+    for (const file of ['game/gameLogic.js', 'narration/clipRecorder.js', 'ui/exportDialog.js']) {
+        const text = code(file);
+        const at = text.search(/\bcreateObjectURL\s*\(/);
+        const after = text.slice(at, at + 600);
+        assert.match(after, /\.download\s*=/, `${file}: the object address is for a download`);
+        assert.match(after, /\.href\s*=\s*url\b/, `${file}: and it goes on a link`);
+    }
+});
+
+test('the one worker is the service worker, and the one socket is the narration socket', () => {
+    // worker-src 'self': a worker from an object address or a data: address
+    // is refused. connect-src names one socket host.
+    assert.deepEqual(places(/\bnew\s+(?:Shared)?Worker\s*\(|\bimportScripts\s*\(|\bnew\s+EventSource\s*\(|\bsendBeacon\s*\(|\bXMLHttpRequest\b/g), []);
+    assert.deepEqual(places(/\bnew\s+WebSocket\s*\(/g), ['narration/realtimeSession.js: ws = new WebSocket(']);
+    const registrations = places(/\.register\(\s*['"][^'"]*service-worker[^'"]*['"]/g);
+    assert.equal(registrations.length, 1);
+    assert.match(code('main.js'), /\.register\('\.\/service-worker\.js'\)/);
+});
+
+test('the vendored scripts evaluate no string as code', () => {
+    // They are not held to the rest of this file (their addresses are not
+    // ours to list), but the policy has no 'unsafe-eval' for them either.
+    const vendored = readdirSync(join(repoRoot, 'vendor')).filter(name => name.endsWith('.js'));
+    assert.deepEqual(vendored.sort(), ['supabase-js.min.js', 'xlsx.mini.min.js']);
+    for (const name of vendored) {
+        const text = read(`vendor/${name}`);
+        assert.ok(!/\beval\s*\(/.test(text), `vendor/${name} calls eval`);
+        assert.ok(!/\bFunction\s*\(/.test(text), `vendor/${name} builds a function from a string`);
+    }
+    // Every page that loads one of them loads it from this site.
+    for (const page of PAGES) {
+        for (const m of markup(page).matchAll(/<script\b[^>]*?\ssrc\s*=\s*["']([^"']+)["']/gi)) {
+            if (/supabase|xlsx/i.test(m[1])) assert.ok(!/^(https?:)?\/\//.test(m[1]), `${page} loads ${m[1]} from outside`);
+        }
+    }
+});
+
 // ── The function ────────────────────────────────────────────────────────
 
 const SITE_HOSTS = ['www.breakside.pro', 'staging.breakside.pro'];
@@ -449,6 +607,10 @@ test('the response-headers policy file carries the same policy', () => {
     const csp = items.filter(item => /^content-security-policy/i.test(item.Header));
     assert.equal(csp.length, 1);
     assert.equal(csp[0].Value, POLICY);
+    // Report-only, and that is all this file ever says: which hosts enforce
+    // is decided in one place, ENFORCE_ON in the function.
+    assert.equal(csp[0].Header, 'Content-Security-Policy-Report-Only');
+    assert.match(config.Comment, /report-only/);
 });
 
 test('this file is listed where the policy says it is read', () => {

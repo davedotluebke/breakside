@@ -1,11 +1,16 @@
 // CloudFront Function (viewer-response): the content security policy for the
 // static sites, which are the PWA, the landing pages and the docs and privacy
-// pages. It adds one header to every response and changes nothing else.
+// pages. It adds one header to every response it is run on and changes
+// nothing else. CloudFront does not run it on an error answer, which is how
+// the static origin answers a path it has no file for (with the app's page);
+// the app does not start from such a page (utils/appAddress.js).
 //
 // What each directive is for, and the rule for changing the list, is in
 // ARCHITECTURE.md § Content security policy. Two things read this file:
-//   - tests/unit/contentSecurityPolicy.test.mjs fails if the app loads from a
-//     host this policy does not name, or if a page grows an inline script;
+//   - tests/unit/contentSecurityPolicy.test.mjs writes out the hosts of each
+//     directive (so a change here is a change there), holds the pages and
+//     the addresses scripts write out against them, and fails if a page
+//     grows an inline script;
 //   - tests/scenarios/35-content-security-policy.spec.ts serves the app under
 //     this policy, enforced, and expects nothing to be blocked.
 // So a new outside host is added HERE, in the same change as the code that
@@ -13,9 +18,10 @@
 //
 // Publishing is a manual step and is not part of any deploy: editing this
 // file changes nothing until the function is published (breakside-ops
-// runbooks). Publish it only AFTER the frontend that goes with it is live:
-// the policy allows no inline script, and a page from before that change
-// still carries some.
+// runbooks). Published report-only it is harmless at any time. ENFORCE it on
+// a host only AFTER the frontend that goes with it is live there: the policy
+// allows no inline script, and a page from before that change still carries
+// some.
 //
 // Runtime: cloudfront-js-2.0. Keep it to plain ES5; an error thrown here is
 // an error page for the whole site.

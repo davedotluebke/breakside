@@ -4,8 +4,10 @@
  * scripts/cloudfront-csp-function.js is the policy the live sites are served
  * with. A local server sends none, so nothing in the rest of this suite would
  * notice a page the policy breaks. This spec serves the working tree from a
- * server of its own that sends that policy on every response, ENFORCED, and
- * then uses the site as a person would:
+ * server of its own that sends that policy, ENFORCED, on every file it has,
+ * and answers a path it has no file for as the live origin does: with the
+ * app's page, as an error, without the policy. It then uses the site as a
+ * person would:
  *
  *   - the harness is real: inline script, an inline handler, and a script,
  *     frame or connection to a host the policy does not name are all refused;
@@ -16,15 +18,20 @@
  *     reaches the sign-in service;
  *   - the landing, join, docs and privacy pages load with nothing refused;
  *   - short links still land where they should;
+ *   - a page opened at any other path the site has no file for is sent to
+ *     the app's own address, and nothing of the app runs before it gets
+ *     there, with or without the start-up script;
  *   - with the service worker in control, another origin's stylesheet and
- *     script still load (the worker leaves them to the browser);
+ *     script still load (the worker leaves them to the browser), the worker
+ *     fills its cache, and the app loads through it;
  *   - on the staging host, the page is marked as staging before it is drawn.
  *
  * The only changes made to the policy are the ones a local run needs and a
  * live site does not: the test backend is added as a place to connect to,
  * and for the service worker test a second local server stands in for an
  * outside host. Google, Cloudflare and the sign-in service are stand-ins;
- * nothing here leaves the machine.
+ * nothing here leaves the machine, and a request to an outside host that
+ * has no stand-in fails the test that made it.
  *
  * What the policy must contain is tests/unit/contentSecurityPolicy.test.mjs.
  * Background: ARCHITECTURE.md § Content security policy.
@@ -34,7 +41,7 @@ import fs from 'fs';
 import http from 'http';
 import { AddressInfo } from 'net';
 import path from 'path';
-import { BACKEND_URL, REPO_ROOT } from '../helpers/constants';
+import { BACKEND_URL, REPO_ROOT, TEST_PARAMS } from '../helpers/constants';
 import {
   endGame, expectFinalScore, expectScore, goToApp, selectAllPlayers, setupTeamWithPlayers,
   startGame, startPoint, weScoreSkip,
@@ -78,14 +85,38 @@ interface Site {
   url: string;
   /** Sources to allow on top of the policy, until the next call. */
   allow(extra: Extra): void;
+  /** Serve the service worker with this precache list, as a deploy stamps one in. */
+  precache(urls: string[]): void;
+  /**
+   * Keep every answer for the app's own address (/) back until the returned
+   * function is called. `asked()` says how many are waiting or were let go.
+   */
+  holdTheRoot(): { asked(): number; letGo(): void };
   close(): Promise<void>;
 }
 
-function listen(server: http.Server, host?: string): Promise<number> {
+function listen(server: http.Server, host: string, port = 0): Promise<number> {
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, host, () => resolve((server.address() as AddressInfo).port));
+    server.listen(port, host, () => resolve((server.address() as AddressInfo).port));
   });
+}
+
+/**
+ * Serve `handler` on this machine's own addresses only (127.0.0.1 and, where
+ * there is one, ::1, which is the first a browser tries for "localhost"):
+ * the working tree is not something to offer the local network.
+ */
+async function listenOnThisMachine(handler: http.RequestListener): Promise<{ port: number; close(): Promise<void> }> {
+  const v4 = http.createServer(handler);
+  const port = await listen(v4, '127.0.0.1');
+  const servers = [v4];
+  const v6 = http.createServer(handler);
+  try {
+    await listen(v6, '::1', port);
+    servers.push(v6);
+  } catch { /* no IPv6 here, or the port is taken there: 127.0.0.1 will do */ }
+  return { port, close: async () => { await Promise.all(servers.map(closeServer)); } };
 }
 
 const closeServer = (server: http.Server) => new Promise<void>((resolve) => {
@@ -94,16 +125,28 @@ const closeServer = (server: http.Server) => new Promise<void>((resolve) => {
 });
 
 /**
- * The working tree, served like scripts/serve-static.py serves it (short
- * links answered with index.html, nothing cached), plus the policy header on
- * every response, as the edge function adds it.
+ * The working tree, served as the live sites serve it, nothing cached:
+ *
+ *   - a file that exists comes with the policy header, as the edge function
+ *     adds it to every answer of the static origin that is not an error;
+ *   - a path with no file behind it (a short link, a mistyped address, an
+ *     asset named relatively under one of those) is answered with the app's
+ *     page and status 404, and WITHOUT the policy: the edge does not run its
+ *     function on an error answer. That is why the app must not start from
+ *     such a page (utils/appAddress.js).
  */
 async function startSite(): Promise<Site> {
   let extra: Extra = {};
-  const server = http.createServer((request, response) => {
+  let precacheUrls: string[] = [];
+  let held: Promise<void> | null = null;
+  let askedForTheRoot = 0;
+  const handler: http.RequestListener = async (request, response) => {
     let pathname = '/';
     try { pathname = decodeURIComponent(new URL(request.url || '/', 'http://site').pathname); } catch { /* served as / */ }
-    if (/^\/(join|view)\/[A-Za-z0-9]+\/?$/.test(pathname)) pathname = '/index.html';
+    if (pathname === '/' && held) {
+      askedForTheRoot++;
+      await held;
+    }
     let file = path.normalize(path.join(REPO_ROOT, pathname));
     const headers: Record<string, string> = {
       'Cache-Control': 'no-cache',
@@ -120,21 +163,40 @@ async function startSite(): Promise<Site> {
     }
     if (fs.existsSync(file) && fs.statSync(file).isDirectory()) file = path.join(file, 'index.html');
     if (!fs.existsSync(file)) {
-      response.writeHead(404, { ...headers, 'Content-Type': 'text/plain' }).end('not found');
+      const page = fs.readFileSync(path.join(REPO_ROOT, 'index.html'));
+      response.writeHead(404, {
+        'Cache-Control': 'no-cache',
+        'Content-Type': TYPES['.html'],
+        'Content-Length': String(page.length),
+      }).end(page);
       return;
     }
-    const body = fs.readFileSync(file);
+    let body = fs.readFileSync(file);
+    if (pathname === '/service-worker.js' && precacheUrls.length) {
+      // What a deploy does to this file (increment-version.py stamp).
+      const source = body.toString('utf8');
+      const empty = 'const PRECACHE_URLS = [];';
+      if (!source.includes(empty)) throw new Error('service-worker.js no longer declares an empty PRECACHE_URLS');
+      body = Buffer.from(source.replace(empty, `const PRECACHE_URLS = ${JSON.stringify(precacheUrls)};`), 'utf8');
+    }
     response.writeHead(200, {
       ...headers,
       'Content-Type': TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream',
       'Content-Length': String(body.length),
     }).end(body);
-  });
-  const port = await listen(server);
+  };
+  const { port, close } = await listenOnThisMachine(handler);
   return {
     url: `http://localhost:${port}`,
     allow(more: Extra) { extra = more; },
-    close: () => closeServer(server),
+    precache(urls: string[]) { precacheUrls = urls; },
+    holdTheRoot() {
+      let letGo: () => void = () => {};
+      held = new Promise<void>((resolve) => { letGo = resolve; });
+      askedForTheRoot = 0;
+      return { asked: () => askedForTheRoot, letGo: () => { held = null; letGo(); } };
+    },
+    close,
   };
 }
 
@@ -192,7 +254,9 @@ async function watchPolicy(page: Page): Promise<Violation[]> {
   return seen;
 }
 
-const test = base.extend<{ refused: Violation[] }, { site: Site }>({
+const THIS_MACHINE = ['localhost', '127.0.0.1', '[::1]'];
+
+const test = base.extend<{ refused: Violation[]; unanswered: string[] }, { site: Site }>({
   site: [async ({}, use) => {
     const site = await startSite();
     await use(site);
@@ -201,10 +265,36 @@ const test = base.extend<{ refused: Violation[] }, { site: Site }>({
   // Every page.goto('/...') in this file, and in the shared helpers it
   // calls, goes to the server that sends the policy.
   baseURL: async ({ site }, use) => { await use(site.url); },
-  refused: async ({ page, site }, use) => {
+  // Nothing here is to reach a real outside host. A request to one that no
+  // stand-in answers (stand-ins are registered later, so they are asked
+  // first) is stopped here and fails the test, unless the test says it
+  // expected some by emptying this list.
+  unanswered: [async ({ page }, use) => {
+    const unanswered: string[] = [];
+    await page.route(
+      url => /^https?:$/.test(url.protocol) && !THIS_MACHINE.includes(url.hostname),
+      (route) => { unanswered.push(route.request().url()); return route.abort(); },
+    );
+    await use(unanswered);
+    expect(unanswered, 'requests to an outside host that no stand-in answered').toEqual([]);
+  }, { auto: true }],
+  refused: async ({ page, site, unanswered }, use) => {
     site.allow({});
+    site.precache([]);
     await use(await watchPolicy(page));
   },
+});
+
+/** Does an inline event handler run on this page? Under the policy it must not. */
+const inlineHandler = (page: Page) => page.evaluate(() => {
+  const w = window as any;
+  delete w.__inlineHandler;
+  const button = document.createElement('button');
+  button.setAttribute('onclick', 'window.__inlineHandler = "ran";');
+  document.body.appendChild(button);
+  button.click();
+  button.remove();
+  return (w.__inlineHandler || 'did not run') as string;
 });
 
 // ─── Stand-ins for the outside hosts ────────────────────────────────────────
@@ -365,10 +455,19 @@ test.describe('the site under its content security policy, enforced', () => {
     await expect(page.locator('head link[rel="manifest"]')).toHaveAttribute('href', 'manifest.json');
     await expect(page.locator('head link[rel="preload"][as="image"]')).toHaveAttribute('href', 'images/logo.wordmark.dark.png');
     expect(await page.evaluate(() => [(window as any)._isStaging, (window as any)._darkTheme])).toEqual([false, true]);
-    await expect(page.locator('body')).not.toHaveClass(/staging/);
+    await expect(page.locator('html')).not.toHaveClass(/staging/);
     // The icons, the manifest and the wordmark it named were fetched.
     const fetched = await page.evaluate(() => performance.getEntriesByType('resource').map(entry => new URL(entry.name).pathname));
     expect(fetched).toContain('/images/logo.wordmark.dark.png');
+
+    // No two-tone image is left unseen: in the dark theme one is not shown
+    // until it has its dark source (css/base.css), so each must have got it.
+    const wordmarks = () => page.evaluate(() => [...document.querySelectorAll('img[data-dark-src]')].map(img => ({
+      dark: (img.getAttribute('src') || '').endsWith(img.getAttribute('data-dark-src') || 'none'),
+      shown: getComputedStyle(img).visibility,
+    })));
+    expect((await wordmarks()).length).toBeGreaterThan(0);
+    for (const wordmark of await wordmarks()) expect(wordmark).toEqual({ dark: true, shown: 'visible' });
 
     // A control wired by name (utils/actions.js), not by an inline handler.
     await page.click('#syncStatusContainer .sync-status-info');
@@ -378,6 +477,9 @@ test.describe('the site under its content security policy, enforced', () => {
     await setupTeamWithPlayers(page);
     await startGame(page, 'offense');
     await expectScore(page, 0, 0);
+    // The game screen builds its own wordmark; that one too.
+    expect((await wordmarks()).length).toBeGreaterThan(1);
+    for (const wordmark of await wordmarks()) expect(wordmark).toEqual({ dark: true, shown: 'visible' });
     await selectAllPlayers(page);
     await startPoint(page);
     await weScoreSkip(page);
@@ -461,7 +563,7 @@ test.describe('the site under its content security policy, enforced', () => {
         })
         : route.abort()));
 
-    // /join/<code> is answered with index.html, whose boot script bounces it.
+    // /join/<code> is answered with the app's page, whose boot script bounces it.
     await page.goto('/join/ABCD1234');
     await page.waitForURL(url => url.pathname === '/landing/join.html');
     expect(new URL(page.url()).searchParams.get('code')).toBe('ABCD1234');
@@ -478,8 +580,121 @@ test.describe('the site under its content security policy, enforced', () => {
     expect(refused).toEqual([]);
   });
 
+  test('a page opened at a path the site has no file for is sent to the app\'s own address', async ({ page, refused }) => {
+    // What the site answers there: the app's page, as an error, and without
+    // the policy.
+    const answer = await page.request.get('/no-such-page');
+    expect(answer.status()).toBe(404);
+    expect(answer.headers()['content-security-policy']).toBeUndefined();
+    expect(await answer.text()).toContain('<script src="/boot.js"></script>');
+    // The app's own address is a file, and comes with it.
+    expect((await page.request.get('/')).headers()['content-security-policy']).toBeTruthy();
+
+    await page.goto(`/no-such-page?${TEST_PARAMS}#here`);
+    // The query and the fragment come along.
+    await page.waitForURL(url => url.pathname === '/' && url.searchParams.get('testMode') === 'true' && url.hash === '#here');
+    await expect(page.locator('#selectTeamScreen')).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('#splashScreen')).toHaveCount(0, { timeout: 10_000 });
+
+    // Where the app runs, the policy holds.
+    expect(await inlineHandler(page)).toBe('did not run');
+    await expect.poll(() => refused.some(v => v.directive === 'script-src-attr')).toBe(true);
+    expect(refused.filter(v => !['script-src-attr', 'console'].includes(v.directive))).toEqual([]);
+  });
+
+  test('nothing of the app runs at such a path, with or without the start-up script', async ({ page, site, refused }) => {
+    // The start-up script, which would send the page on at once, never
+    // arrives; and the site keeps its answer for the app's own address
+    // back, so the page stays where it was opened for as long as this test
+    // looks at it.
+    await page.route('**/boot.js', route => route.abort());
+    const root = site.holdTheRoot();
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(error.message));
+    const toTheBackend: string[] = [];
+    page.on('request', (request) => { if (request.url().startsWith(BACKEND_URL)) toTheBackend.push(request.url()); });
+
+    // The page reports on itself: a browser that is on its way elsewhere
+    // does not answer questions put to the page it is leaving. It looks a
+    // moment after the first module has thrown (or, if nothing throws,
+    // after long enough for the whole app to have started), and tries an
+    // inline handler while it is at it.
+    let report: (state: unknown) => void = () => {};
+    const there = new Promise<unknown>((resolve) => { report = resolve; });
+    await page.exposeFunction('__fromTheOtherPath', (state: unknown) => report(state));
+    await page.addInitScript(() => {
+      if (location.pathname !== '/no-such-page') return;
+      const w = window as any;
+      let looked = false;
+      const look = () => {
+        if (looked) return;
+        looked = true;
+        const button = document.createElement('button');
+        button.setAttribute('onclick', 'window.__inlineHandler = "ran";');
+        document.body.appendChild(button);
+        button.click();
+        button.remove();
+        w.__fromTheOtherPath({
+          path: location.pathname,
+          startUpScript: typeof w._isStaging,
+          // Hooks the app's modules put on window as they are evaluated:
+          // one from an early module, one from a late one, one from main.js.
+          hintsHook: typeof w.hints,
+          logHook: typeof w.updateGameLogEvents,
+          updateHook: typeof w.checkForAppUpdate,
+          splash: !!document.getElementById('splashScreen'),
+          teamSections: document.querySelectorAll('.team-section').length,
+          inlineHandler: w.__inlineHandler || 'did not run',
+        });
+      };
+      window.addEventListener('error', () => setTimeout(look, 1_500));
+      setTimeout(look, 8_000);
+    });
+
+    try {
+      await page.goto(`/no-such-page?${TEST_PARAMS}`, { waitUntil: 'commit' });
+      expect(await there).toEqual({
+        path: '/no-such-page',
+        startUpScript: 'undefined',
+        hintsHook: 'undefined',
+        logHook: 'undefined',
+        updateHook: 'undefined',
+        splash: true,
+        teamSections: 0,
+        // This is the page that came without the policy: an inline handler
+        // runs here, which is why nothing of the app may.
+        inlineHandler: 'ran',
+      });
+      // The first module of the app asked the browser to leave, and threw;
+      // that is the only thing that went wrong on the page.
+      expect(errors.length).toBe(1);
+      expect(errors[0]).toMatch(/runs only at the root of its site/);
+      expect(root.asked()).toBe(1);
+      expect(toTheBackend).toEqual([]);
+    } finally {
+      root.letGo();
+    }
+
+    await page.waitForURL(url => url.pathname === '/');
+    await expect(page.locator('#selectTeamScreen')).toBeVisible({ timeout: 10_000 });
+    // Here the same hooks are there: the app runs, at its own address.
+    expect(await page.evaluate(() => {
+      const w = window as any;
+      return [typeof w.hints, typeof w.updateGameLogEvents, typeof w.checkForAppUpdate];
+    })).toEqual(['object', 'function', 'function']);
+    expect(await inlineHandler(page)).toBe('did not run');
+    expect(refused.filter(v => !['script-src-attr', 'console'].includes(v.directive))).toEqual([]);
+  });
+
   test('with the service worker in control, another origin\'s stylesheet and script still load', async ({ page, site, refused }) => {
     const outside = await startOutsideHost();
+    // The worker as a deploy publishes it: with a list of files to keep for
+    // offline use. In the working tree the list is empty.
+    const PRECACHE = ['/', '/index.html', '/boot.js', '/main.js', '/css/base.css', '/version.json'];
+    site.precache(PRECACHE);
+    await page.addInitScript(() => {
+      (window as any).__controlledFromTheStart = !!(navigator.serviceWorker && navigator.serviceWorker.controller);
+    });
     try {
       // The page may take a stylesheet and a script from the outside host.
       // It is NOT a host script may connect to, and neither is any real
@@ -497,6 +712,16 @@ test.describe('the site under its content security policy, enforced', () => {
           await new Promise(resolve => navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }));
         }
       });
+
+      // The worker fetched its list while it installed, under the policy it
+      // was itself served with (its own files are places it may connect to).
+      await expect.poll(() => page.evaluate(async () => {
+        const kept: string[] = [];
+        for (const name of await caches.keys()) {
+          for (const request of await (await caches.open(name)).keys()) kept.push(new URL(request.url).pathname);
+        }
+        return kept.sort();
+      })).toEqual(expect.arrayContaining(PRECACHE));
 
       // A navigation answered through the worker, under the policy.
       await page.reload();
@@ -534,6 +759,15 @@ test.describe('the site under its content security policy, enforced', () => {
       });
       expect(outside.requests).toEqual(expect.arrayContaining(['/outside.css', '/outside.js']));
       expect(refused).toEqual([]);
+
+      // The app itself, loaded through the worker: its page, its start-up
+      // script and every module come by way of the worker's fetch handler.
+      // (On localhost the app then takes the worker out again, which is why
+      // it was registered from another page; this load is still under it.)
+      await goToApp(page);
+      expect(await page.evaluate(() => (window as any).__controlledFromTheStart)).toBe(true);
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+      expect(refused).toEqual([]);
     } finally {
       await page.evaluate(async () => {
         for (const registration of await navigator.serviceWorker.getRegistrations()) await registration.unregister();
@@ -549,20 +783,20 @@ test.describe('the staging site, under the same policy', () => {
   // test, and nothing here is to reach the real site.
   test.use({ serviceWorkers: 'block' });
 
-  test('the page is marked as staging before it is drawn', async ({ page, site, refused }) => {
+  test('the page is marked as staging before it is drawn', async ({ page, site, refused, unanswered }) => {
     const STAGING = 'http://staging.breakside.pro';
-    // Every outside host is refused, the staging host included...
-    await page.route(url => !['localhost', '127.0.0.1'].includes(url.hostname), route => route.abort());
-    // ...except that its plain-http address is answered by the local server.
+    // Every outside host is stopped (the `unanswered` fixture), the staging
+    // host included, except that its plain-http address is answered by the
+    // local server.
     await page.route(`${STAGING}/**`, async (route) => {
       const asked = new URL(route.request().url());
       const response = await route.fetch({ url: `${site.url}${asked.pathname}${asked.search}` });
       await route.fulfill({ response });
     });
 
-    // The state of the page right after the parser added the splash and
-    // every observer had its say: before the splash is first painted, and
-    // long before any module runs.
+    // The state of the page right after the parser added the splash: long
+    // before any module runs. Nothing here waits on an observer of the
+    // start-up script's own: the class is on <html> before there is a body.
     let report: (state: unknown) => void = () => {};
     const atSplash = new Promise<unknown>((resolve) => { report = resolve; });
     await page.exposeFunction('__atSplash', (state: unknown) => report(state));
@@ -575,7 +809,8 @@ test.describe('the staging site, under the same policy', () => {
           (window as any).__atSplash({
             host: location.hostname,
             isStaging: (window as any)._isStaging,
-            bodyClass: document.body.className,
+            rootClass: document.documentElement.className,
+            pillShown: getComputedStyle(document.querySelector('#splashScreen .splash-staging-pill')!).display !== 'none',
             title: document.title,
             homeScreenName: document.getElementById('appTitle')?.getAttribute('content'),
             manifest: href('link[rel="manifest"]'),
@@ -590,13 +825,21 @@ test.describe('the staging site, under the same policy', () => {
     expect(await atSplash).toEqual({
       host: 'staging.breakside.pro',
       isStaging: true,
-      bodyClass: 'staging',
+      rootClass: 'staging',
+      pillShown: true,
       title: 'Breakside STG',
       homeScreenName: 'Breakside STG',
       manifest: 'manifest-staging.json',
       firstIcon: 'images/staging/favicon.ico',
       touchIcon: 'images/staging/favicon-192x192.png',
     });
+    // The app goes on to its sign-in screen: on this host it is not in test
+    // mode, and nobody is signed in.
+    await expect(page.locator('#splashScreen')).toHaveCount(0, { timeout: 15_000 });
     expect(refused).toEqual([]);
+    // What the app asked of outside hosts on the way (the real API, the
+    // sign-in service) was stopped, as meant; none of it is a test failure.
+    expect(unanswered.filter(url => new URL(url).hostname === 'staging.breakside.pro')).toEqual([]);
+    unanswered.length = 0;
   });
 });
