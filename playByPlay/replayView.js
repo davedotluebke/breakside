@@ -480,8 +480,10 @@ function mountReplayView(cfg) {
     /** The game changed (sync, local event, undo) and the log was re-rendered. */
     function onLogUpdated() {
         // Re-mark the redrawn lines. Only live-follow pulls the log to the
-        // current line here: a reader who paused or scrolled away keeps their
-        // place when new plays arrive (the caller preserved the scroll).
+        // current line here. Where the log stands for a reader who paused or
+        // scrolled away is the caller's doing: the Review and share screens
+        // keep the place (teams/gameSummary.js), the in-game Log tab has
+        // taken the log it rewrote to its foot (game/gameScreenSync.js).
         readGame(!!controller.state.follow);
     }
     /**
