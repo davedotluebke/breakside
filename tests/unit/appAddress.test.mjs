@@ -159,6 +159,21 @@ test('boot.js and the module send a page to the same place', () => {
     }
 });
 
+test('index.html loads these four scripts and no other', () => {
+    // The module graph starts with the address check (above). A classic
+    // script does not go through it: it runs at whatever address the page
+    // was opened at. So the page has the start-up script, which does its own
+    // check first, the two vendored libraries, and nothing else outside the
+    // module graph; a new script is a module imported by main.js.
+    const html = readFileSync(join(repoRoot, 'index.html'), 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+    assert.deepEqual(html.match(/<script\b[^>]*>/g), [
+        '<script src="/boot.js">',
+        '<script src="vendor/supabase-js.min.js">',
+        '<script src="vendor/xlsx.mini.min.js">',
+        '<script type="module" src="main.js">',
+    ]);
+});
+
 test('index.html names main.js relatively, which is why a short link never reaches the module', () => {
     // If main.js were ever named by its absolute path, the module would run
     // at /view/<hash> and its bounce to / would override boot.js's bounce to

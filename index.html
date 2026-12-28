@@ -83,9 +83,10 @@
          then retracts upward. Removed from the DOM by ui/splashScreen.js.
          Two things are done to this markup before it is first painted, by
          /boot.js (loaded in the head), not by a script here: on staging the
-         body gets the class "staging", and in the dark theme the wordmark is
-         swapped to its data-dark-src, so the splash never flashes black
-         lettering on black. utils/theme.js owns later theme changes. -->
+         root element gets the class "staging" (the body does not exist yet
+         when that script runs), and in the dark theme the wordmark is swapped
+         to its data-dark-src, so the splash never flashes black lettering on
+         black. utils/theme.js owns later theme changes. -->
     <div id="splashScreen" role="presentation">
         <img class="splash-logo" src="images/logo.wordmark.png"
              data-dark-src="images/logo.wordmark.dark.png" alt="Breakside">

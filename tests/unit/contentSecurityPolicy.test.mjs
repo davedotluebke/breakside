@@ -496,9 +496,10 @@ test('the one worker is the service worker, and the one socket is the narration 
     // is refused. connect-src names one socket host.
     assert.deepEqual(places(/\bnew\s+(?:Shared)?Worker\s*\(|\bimportScripts\s*\(|\bnew\s+EventSource\s*\(|\bsendBeacon\s*\(|\bXMLHttpRequest\b/g), []);
     assert.deepEqual(places(/\bnew\s+WebSocket\s*\(/g), ['narration/realtimeSession.js: ws = new WebSocket(']);
-    const registrations = places(/\.register\(\s*['"][^'"]*service-worker[^'"]*['"]/g);
-    assert.equal(registrations.length, 1);
-    assert.match(code('main.js'), /\.register\('\.\/service-worker\.js'\)/);
+    // One registration, whatever file it names: any call of a register()
+    // method in the shipped scripts is counted, and it is this one.
+    assert.deepEqual(places(/\.\s*register\s*\(/g), ["main.js: .register('./service-worker.js')"]);
+    assert.deepEqual(places(/\bserviceWorker\s*\[/g), [], 'and none spelled so that the scan would miss it');
 });
 
 test('the vendored scripts evaluate no string as code', () => {

@@ -213,7 +213,10 @@ test('each registration is at the top level of a module that main.js imports', (
 test('the stylesheet makes a marked control tappable where it is not a button', () => {
     // iOS Safari sends a tap on a <span> or <div> up to the document, where
     // the one listener is, only if the element has cursor: pointer.
+    // The selector is the attribute alone: it reaches every element, and it
+    // weighs less than any rule that names a class as well, so a button the
+    // app marks as inactive keeps the cursor that rule gives it.
     const css = read('css/base.css').replace(/\/\*[\s\S]*?\*\//g, '');
-    assert.match(css, /\[data-app-action\]\s*\{[^}]*cursor:\s*pointer/);
+    assert.match(css, /(?:^|\})\s*\[data-app-action\]\s*\{[^}]*cursor:\s*pointer/);
     assert.ok(read('index.html').includes('href="css/base.css"'), 'the app page loads css/base.css');
 });

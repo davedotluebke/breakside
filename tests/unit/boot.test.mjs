@@ -178,6 +178,40 @@ test('boot.js reads the theme from the storage keys utils/theme.js names', () =>
     })), 'light');
 });
 
+test('boot.js and utils/theme.js agree on which addresses are a share link', () => {
+    // Each has its own copy of the rule. On a share link the guest's own
+    // choice is read; anywhere else it means nothing and the default is
+    // dark. So with the guest's choice set to light and nothing else
+    // stored, "light" says the address was taken for a share link.
+    const guestKey = themeConstant('GUEST_KEY');
+    const expected = {
+        '/?share=a8f3e2b1c9d4': true,
+        '/?share=A8F3e2B1': true,
+        '/?game=abc&share=a8f3e2b1c9d4': true,
+        '/?share=a8f3e2b1c9d4&game=abc': true,
+        '/view/a8f3e2b1c9d4': true,
+        '/view/a8f3e2b1c9d4/': true,
+        '/': false,
+        '/?shared=1': false,
+        '/?share=': false,
+        '/?share=_a8f3': false,
+        '/?xshare=a8f3e2b1c9d4': false,
+        '/?game=share=a8f3': false,
+        '/#share=a8f3e2b1c9d4': false,
+        '/view/': false,
+        '/view/a8f3-e2b1': false,
+        '/view/a8f3e2b1c9d4/more': false,
+        '/viewer/a8f3e2b1c9d4': false,
+        '/x/view/a8f3e2b1c9d4': false,
+    };
+    for (const [address, isShare] of Object.entries(expected)) {
+        const scene = { href: `https://www.breakside.pro${address}`, storage: { [guestKey]: 'light' }, prefersDark: true };
+        const wanted = isShare ? 'light' : 'dark';
+        assert.equal(themeModuleResolves(scene), wanted, `utils/theme.js at ${address}`);
+        assert.equal(themeOf(runBoot(scene)), wanted, `boot.js at ${address}`);
+    }
+});
+
 test('boot.js and utils/theme.js resolve the same theme, whatever is stored', () => {
     const storageKey = themeConstant('STORAGE_KEY');
     const settingKey = themeConstant('SETTING_KEY');

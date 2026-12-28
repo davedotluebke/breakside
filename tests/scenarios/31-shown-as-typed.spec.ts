@@ -426,6 +426,127 @@ test.describe('shown as typed', () => {
     await page.context().setOffline(false);
   });
 
+  test('counts in a reply: a number is written as one, anything else is not written', async ({ page }) => {
+    // The two dialogs below draw a summary from the server's reply, with its
+    // counts in bold. The replies are made up here; what is checked is what
+    // the dialogs do with a count that is not a number.
+    const CORS = { 'access-control-allow-origin': '*' };
+    await page.route('**/api/players/*/erase-preview', route => route.fulfill({
+      headers: CORS,
+      json: {
+        willErase: { players: 1, games: '<b>2</b>', versions: 3, rosters: null, events: { count: 5 }, mailContacts: '4' },
+        warnings: [`A game with ${ODD_NAME} is shared.`],
+      },
+    }));
+    await page.route('**/api/auth/me/delete-preview', route => route.fulfill({
+      headers: CORS,
+      json: {
+        canDelete: true,
+        willErase: { teams: 2, games: '<i>9</i>', versions: [7], shares: 1, players: true },
+        teamsToErase: [{ name: ODD_NAME, games: '<u>3</u>' }, { name: 'Team B', games: 1 }],
+        warnings: [],
+      },
+    }));
+    await goToApp(page);
+
+    await page.evaluate(async (name) => {
+      const { showErasePlayerDialog } = await import('/teams/erasure.js');
+      showErasePlayerDialog({ id: 'Sam-7f3a', name });
+    }, ODD_NAME);
+    const erase = page.locator('#eraseBody');
+    await expect(erase.locator('.erase-summary li')).toHaveText([
+      '1 player record erased',
+      '3 saved game versions rewritten',
+    ]);
+    await expect(erase.locator('.erase-warnings li')).toHaveText(`A game with ${ODD_NAME} is shared.`);
+    await expect(page.locator('#eraseDialogLede strong').first()).toHaveText(ODD_NAME);
+    await expect(page.locator('#eraseDialog b, #eraseDialog i, #eraseDialog u')).toHaveCount(0);
+    await page.click('#eraseCancelBtn');
+
+    await page.click('[data-app-action="delete-account"]');
+    const account = page.locator('#deleteAccountBody');
+    await expect(account.locator('.delete-account-summary li')).toHaveText([
+      'Your Breakside sign-in and profile',
+      '2 teams',
+      '1 share link',
+    ]);
+    await expect(account.locator('.delete-account-teams li')).toHaveText([
+      `${ODD_NAME} (0 games)`,
+      'Team B (1 game)',
+    ]);
+    await expect(account.locator('b, i, u')).toHaveCount(0);
+  });
+
+  test('the email lists screen: the held count and an address\'s place are numbers or nothing', async ({ page }) => {
+    await goToApp(page);
+    await createTeam(page, 'Test Team');
+
+    // The team gets its lists on the test backend, once its first sync has
+    // put it there.
+    await expect.poll(() => page.evaluate(async () => {
+      const { authFetch, API_BASE_URL } = await import('/store/sync.js');
+      const { currentTeam } = await import('/store/storage.js');
+      const slug = `shown-${Date.now().toString(36)}`;
+      const response = await authFetch(`${API_BASE_URL}/api/teams/${currentTeam.id}/mail`, {
+        method: 'POST', body: JSON.stringify({ slug }),
+      });
+      return response.status;
+    }), { timeout: 15_000 }).toBe(200);
+
+    // The screen's state is the server's own, with the one count under test
+    // set here; the answer about an address is made up whole.
+    let held: unknown = '<b>3</b>';
+    const lookup = (email: string, addressCount: unknown, addressIndex: unknown) => ({
+      configured: true, email, member: null,
+      contacts: [{
+        id: 'c1', name: ODD_NAME, kind: 'other', playerNames: [], status: 'active', deliverable: true,
+        derived: false, addressCount, addressIndex,
+      }],
+      events: [], mayPost: [], mayPostToPlayerAddresses: false, receives: [], playerAddresses: [],
+    });
+    await page.route('**/api/teams/*/mail**', async (route) => {
+      const url = new URL(route.request().url());
+      const tail = url.pathname.split('/mail')[1] || '';
+      if (route.request().method() !== 'GET' || (tail !== '' && tail !== '/lookup')) return route.continue();
+      const response = await route.fetch();
+      if (tail === '') {
+        return route.fulfill({ response, json: { ...(await response.json()), quarantineCount: held } });
+      }
+      const email = url.searchParams.get('email') || '';
+      return route.fulfill({
+        response,
+        // A count that is a string, even one that reads as a number, is
+        // no count; a place that is not a number is no place.
+        json: email.startsWith('one') ? lookup(email, '3', 1) : lookup(email, 3, '<i>2</i>'),
+      });
+    });
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(String(error)));
+
+    const open = () => page.evaluate(async () => {
+      const { showTeamMailScreen } = await import('/teams/teamMail.js');
+      showTeamMailScreen();
+    });
+    await open();
+    const heldSection = page.locator('#mailQuarantineSection');
+    await expect(heldSection.locator('h3')).toHaveText('Held messages');
+    await expect(heldSection).toContainText('Nothing held.');
+    await expect(heldSection.locator('.mail-badge, b')).toHaveCount(0);
+
+    held = 2;
+    await open();
+    await expect(heldSection.locator('h3 .mail-badge')).toHaveText('2');
+
+    // An address typed into the search box is looked up.
+    const result = page.locator('#mailSearchResult');
+    await page.fill('#mailPeopleSearch', 'one@example.com');
+    await expect(result).toContainText(`one@example.com is the address of ${ODD_NAME} (other).`);
+    await page.fill('#mailPeopleSearch', 'two@example.com');
+    await expect(result).toContainText(`two@example.com is the 0th of 3 addresses on ${ODD_NAME} (other).`);
+    await expect(result.locator('b, i, u')).toHaveCount(0);
+    expect(errors, 'no script error on the way').toEqual([]);
+  });
+
   test('the connections matrix: a cell names its pair in its title', async ({ page }) => {
     await goToApp(page);
     const out = await page.evaluate(async ({ name }) => {

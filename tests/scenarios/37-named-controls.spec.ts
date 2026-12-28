@@ -52,6 +52,37 @@ test.describe('controls wired by name', () => {
     expect(copied.length).toBeGreaterThan(20);
   });
 
+  test('Update Now, in the connection toast once a newer build is out, starts the update', async ({ page }) => {
+    // From here on the server's copy is a build the page is not.
+    let newerIsOut = false;
+    await page.route('**/version.json*', async (route) => {
+      if (!newerIsOut) return route.continue();
+      const response = await route.fetch();
+      const body = await response.json();
+      await route.fulfill({ response, json: { ...body, build: 'a-newer-build' } });
+    });
+    await goToApp(page);
+    newerIsOut = true;
+
+    await page.locator('#syncStatusContainer .sync-status-info').click();
+    const info = toasts(page).filter({ hasText: 'Version:' });
+    await expect(info).toContainText('a-newer-build available');
+    const button = info.locator('[data-app-action="update-app"]');
+    await expect(button).toHaveText('Update Now');
+
+    // A development host registers no service worker, so the update says so
+    // and stops there. That it says anything is the control doing its work.
+    const said = new Promise<string>((resolve) => {
+      page.once('dialog', async (dialog) => {
+        const message = dialog.message();
+        await dialog.dismiss();
+        resolve(message);
+      });
+    });
+    await button.click();
+    expect(await said).toMatch(/Service worker not available/);
+  });
+
   test('a control that is not a button looks pressable, which is what makes it tappable on an iPhone', async ({ page }) => {
     await goToApp(page);
     // iOS Safari passes a tap on a <div> or <span> up to the document, where
@@ -72,5 +103,17 @@ test.describe('controls wired by name', () => {
       return value;
     });
     expect(cursor).toBe('pointer');
+    // The rule weighs less than the app's own looks: a button marked as
+    // inactive keeps the cursor that says so.
+    const inactive = await page.evaluate(() => {
+      const probe = document.createElement('button');
+      probe.className = 'inactive';
+      probe.setAttribute('data-app-action', 'probe-only');
+      document.body.appendChild(probe);
+      const value = getComputedStyle(probe).cursor;
+      probe.remove();
+      return value;
+    });
+    expect(inactive).toBe('not-allowed');
   });
 });

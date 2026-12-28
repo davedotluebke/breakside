@@ -12,6 +12,7 @@
  */
 import { test, expect, Page } from '@playwright/test';
 import { BACKEND_URL, FRONTEND_URL } from '../helpers/constants';
+import { keepToThisMachine } from '../helpers/authService';
 
 /** A value with more in it than an origin. */
 const WITH_EXTRAS = `${BACKEND_URL}/some/path?x=1#part`;
@@ -86,6 +87,8 @@ test.describe('API override', () => {
   });
 
   test('the join page uses the origin of what was typed', async ({ page }) => {
+    // The join page asks another host for its fonts; a test run does not.
+    await keepToThisMachine(page);
     const requests = recordBackendRequests(page);
     await page.goto(`/landing/join.html?code=ABCD1234&api=${encodeURIComponent(WITH_EXTRAS)}`);
     await expect.poll(() => requests).toEqual([`${BACKEND_URL}/api/invites/ABCD1234/info`]);
