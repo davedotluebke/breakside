@@ -28,6 +28,8 @@
 
         const SCRIPT_URL = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
         const LOAD_TIMEOUT_MS = 10000;
+        // How long a script that ran out of time still counts as on its way.
+        const LATE_SCRIPT_MS = 30000;
         // How long the widget has to answer, or to ask the person for a tick: a
         // widget that does neither must not hold a sign-in for long.
         const ANSWER_TIMEOUT_MS = 20000;
@@ -41,6 +43,7 @@
         let panel = null;           // what shows in it when the widget asks for a tick
         let caption = null;
         let widgetId = null;
+        let drawnBy = null;         // the API object that drew the widget
         let fresh = false;          // drawn or reset since its last run, so execute() gives a new token
         let runs = 0;               // token requests started so far
         let finishRequest = null;   // ends the token request in flight
@@ -62,13 +65,15 @@
             if (apiReady()) return Promise.resolve();
             if (scriptLoading) return scriptLoading;
             // An earlier attempt ran out of time and its tag is still in the
-            // page, still loading. No second tag (two copies of the script would
-            // both run) and no second wait: this request goes without a token,
-            // and the script, if it does arrive, is there for the one after.
+            // page, still loading. For now no second tag (two copies of the
+            // script would both run) and no second wait: this request goes
+            // without a token, and the script, if it does arrive, is there for
+            // the one after.
             if (lateTag) return Promise.reject(new Error('the script is still loading'));
             scriptLoading = new Promise(function (resolve, reject) {
                 const script = doc.createElement('script');
                 let timer = null;
+                let lateTimer = null;
                 let done = false;
                 function finish(problem) {
                     if (done) return;
@@ -82,8 +87,12 @@
                     scriptLoading = null;
                     reject(new Error(problem));
                 }
-                function takeOut() {
+                function notLateAnyMore() {
+                    win.clearTimeout(lateTimer);
                     if (lateTag === script) lateTag = null;
+                }
+                function takeOut() {
+                    notLateAnyMore();
                     if (script.parentNode) script.parentNode.removeChild(script);
                 }
                 script.src = SCRIPT_URL;
@@ -91,7 +100,7 @@
                 script.addEventListener('load', function () {
                     if (apiReady()) {
                         // In time, or late: either way the API is there now.
-                        if (lateTag === script) lateTag = null;
+                        notLateAnyMore();
                         finish(null);
                         return;
                     }
@@ -103,9 +112,23 @@
                     finish('the script could not be loaded');
                 });
                 timer = win.setTimeout(function () {
+                    // The API is there all the same: an earlier tag, no longer
+                    // waited for, brought it while this one was on its way.
+                    if (apiReady()) {
+                        finish(null);
+                        return;
+                    }
                     // The tag stays in the page: taking it out would not stop
                     // the download, and the script would still run on arrival.
                     lateTag = script;
+                    // A download can hang for as long as the browser lets it,
+                    // and the page must not be without its check for that long.
+                    // After a while this tag is no longer waited for, and the
+                    // next request starts a new load beside it. The script
+                    // copes with arriving twice (the copy that comes second
+                    // keeps what is there and says so on the console), and
+                    // drawWidget() copes if one day it does not.
+                    lateTimer = win.setTimeout(notLateAnyMore, LATE_SCRIPT_MS);
                     finish('the script took too long to load');
                 }, LOAD_TIMEOUT_MS);
                 doc.head.appendChild(script);
@@ -184,6 +207,18 @@
         }
 
         function drawWidget() {
+            // A widget belongs to the API object that drew it. If the page's API
+            // object is another one by now (a second copy of the script that did
+            // not keep the first), the widget's id means nothing to it: the
+            // widget is taken off the page and drawn again. Not while a request
+            // is waiting on it; the call after that one does it.
+            if (widgetId !== null && drawnBy !== win.turnstile && !finishRequest) {
+                if (box && box.parentNode) box.parentNode.removeChild(box);
+                box = null;
+                panel = null;
+                caption = null;
+                widgetId = null;
+            }
             if (widgetId !== null) return;
 
             // Styled from here, through the style object, because the app and
@@ -276,6 +311,13 @@
                         answer(undefined);
                     },
                     'before-interactive-callback': function () {
+                        // Nobody is waiting: no caption for a box that answers
+                        // nothing. If the run this belongs to is over and
+                        // putting the widget away did not take, one more try.
+                        if (!finishRequest) {
+                            if (!fresh) putAway();
+                            return;
+                        }
                         showCaption(true);
                         if (whenAsked) whenAsked();
                     },
@@ -293,6 +335,7 @@
                 throw new Error('the widget could not be drawn');
             }
             widgetId = id;
+            drawnBy = win.turnstile;
         }
 
         function requestToken() {
@@ -379,7 +422,7 @@
     // auth/captcha.js's describeCaptchaError(), as it stands there.
     function describeCaptchaError(error, checkIsOn) {
         const DID_NOT_GO_THROUGH = 'The security check for this form did not go through. Check your connection, '
-            + 'switch off any content blocker for this page, and try again.';
+            + 'switch off any content blocker for this page, and try again. If it keeps failing, reload the page.';
         const OUT_OF_DATE = 'This page is out of date and cannot run the security check for this form. '
             + 'Reload it and try again.';
         if (!error) return null;

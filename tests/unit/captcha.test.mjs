@@ -19,7 +19,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -98,7 +98,11 @@ function makeTurnstile({ renderThrows = false, renderReturns, renderReports, exe
             if (renderReports !== undefined) params['error-callback'](renderReports);
             return id;
         },
-        reset(id) { calls.push(`reset ${id}`); },
+        resetThrows: false,
+        reset(id) {
+            calls.push(`reset ${id}`);
+            if (this.resetThrows) throw new Error('reset failed');
+        },
         execute(id) {
             calls.push(`execute ${id}`);
             if (executeThrows) throw new Error('execute failed');
@@ -153,6 +157,33 @@ const answerOf = async (request) => {
     await settle();
     return answer;
 };
+
+/**
+ * The highest stacking order any shipped stylesheet, script or page gives an
+ * element, the sign-in check's own two files left out.
+ */
+function highestStackingOrderElsewhere() {
+    const skip = new Set(['node_modules', 'tests', 'docs', 'data', 'scripts', 'breakside_server', 'breakside_vision']);
+    const own = new Set(['auth/captcha.js', 'landing/captcha.js']);
+    let highest = 0;
+    let filesRead = 0;
+    const walk = (dir) => {
+        for (const entry of readdirSync(join(repoRoot, dir), { withFileTypes: true })) {
+            const path = dir ? `${dir}/${entry.name}` : entry.name;
+            if (entry.name.startsWith('.') || skip.has(path)) continue;
+            if (entry.isDirectory()) { walk(path); continue; }
+            if (!/\.(css|js|html)$/.test(entry.name) || own.has(path)) continue;
+            filesRead += 1;
+            for (const m of read(path).matchAll(/z-index['"]?\s*[:,]\s*['"]?(\d+)|zIndex\s*[=:]\s*['"]?(\d+)/g)) {
+                highest = Math.max(highest, Number(m[1] || m[2]));
+            }
+        }
+    };
+    walk('');
+    assert.ok(filesRead > 100, 'the scan sees the app');
+    assert.ok(highest >= 10000, 'and its dialogs and toasts');
+    return highest;
+}
 
 // ── the two copies ──────────────────────────────────────────────────────
 
@@ -521,12 +552,61 @@ for (const [name, copy] of Object.entries(COPIES)) {
         assert.equal(await asked, 'token-1');
     });
 
-    t('a tick asked for while nobody is waiting starts no timer', async () => {
+    t('a tick asked for while nobody is waiting starts no timer and shows no caption', async () => {
         const env = makeEnv({ turnstile: makeTurnstile() });
         const check = copy.make(env, KEY);
         assert.equal(await check.prepare(), true);
         env.win.turnstile.widgets[0].params['before-interactive-callback']();
         assert.deepEqual(env.liveTimers(), []);
+        const panel = env.body.children[0].children[0];
+        assert.equal(panel.children[0].textContent, '');
+        assert.equal(panel.style.props.background, undefined, 'the panel was never dressed');
+        assert.equal(panel.focused, 0);
+    });
+
+    t('a widget that could not be put away and asks again gets no caption, and one more try', async () => {
+        const env = makeEnv({ turnstile: makeTurnstile() });
+        const api = env.win.turnstile;
+        const check = copy.make(env, KEY);
+        const asked = check.getToken();
+        await settle();
+        const { params } = api.widgets[0];
+        const panel = env.body.children[0].children[0];
+        const caption = panel.children[0];
+
+        // It asks, nobody ticks, it gives up: the run is over.
+        params['before-interactive-callback']();
+        assert.notEqual(caption.textContent, '');
+        params['timeout-callback']();
+        assert.equal(await answerOf(asked), undefined);
+        assert.equal(caption.textContent, '');
+        // Putting it away fails this once.
+        api.resetThrows = true;
+        env.fire(0);
+        api.resetThrows = false;
+        assert.deepEqual(api.calls, ['render', 'execute widget-1', 'reset widget-1']);
+        assert.deepEqual(env.liveTimers(), []);
+
+        // Still on the page, it asks again. Nobody is waiting for it.
+        params['before-interactive-callback']();
+        assert.equal(caption.textContent, '', 'no caption for a box that answers nothing');
+        assert.equal(panel.style.props.background, 'transparent');
+        assert.equal(panel.style.props.padding, '0');
+        assert.equal(panel.focused, 1, 'and the focus is not moved a second time');
+        assert.deepEqual(env.liveTimers().map(timer => timer.ms), [0], 'it is put away once more');
+        env.fire(0);
+        assert.deepEqual(api.calls, ['render', 'execute widget-1', 'reset widget-1', 'reset widget-1']);
+
+        // Put away now: asking yet again changes nothing, and the next
+        // request runs it without another reset.
+        params['before-interactive-callback']();
+        assert.deepEqual(env.liveTimers(), []);
+        assert.equal(caption.textContent, '');
+        const next = check.getToken();
+        await settle();
+        assert.deepEqual(api.calls.slice(4), ['execute widget-1']);
+        params.callback('token-2');
+        assert.equal(await next, 'token-2');
     });
 
     t('a script that cannot be loaded answers undefined, and the next request tries again', async () => {
@@ -569,17 +649,19 @@ for (const [name, copy] of Object.entries(COPIES)) {
         // Taking the tag out would not stop the download, and the script
         // would still run when it arrived: it stays, and is the only one.
         assert.equal(env.scripts().length, 1);
-        assert.deepEqual(env.liveTimers(), []);
+        assert.deepEqual(env.liveTimers().map(timer => timer.ms), [30000],
+            'the one timer left is how long this tag still counts as on its way');
 
         // The next request goes without a token at once.
         assert.equal(await answerOf(check.getToken()), undefined);
         assert.equal(await answerOf(check.prepare()), false);
         assert.equal(env.scripts().length, 1, 'no second copy of the script');
-        assert.deepEqual(env.liveTimers(), [], 'and no second ten-second wait');
+        assert.deepEqual(env.liveTimers().map(timer => timer.ms), [30000], 'and no second ten-second wait');
 
         // The script arrives late: it is there for the request after.
         const api = makeTurnstile();
         env.arrive(api);
+        assert.deepEqual(env.liveTimers(), [], 'and nothing is left counting');
         const later = check.getToken();
         await settle();
         assert.equal(env.scripts().length, 1);
@@ -599,6 +681,7 @@ for (const [name, copy] of Object.entries(COPIES)) {
 
         slow.dispatch('error');
         assert.deepEqual(env.scripts(), []);
+        assert.deepEqual(env.liveTimers(), []);
 
         const api = makeTurnstile();
         const again = check.getToken();
@@ -620,12 +703,140 @@ for (const [name, copy] of Object.entries(COPIES)) {
         assert.equal(await first, undefined);
         env.arrive(undefined);
         assert.deepEqual(env.scripts(), []);
+        assert.deepEqual(env.liveTimers(), []);
 
         const again = check.getToken();
         await settle();
         assert.equal(env.scripts().length, 1, 'the next request loads it anew');
         env.scripts()[0].dispatch('error');
         assert.equal(await again, undefined);
+    });
+
+    t('a script still not there half a minute later is no longer waited for', async () => {
+        const env = makeEnv();
+        const check = copy.make(env, KEY);
+        const first = check.getToken();
+        await settle();
+        env.fire(10000);
+        assert.equal(await first, undefined);
+        const hanging = env.scripts()[0];
+
+        // A download can hang for as long as the browser lets it. Half a
+        // minute on, the page stops counting on this one.
+        env.fire(30000);
+        assert.deepEqual(env.scripts(), [hanging], 'the tag itself stays: taking it out would not stop it');
+        assert.deepEqual(env.liveTimers(), []);
+
+        // The next request loads the script anew, beside it, and waits.
+        const api = makeTurnstile();
+        const again = check.getToken();
+        await settle();
+        assert.equal(env.scripts().length, 2);
+        assert.equal(env.scripts()[1].src, SCRIPT_URL);
+        assert.deepEqual(env.liveTimers().map(timer => timer.ms), [10000]);
+        env.arrive(api);
+        await settle();
+        assert.deepEqual(api.calls, ['render', 'execute widget-1']);
+        api.widgets[0].params.callback('token-1');
+        assert.equal(await again, 'token-1');
+        env.fire(0);
+
+        // The first download ends after all, either way: nothing changes.
+        hanging.dispatch('load');
+        assert.equal(env.scripts().length, 2);
+        assert.equal(env.body.children.length, 1, 'still the one widget');
+        const next = check.getToken();
+        await settle();
+        assert.deepEqual(api.calls.slice(2), ['reset widget-1', 'execute widget-1']);
+        api.widgets[0].params.callback('token-2');
+        assert.equal(await next, 'token-2');
+        hanging.dispatch('error');
+        assert.deepEqual(env.liveTimers().map(timer => timer.ms), [0], 'only the putting away of the last run');
+    });
+
+    t('when the script no longer waited for arrives first, the request waiting on the new one is served by it', async () => {
+        const env = makeEnv();
+        const check = copy.make(env, KEY);
+        const first = check.getToken();
+        await settle();
+        env.fire(10000);
+        assert.equal(await first, undefined);
+        const hanging = env.scripts()[0];
+        env.fire(30000);
+
+        const again = check.getToken();
+        await settle();
+        assert.equal(env.scripts().length, 2);
+
+        // The first download comes through; the second hangs in its turn.
+        const api = makeTurnstile();
+        env.win.turnstile = api;
+        hanging.dispatch('load');
+        await settle();
+        assert.equal(await answerOf(again), 'still waiting');
+        env.fire(10000);
+        await settle();
+        assert.deepEqual(api.calls, ['render', 'execute widget-1'], 'the API is there, whichever tag brought it');
+        assert.deepEqual(env.liveTimers().map(timer => timer.ms), [20000], 'the second tag is not counted as late');
+        api.widgets[0].params.callback('token-1');
+        assert.equal(await again, 'token-1');
+
+        // And no third tag afterwards.
+        env.fire(0);
+        const next = check.getToken();
+        await settle();
+        assert.equal(env.scripts().length, 2);
+        api.widgets[0].params.callback('token-2');
+        assert.equal(await next, 'token-2');
+    });
+
+    t('a widget drawn by an API object the page no longer has is drawn again', async () => {
+        // Should a second copy of the script ever replace the first one's
+        // API object, the widget the first drew means nothing to it.
+        const first = makeTurnstile();
+        const env = makeEnv({ turnstile: first });
+        const check = copy.make(env, KEY);
+        const asked = check.getToken();
+        await settle();
+        first.widgets[0].params.callback('token-1');
+        assert.equal(await asked, 'token-1');
+        env.fire(0);
+        const oldBox = env.body.children[0];
+
+        const second = makeTurnstile();
+        env.win.turnstile = second;
+        const next = check.getToken();
+        await settle();
+        assert.deepEqual(second.calls, ['render', 'execute widget-1']);
+        assert.equal(env.body.children.length, 1, 'one widget on the page');
+        assert.notEqual(env.body.children[0], oldBox, 'and it is the new one');
+        assert.equal(env.body.children[0].attributes.id, 'signInCheck');
+        assert.deepEqual(first.calls, ['render', 'execute widget-1', 'reset widget-1'], 'the old API is not asked again');
+        second.widgets[0].params.callback('token-2');
+        assert.equal(await next, 'token-2');
+    });
+
+    t('a request waiting on the old widget keeps it until it has its answer', async () => {
+        const first = makeTurnstile();
+        const env = makeEnv({ turnstile: first });
+        const check = copy.make(env, KEY);
+        const asked = check.getToken();
+        await settle();
+        const oldBox = env.body.children[0];
+
+        env.win.turnstile = makeTurnstile();
+        assert.equal(await check.prepare(), true);
+        assert.deepEqual(env.body.children, [oldBox], 'not swapped under a run in flight');
+        assert.deepEqual(env.win.turnstile.calls, []);
+        first.widgets[0].params.callback('token-1');
+        assert.equal(await asked, 'token-1');
+
+        const next = check.getToken();
+        await settle();
+        assert.notEqual(env.body.children[0], oldBox);
+        assert.equal(env.body.children.length, 1);
+        env.win.turnstile.widgets[0].params.callback('token-2');
+        assert.equal(await next, 'token-2');
     });
 
     t('a script that arrives without its API answers undefined', async () => {
@@ -818,12 +1029,29 @@ for (const [name, copy] of Object.entries(COPIES)) {
         assert.equal(panel.focused, 0);
     });
 
+    t('the strip sits above everything else the app places on a page', async () => {
+        // When the widget asks for a tick it must be reachable, whatever
+        // dialog, toast or splash is up.
+        const env = makeEnv({ turnstile: makeTurnstile() });
+        const check = copy.make(env, KEY);
+        assert.equal(await check.prepare(), true);
+        const strip = env.body.children[0];
+        assert.equal(strip.style.props.position, 'fixed');
+        const order = Number(strip.style.props['z-index']);
+        assert.ok(Number.isInteger(order), 'a whole number');
+        assert.ok(order > highestStackingOrderElsewhere(), `${order} is not above the rest`);
+        assert.ok(order <= 2147483647, 'and one a browser keeps as written');
+    });
+
     // ── the refusal, in words ───────────────────────────────────────────
 
     t('a refusal over the check is put in plain words', () => {
         const sentence = copy.describe({ code: 'captcha_failed', message: 'captcha protection: request disallowed (no captcha response (captcha_token) found in request)' });
         assert.match(sentence, /security check/i);
         assert.match(sentence, /connection/);
+        // Trying again on the same page is not always enough (a script that
+        // hangs is not asked for twice at once): the last resort is named.
+        assert.match(sentence, /try again\. If it keeps failing, reload the page\.$/);
         assert.doesNotMatch(sentence, /captcha/i);
         assert.equal(copy.describe({ error_code: 'captcha_failed' }), sentence);
         assert.equal(copy.describe({ status: 400, message: 'captcha verification process failed' }), sentence);

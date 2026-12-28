@@ -2634,20 +2634,32 @@ from Cloudflare Turnstile, and to ship before that switch is turned on.
   focus goes to the panel and not to the widget's frame because Turnstile
   keeps its frame in a closed shadow tree, out of the page's reach. When the
   run is over, focus that is still in the panel or the widget goes back to
-  the field it came from. The person has two minutes, counted once: the
-  widget asking again (a token that ran out before the tick) does not start
-  the count over, and the widget is told not to restart itself when its own
-  time for the tick runs out; it reports that instead, which ends the wait.
+  the field it came from, if that field can take it: a form that disables
+  its fields while it is busy (the change-password dialog does) gets the
+  focus on nothing, not on the panel. The person has two minutes, counted
+  once: the widget asking again (a token that ran out before the tick) does
+  not start the count over, and the widget is told not to restart itself
+  when its own time for the tick runs out; it reports that instead, which
+  ends the wait. A widget that asks while no request is waiting gets no
+  caption: there is nobody for the tick to serve.
 - **Never in the way.** If no token can be had, `getToken()` answers
   `undefined` and the request goes out without one. That is: the script is
-  blocked or has not arrived within ten seconds (its tag is left to finish,
-  and until it has, later requests go without a token at once rather than
-  wait ten seconds each or add a second tag); the widget reports an error; it
-  neither answers nor asks within 20 seconds; or the tick does not come in
-  time. With the switch off none of that changes anything. With it on,
-  Supabase refuses the request with `captcha_failed`, and
-  `describeCaptchaError()` turns that into one sentence for every form; a
-  refused current-password check is not reported as a wrong password. A page
+  blocked or has not arrived within ten seconds; the widget reports an error;
+  it neither answers nor asks within 20 seconds; or the tick does not come in
+  time. A script tag that ran out of time is left in the page, because a
+  download cannot be called off and the script would run on arrival anyway.
+  For the next half minute, or until that download ends, later requests go
+  without a token at once rather than wait ten seconds each or add a second
+  tag. After that a request loads the script anew beside it, so a download
+  that hangs does not leave the page without its check for as long as the
+  browser lets it hang. Two copies arriving is harmless: the second keeps
+  what the first set up and says so on the console, and should that ever
+  change, a widget whose API object is no longer the page's is drawn again.
+  With the switch off none of that changes anything. With it on, Supabase
+  refuses the request with `captcha_failed`, and `describeCaptchaError()`
+  turns that into one sentence for every form, which ends by saying to reload
+  the page if it keeps failing; a refused current-password check is not
+  reported as a wrong password. A page
   that has no site key at all when that refusal comes (an open tab, or an
   installed copy from before the key was set) says instead that the page is
   out of date and to reload it, which is the only thing that helps there.
