@@ -5,7 +5,10 @@
  * so the readers are tested for the one thing they must not do: leave code
  * out. The script reader would in three shapes (its header names them);
  * each is looked for here in every served script, by a reading that goes a
- * character at a time and so does not share the reader's blind spots.
+ * character at a time (readScript() in the same file) and so does not
+ * share the reader's blind spots. That reading has to tell a slash that
+ * divides from one that opens a pattern; the rule it goes by is tested
+ * here too.
  *
  * Run: node --test 'tests/unit/*.test.mjs'
  */
@@ -14,14 +17,20 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { scriptCode, scriptLines, stylesheetCode, stylesheetLines } from './sourceText.mjs';
+import { pageCode, readScript, scriptCode, scriptLines, statementLines, stylesheetCode, stylesheetLines } from './sourceText.mjs';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const read = path => readFileSync(join(repoRoot, path), 'utf8');
 
-/** Every script the site serves that the app's own authors wrote. */
-function servedScripts() {
-    const skip = new Set(['node_modules', 'tests', 'docs', 'data', 'scripts', 'breakside_server', 'breakside_vision', 'vendor', 'mockups']);
+/**
+ * Every script the site serves that the app's own authors wrote; with
+ * `vendored`, the libraries under vendor/ as well, which one scan (the
+ * stacking orders, in ./captcha.test.mjs) reads through the same reader.
+ * The design mockups have no script file.
+ */
+function servedScripts({ vendored = false } = {}) {
+    const skip = new Set(['node_modules', 'tests', 'docs', 'data', 'scripts', 'breakside_server', 'breakside_vision', 'mockups']);
+    if (!vendored) skip.add('vendor');
     const files = [];
     const walk = (dir) => {
         for (const entry of readdirSync(join(repoRoot, dir), { withFileTypes: true })) {
@@ -35,69 +44,9 @@ function servedScripts() {
     return files.sort();
 }
 
-/**
- * A script read a character at a time: quoted strings, templates with
- * their ${ } parts, both kinds of comment, and a pattern between slashes
- * where one can stand (after an operator, an opening bracket or a word such
- * as return). Gives, for each line, whether it begins inside a template or
- * a string (`inText`), and the numbers of the lines that begin inside a
- * block comment which opened after code on its own line (`pastCode`).
- */
-function readByCharacter(source) {
-    const before = /(^|[(,=:[!&|?{};+\-*%<>~^]|\b(return|typeof|case|in|of|delete|void|throw|new|else|do|instanceof|yield|await))\s*$/;
-    const inText = [];
-    const pastCode = [];
-    const open = [];           // for each template being read, the braces open in its ${ } part
-    let state = 'code', quote = '', braces = 0;
-    let codeOnLine = false;    // something other than a comment or a space has been read on this line
-    let blockAfterCode = false;
-    for (let i = 0, lineStart = true; i <= source.length; i++) {
-        if (lineStart) {
-            inText.push(state === 'template' || state === 'string');
-            if (state === 'block' && blockAfterCode) pastCode.push(inText.length);
-            codeOnLine = false;
-            lineStart = false;
-        }
-        if (i === source.length) break;
-        const c = source[i], d = source[i + 1];
-        if (c === '\n') lineStart = true;
-        if (state === 'line') { if (c === '\n') state = 'code'; continue; }
-        if (state === 'block') { if (c === '*' && d === '/') { state = 'code'; i++; } continue; }
-        if (state === 'code' && c === '/' && d === '*') { state = 'block'; blockAfterCode = codeOnLine; i++; continue; }
-        if (state === 'code' && c === '/' && d === '/') { state = 'line'; i++; continue; }
-        if (!/\s/.test(c)) codeOnLine = true;
-        if (state === 'string') {
-            if (c === '\\') { i++; if (d === '\n') lineStart = true; continue; }
-            if (c === quote || c === '\n') state = 'code';
-            continue;
-        }
-        if (state === 'pattern') {
-            if (c === '\\') { i++; continue; }
-            if (c === '[') { while (i < source.length && source[i] !== ']' && source[i] !== '\n') { if (source[i] === '\\') i++; i++; } continue; }
-            if (c === '/' || c === '\n') state = 'code';
-            continue;
-        }
-        if (state === 'template') {
-            if (c === '\\') { i++; if (d === '\n') lineStart = true; continue; }
-            if (c === '`') { state = 'code'; continue; }
-            if (c === '$' && d === '{') { open.push(braces); braces = 0; state = 'code'; i++; }
-            continue;
-        }
-        if (c === '"' || c === "'") { state = 'string'; quote = c; continue; }
-        if (c === '`') { state = 'template'; continue; }
-        if (c === '{') { braces++; continue; }
-        if (c === '}') {
-            if (braces === 0 && open.length) { braces = open.pop(); state = 'template'; } else braces--;
-            continue;
-        }
-        if (c === '/' && before.test(source.slice(Math.max(0, i - 40), i))) state = 'pattern';
-    }
-    return { inText, pastCode };
-}
-
 /** For each line of a script, whether it begins inside a template or a string. */
 function linesBeginningInText(source) {
-    return readByCharacter(source).inText;
+    return readScript(source).inText;
 }
 
 /** The line ends a script has that are not a line feed: [what, line number]. */
@@ -175,9 +124,16 @@ test('no served script has a line of a template or a string that the reader woul
     assert.deepEqual(linesBeginningInText(sample), [false, false, true, true, true, true, false, false, false]);
     // And the reader cannot: it empties lines 4 and 5 with the comment on 7.
     assert.deepEqual(scriptLines(sample).map((line, i) => (line.trim() ? 0 : i + 1)).filter(Boolean), [4, 5, 7]);
+    // It also takes the front off a line of a template that begins with a
+    // block comment and goes on after it: the line is not emptied, and what
+    // stood between the marks is gone all the same.
+    const front = 'host.innerHTML = `\n    /* <b onclick="x()">old</b> */ <i>new</i>`;';
+    assert.deepEqual(scriptLines(front), ['host.innerHTML = `', ' <i>new</i>`;']);
+    assert.deepEqual(linesBeginningInText(front), [false, true]);
 
-    const scripts = servedScripts();
+    const scripts = servedScripts({ vendored: true });
     assert.ok(scripts.length > 100 && scripts.includes('main.js') && scripts.includes('landing/join.js'), 'the check sees the app');
+    assert.ok(scripts.some(path => path.startsWith('vendor/')), 'and the vendored libraries');
     const found = [];
     let emptied = 0;
     for (const path of scripts) {
@@ -185,13 +141,85 @@ test('no served script has a line of a template or a string that the reader woul
         const kept = scriptLines(source);
         const inText = linesBeginningInText(source);
         source.split('\n').forEach((line, i) => {
-            if (!line.trim() || kept[i].trim()) return;
-            emptied += 1;
+            if (kept[i] === line) return;                 // the reader left the line as it is
+            if (!kept[i].trim()) emptied += 1;
             if (inText[i]) found.push(`${path}:${i + 1}: ${line.trim()}`);
         });
     }
     assert.ok(emptied > 5000, 'the reader left comment lines out');
     assert.deepEqual(found, [], 'a line of a template or a string that begins like a comment');
+});
+
+test('the closer reading tells a division from a pattern by what stands before the slash', () => {
+    // Each of these ends with a template of three lines whose middle line
+    // begins like a comment. Before it stands a slash that would throw a
+    // cruder reading off: taken the wrong way, a backtick or a quote behind
+    // it opens or closes text that is not there.
+    const template = 'const text = `\n// text\n`;\nend();';
+    const inText = source => readScript(source).inText;
+    const afterOneLine = [false, false, true, true, false];
+    for (const pattern of [
+        'if (ready) /`/.test(name);',                    // the closing bracket of an if
+        'while (more) /`/.test(name);',
+        'for (const a of all) /`/.test(a);',
+        'for await (const a of all) /`/.test(a);',
+        'function f(s) { return /`/.test(s); }',         // a word such as return
+        'const found = all.filter(a => /`/.test(a));',   // an operator
+        'call(1, /`/);',
+    ]) {
+        assert.deepEqual(inText(`${pattern}\n${template}`), afterOneLine, pattern);
+    }
+    // After a block, and after a comment that follows an opening bracket.
+    assert.deepEqual(inText(`if (a) { b(); }\n/\`/.test(name);\n${template}`), [false, ...afterOneLine]);
+    assert.deepEqual(inText(`call( // why\n    /\`/, 1);\n${template}`), [false, ...afterOneLine]);
+    // A division: the template opens on the same line, after it.
+    for (const division of [
+        'const half = (a + b) / 2;',                     // any other closing bracket
+        "const n = Symbol.for('a') / 2;",                // for, as the name of a method
+        'const n = list.if(1) / 2;',
+        'const n = count++ / 2;',
+        'const n = count-- / 2;',
+        'const n = list[0] / 2;',
+        'const n = { a: 1 }.a / 2;',
+        'const n = {} / 2;',                             // the closing brace of a value
+        'const n = `a` / 2;',
+        "const n = 'a' / 2;",
+        'const n = /a/ / 2;',
+    ]) {
+        assert.deepEqual(inText(`${division} const text = \`\n// text\n\`;\nend();`), [false, true, true, false], division);
+    }
+    // Inside the ${ } of a template, the same.
+    assert.deepEqual(
+        inText('const t = `${all.map(i => `<b>${(i + 1) / 2}</b>`).join("")}\n// text\n`;\nend();'),
+        [false, true, true, false]);
+
+    // The served scripts have both kinds, so the rule is at work in the
+    // checks above and below.
+    let divisions = 0, patterns = 0;
+    for (const path of servedScripts()) {
+        const source = read(path);
+        divisions += (source.match(/\)\s*\/\s*[\w(]/g) || []).length;
+        patterns += (source.match(/[(,=]\s*\/[^/*\s][^\n]*\/[gimsuy]*[.,)]/g) || []).length;
+    }
+    assert.ok(divisions > 20 && patterns > 20, `${divisions} divisions after a bracket, ${patterns} patterns`);
+});
+
+test('the lines that can hold a statement leave out a line of a template', () => {
+    const source = [
+        'const help = `',                              // 1
+        'leaveForLanding(window.location);',           // 2: text
+        '`;',                                          // 3
+        'function go() {',                             // 4
+        '    leaveForLanding(window.location);',       // 5: a statement
+        '}',                                           // 6
+        '// leaveForLanding(window.location);',        // 7: a comment
+        "const s = 'one \\",                           // 8
+        "leaveForLanding(window.location);';",         // 9: text
+    ].join('\n');
+    assert.deepEqual(
+        statementLines(source).map((line, i) => (line.includes('leaveForLanding(') ? i + 1 : 0)).filter(Boolean),
+        [5]);
+    assert.equal(statementLines(source).length, source.split('\n').length, 'every line keeps its number');
 });
 
 test('no served script has a block comment that opens after code and runs past its line', () => {
@@ -204,7 +232,7 @@ test('no served script has a block comment that opens after code and runs past i
         '// and ends on a line that begins like this */ hidden();',   // 2
         'after();',                                      // 3
     ].join('\n');
-    assert.deepEqual(readByCharacter(hidden).pastCode, [2]);
+    assert.deepEqual(readScript(hidden).pastCode, [2]);
     assert.ok(!scriptCode(hidden).includes('hidden()'), 'the reader loses the call: this is the shape');
     const longer = [
         'run(); /* opens after code',                    // 1
@@ -213,7 +241,7 @@ test('no served script has a block comment that opens after code and runs past i
         '/* a comment of its own */',                    // 4
         'after();',                                      // 5
     ].join('\n');
-    assert.deepEqual(readByCharacter(longer).pastCode, [2]);
+    assert.deepEqual(readScript(longer).pastCode, [2]);
     assert.ok(!scriptCode(longer).includes('idden();'), 'and here it loses every line to the next star-slash');
     // A comment that opens after code and ends on its own line is fine, and
     // so is one that opens a line after another has closed on it.
@@ -224,15 +252,15 @@ test('no served script has a block comment that opens after code and runs past i
         'const re = /a\\/*b/;\nnext();',
         'const t = `${a /* inside */ }`;\nnext();',
     ]) {
-        assert.deepEqual(readByCharacter(fine).pastCode, [], fine);
+        assert.deepEqual(readScript(fine).pastCode, [], fine);
     }
 
     const found = [];
     let opened = 0;
-    for (const path of servedScripts()) {
+    for (const path of servedScripts({ vendored: true })) {
         const source = read(path);
         opened += (source.match(/\S.*\/\*/g) || []).length;
-        for (const line of readByCharacter(source).pastCode) found.push(`${path}:${line}`);
+        for (const line of readScript(source).pastCode) found.push(`${path}:${line}`);
     }
     assert.ok(opened > 20, 'the check sees block comments that open after something on their line');
     assert.deepEqual(found, [], 'a line that begins inside a block comment which opened after code');
@@ -248,7 +276,7 @@ test('no served script has a line end other than a line feed', () => {
     assert.deepEqual(oddLineEnds('// a comment\rhidden();\n// b\u2029c();'), [['a carriage return on its own', 1], ['U+2029', 2]]);
     assert.deepEqual(oddLineEnds('one();\r\ntwo();\n'), [], 'a carriage return before a line feed is an ordinary line end');
 
-    const found = servedScripts().flatMap(path => oddLineEnds(read(path)).map(([what, line]) => `${path}:${line}: ${what}`));
+    const found = servedScripts({ vendored: true }).flatMap(path => oddLineEnds(read(path)).map(([what, line]) => `${path}:${line}: ${what}`));
     assert.deepEqual(found, []);
 });
 
@@ -282,6 +310,38 @@ test('a stylesheet is read with its one kind of comment', () => {
     assert.equal(stylesheetCode('.a { top: 0; }\n/* never closed\n.b { z-index: 5; }'), '.a { top: 0; }\n\n');
     // A string left open ends with its line, as it does in the browser.
     assert.equal(stylesheetCode('.a { content: "open; }\n/* a comment */.b { top: 0; }'), '.a { content: "open; }\n.b { top: 0; }');
+    // An unquoted address is one however much space follows its bracket,
+    assert.equal(
+        stylesheetCode('.a { background: url(            //example.com/*.png); }\n.b { z-index: 7; }\n/* end */'),
+        '.a { background: url(            //example.com/*.png); }\n.b { z-index: 7; }\n');
+    // and a backslash takes the next character with it: this opens nothing.
+    assert.equal(
+        stylesheetCode('.a { --note: \\/*; z-index: 7; }\n/* end */'),
+        '.a { --note: \\/*; z-index: 7; }\n');
+    // A word that only ends in url is not an address.
+    assert.equal(stylesheetCode('.a { --curl(x: 1; } /* c */.b { top: 0; }'), '.a { --curl(x: 1; } .b { top: 0; }');
+});
+
+test('a page is read without its comments, as a browser takes them', () => {
+    assert.equal(pageCode('<!-- <b onclick="x()"></b> --><i></i>'), '<i></i>');
+    assert.equal(pageCode('<p>one</p>\n<!--\n<b></b>\n-->\n<i></i>'), '<p>one</p>\n\n\n\n<i></i>', 'every line keeps its number');
+    // An empty comment opens nothing: what follows it is on the page.
+    assert.equal(pageCode('<!--> <b onclick="x()"></b> <!-- the end -->'), ' <b onclick="x()"></b> ');
+    assert.equal(pageCode('<!---> <b onclick="x()"></b> <!-- the end -->'), ' <b onclick="x()"></b> ');
+    assert.equal(pageCode('<!----><b></b>'), '<b></b>');
+    // The other way a comment ends, and one that never does.
+    assert.equal(pageCode('<!-- x --!><b></b>'), '<b></b>');
+    assert.equal(pageCode('<i></i><!-- <b></b>'), '<i></i>');
+    // Inside these elements nothing is a comment, so nothing after them is hidden.
+    assert.equal(
+        pageCode('<style>/* <!-- */</style><b onclick="x()"></b><!-- end -->'),
+        '<style>/* <!-- */</style><b onclick="x()"></b>');
+    assert.equal(
+        pageCode('<script>const s = "<!--";</script><b onclick="x()"></b><!-- end -->'),
+        '<script>const s = "<!--";</script><b onclick="x()"></b>');
+    assert.equal(pageCode('<textarea><!-- kept --></textarea><!-- gone -->'), '<textarea><!-- kept --></textarea>');
+    // A comment may hold what looks like one of those elements.
+    assert.equal(pageCode('<!-- <script src="old.js"></script> --><i></i>'), '<i></i>');
 });
 
 test('the four served scripts an earlier remover cut into are read through', () => {
