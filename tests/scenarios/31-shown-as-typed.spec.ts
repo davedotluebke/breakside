@@ -838,6 +838,28 @@ test.describe('shown as typed', () => {
         mayPost: [], mayPostToPlayerAddresses: false, receives: [], playerAddresses: [],
       };
     };
+    // And one answer in which every other piece of text the server sends
+    // holds markup: the address itself, a kind the screen has no word for, a
+    // status, a player's name, a list's key, a member's name and role.
+    const part = (kind: string, more: Record<string, unknown> = {}) => ({
+      id: `c-${kind}`, name: ODD_NAME, kind, playerNames: [], status: 'active', deliverable: true,
+      derived: false, addressCount: 1, addressIndex: 1, ...more,
+    });
+    const everything = {
+      configured: true, email: '<b>everything</b>@example.com',
+      member: { displayName: '<i>Mem</i>', role: '<u>role</u>' },
+      contacts: [
+        part('<i>kind</i>', { status: '<u>paused</u>' }),
+        part('guardian', { playerNames: ['<b>Kid</b>'] }),
+        part('player', { playerNames: ['<i>Kid</i>'], deliverable: false }),
+      ],
+      events: [{
+        id: 'e1', name: EVENT_NAME, enabled: false, mayPost: true, receives: true,
+        contacts: [part('<u>kind</u>', { status: '<b>former</b>' })],
+      }],
+      mayPost: ['<b>key</b>'], mayPostToPlayerAddresses: true,
+      receives: ['<i>key</i>'], playerAddresses: [{ playerName: '<u>Kid</u>' }],
+    };
     await page.route('**/api/teams/*/mail**', async (route) => {
       const url = new URL(route.request().url());
       const tail = url.pathname.split('/mail')[1] || '';
@@ -848,6 +870,7 @@ test.describe('shown as typed', () => {
       }
       const email = url.searchParams.get('email') || '';
       const name = email.split('@')[0];
+      if (name === 'everything') return route.fulfill({ response, json: everything });
       const [count, place] = places[name] || eventPlaces[name] || [1, 1];
       return route.fulfill({ response, json: lookup(email, count, place, name in eventPlaces) });
     });
@@ -881,6 +904,23 @@ test.describe('shown as typed', () => {
       await expect(result).toContainText(`Receives: the event list ${EVENT_NAME}.`);
       await expect(result.locator('b, i, u'), `nothing in the answer for "${name}" is markup`).toHaveCount(0);
     }
+    // Every other piece of text in an answer is written as it was sent.
+    await page.fill('#mailPeopleSearch', 'everything@example.com');
+    for (const words of [
+      `<b>everything</b>@example.com is the address of ${ODD_NAME} (<i>kind</i>) <u>paused</u>.`,
+      `(parent / guardian of <b>Kid</b>).`,
+      `(the player <i>Kid</i>) bounced.`,
+      `(<u>kind</u>) on the event list ${EVENT_NAME} only <b>former</b>.`,
+      `<b>key</b>`,
+      `any player's address`,
+      `the event list ${EVENT_NAME} (turned off)`,
+      `<i>key</i>`,
+      `<u>Kid</u>'s address`,
+      `Also a team member (<i>Mem</i>, <u>role</u>).`,
+    ]) {
+      await expect(result).toContainText(words);
+    }
+    await expect(result.locator('b, i, u'), 'nothing in that answer is markup').toHaveCount(0);
     expect(errors, 'no script error on the way').toEqual([]);
   });
 
