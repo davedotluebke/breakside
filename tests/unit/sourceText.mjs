@@ -20,9 +20,14 @@
  *
  * Everything else is kept whole: a comment at the end of a line of code, a
  * block comment that opens after code, and whatever follows such an opening
- * on later lines. So where this reader is wrong, it reads too much, and a
- * scan fails on a comment; it does not pass over code. Line numbers are
- * kept: a line left out is an empty line.
+ * on later lines. There the reader reads too much, and a scan may fail on a
+ * comment. Line numbers are kept: a line left out is an empty line.
+ *
+ * One thing it would leave out that is not a comment: a line of a template
+ * or a string that runs over several lines, where that line itself begins
+ * with // or with slash-star. The reader does not follow strings, so it
+ * cannot tell. ./sourceText.test.mjs follows them, and fails if a served
+ * script has such a line.
  */
 
 /** The lines of a script's source, comment lines emptied. */
