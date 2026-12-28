@@ -1913,3 +1913,161 @@ class TestLinksAndInvitesTheAccountMade:
         assert invite_storage.get_invite(invite["id"]) is None
         assert invite_storage.get_invite_by_code(invite["code"]) is None
         assert invite_storage.get_invite(others["id"]) is not None
+
+
+# =============================================================================
+# The list of deleted accounts, as a file
+# =============================================================================
+
+class TestTheListOfDeletedAccounts:
+    """One small file, read on every request and written at every deletion."""
+
+    def test_two_deleted_accounts_are_both_remembered(self, seeded):
+        from storage import deleted_accounts
+
+        deleted_accounts.remember("some-account-id")
+        deleted_accounts.remember("another-account-id")
+
+        assert deleted_accounts.is_deleted("some-account-id") is True
+        assert deleted_accounts.is_deleted("another-account-id") is True
+        assert deleted_accounts.is_deleted("a-third-account-id") is False
+
+    def test_an_entry_past_its_time_leaves_the_file_at_the_next_deletion(
+        self, seeded, monkeypatch
+    ):
+        from storage import deleted_accounts
+
+        deleted_accounts.remember("some-account-id")
+        later = time.time() + deleted_accounts.RETENTION_SECONDS + 60
+        monkeypatch.setattr(deleted_accounts, "time", SimpleNamespace(time=lambda: later))
+
+        deleted_accounts.remember("another-account-id")
+
+        stored = json.loads(deleted_accounts.list_path().read_text())
+        assert len(stored["accounts"]) == 1
+        assert deleted_accounts.is_deleted("another-account-id") is True
+
+    def test_it_is_parsed_once_for_as_long_as_the_file_does_not_change(
+        self, seeded, monkeypatch
+    ):
+        from storage import deleted_accounts
+
+        deleted_accounts.remember("some-account-id")
+        parsed = []
+        real = deleted_accounts._parse
+        monkeypatch.setattr(
+            deleted_accounts, "_parse", lambda path: parsed.append(path) or real(path))
+
+        for _ in range(5):
+            assert deleted_accounts.is_deleted("some-account-id") is True
+            assert deleted_accounts.is_deleted("another-account-id") is False
+
+        assert len(parsed) == 1
+
+    def test_a_file_that_another_process_changed_is_read_again(self, seeded):
+        """A second server process, or the operator's tool, writes the same
+        file. Nothing tells this process; the file's own date and size do."""
+        from storage import deleted_accounts
+
+        deleted_accounts.remember("some-account-id")
+        assert deleted_accounts.is_deleted("another-account-id") is False
+
+        path = deleted_accounts.list_path()
+        stored = json.loads(path.read_text())
+        digest = deleted_accounts._digest(stored["salt"], "another-account-id")
+        stored["accounts"][digest] = int(time.time()) + 3600
+        path.write_text(json.dumps(stored))
+
+        assert deleted_accounts.is_deleted("another-account-id") is True
+        assert deleted_accounts.is_deleted("some-account-id") is True
+
+    @pytest.mark.parametrize("damaged", [
+        "{ not json",
+        "[]",
+        '{"salt": 5, "accounts": {}}',
+        '{"salt": "abc", "accounts": []}',
+    ])
+    def test_a_file_that_cannot_be_read_is_kept_under_another_name(
+        self, seeded, caplog, damaged
+    ):
+        """The next deletion has to be written down somewhere. What was
+        there is not thrown away to make room: somebody may want to see it."""
+        from storage import deleted_accounts
+
+        path = deleted_accounts.list_path()
+        path.write_text(damaged)
+
+        deleted_accounts.remember("some-account-id")
+
+        assert deleted_accounts.is_deleted("some-account-id") is True
+        kept = list(path.parent.glob(f"{path.name}.unreadable-*"))
+        assert [p.read_text() for p in kept] == [damaged]
+        assert any("UNREADABLE" in r.getMessage() and r.levelno >= logging.ERROR
+                   for r in caplog.records)
+
+    def test_a_first_deletion_puts_nothing_aside(self, seeded, caplog):
+        from storage import deleted_accounts
+
+        path = deleted_accounts.list_path()
+        assert not path.exists()
+
+        deleted_accounts.remember("some-account-id")
+
+        assert list(path.parent.glob(f"{path.name}.unreadable-*")) == []
+        assert not any("UNREADABLE" in r.getMessage() for r in caplog.records)
+
+
+# =============================================================================
+# Two things a deletion does that nobody sees
+# =============================================================================
+
+class TestWhatADeletionDoesBesides:
+
+    def test_the_preview_is_worked_out_off_the_event_loop(self, client, seeded, monkeypatch):
+        """Working it out reads every stored game. Done on the event loop it
+        would hold up every other request for as long as that takes."""
+        import asyncio
+        import account_deletion
+
+        seen = {}
+        real = account_deletion.plan_account_deletion
+
+        def watching(user_id):
+            try:
+                asyncio.get_running_loop()
+                seen["on the event loop"] = True
+            except RuntimeError:
+                seen["on the event loop"] = False
+            return real(user_id)
+
+        monkeypatch.setattr(account_deletion, "plan_account_deletion", watching)
+        _as(SOLO)
+
+        assert client.get("/api/auth/me/delete-preview").status_code == 200
+        assert seen == {"on the event loop": False}
+
+    def test_the_index_is_built_afresh_when_teams_went_with_the_account(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        """The index is a cache of what the stored games say. After teams
+        were erased it is built again from the games that are left, so
+        nothing in it can still point at what is gone."""
+        from storage import index_storage
+
+        index_storage.rebuild_index()
+        index = index_storage._load_index()
+        stale_game = "2019-05-04_Team-H_vs_Team-I_1556000000009"
+        index["teamGames"]["Team-H-0000"] = [stale_game]
+        index["gameRoster"][stale_game] = ["Zoe-0000"]
+        index["playerGames"]["Zoe-0000"] = [stale_game]
+        index_storage._save_index(index)
+
+        _allow_auth_delete(monkeypatch)
+        _as(SOLO)
+        response = client.request("DELETE", "/api/auth/me?confirm_erase_teams=true")
+        assert response.status_code == 200, response.text
+
+        index = index_storage._load_index()
+        assert "Team-H-0000" not in index["teamGames"]
+        assert stale_game not in index["gameRoster"]
+        assert "Zoe-0000" not in index["playerGames"]
