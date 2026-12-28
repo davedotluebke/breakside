@@ -246,8 +246,8 @@ def _erase_team_for_account(team_id: str, going: List[str], gone: List[str], *,
 
     ``going`` are all the teams that go with the account and ``gone`` the
     ones already dealt with. ``players_kept`` are the players this leaves on
-    no roster and does not erase, because a team that carries on still has
-    them in a game, an event or an email list.
+    no roster and does not erase; there are none unless another team put one
+    on its roster while this was running.
     """
     result = erasure.erase_team(
         team_id,
@@ -563,12 +563,12 @@ def plan_account_deletion(user_id: str) -> Dict[str, Any]:
             "games": team_counts["games"],
         })
 
-    # Records this account created that are on no roster. The quick form of
-    # the question here; the delete asks again, the slow way, per record.
+    # Records this account created that are on no roster. They go with it,
+    # whether or not another team's documents mention the player.
     loose = _loose_player_ids(user_id)
-    loose_free = erasure.players_no_team_holds(loose, ignoring_teams=cascade_team_ids)
-    counts["players"] += len(loose_free)
-    players_kept += len(loose) - len(loose_free)
+    counts["players"] += len(loose)
+    named_elsewhere = len(erasure.players_named_elsewhere(
+        loose, ignoring_teams=cascade_team_ids))
 
     # Memberships on surviving teams, plus the invites this user minted there.
     # The cascade already counted the memberships and invites of the teams it
@@ -589,10 +589,15 @@ def plan_account_deletion(user_id: str) -> Dict[str, Any]:
     if players_kept:
         warnings.append(
             f"{_plural(players_kept, 'player record')} will be kept, because "
-            "another team's games, events or email lists still include "
-            f"{'that player' if players_kept == 1 else 'those players'}. To "
-            "erase one of them as well, erase that player before deleting "
-            "your account."
+            "another team's roster lists "
+            f"{'that player' if players_kept == 1 else 'those players'}."
+        )
+    if named_elsewhere:
+        warnings.append(
+            f"{_plural(named_elsewhere, 'of those players')} "
+            f"{'is' if named_elsewhere == 1 else 'are'} also in another team's "
+            "games, events or email lists. The record is erased; what "
+            "another team has written down is that team's and stays as it is."
         )
     lists_going = sum(1 for team_id in cascade_team_ids
                       if mail_storage.team_has_mail(team_id))
@@ -787,8 +792,8 @@ def _delete_local_data(user_id: str, plan: Dict[str, Any]) -> Dict[str, Any]:
             erased["memberships"] += 1
 
     # Step 5 — player records only this account could reach. Each is erased
-    # only if no team at all holds the player; the erasure itself checks, and
-    # leaves the ones it finds in a team's documents.
+    # unless a roster lists the player by now; what another team's documents
+    # say about one of them is left as it is.
     loose_erased, _ = erasure.erase_players(
         _loose_player_ids(user_id), allowed_teams=cascaded_team_ids, requested_by=None)
     erased["players"] += len(loose_erased)

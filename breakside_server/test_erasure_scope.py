@@ -1,12 +1,14 @@
 """
 Who may erase a player, how far an erasure reaches, and what it remembers.
 
-Erasing a player rewrites every stored document that mentions them, backups
-included, and cannot be undone. So it asks more than editing does: the caller
-has to coach every team whose roster, games, events or email lists hold the
-player. A player with no record of their own (a pickup player, or one whose
-record was deleted) belongs to the teams whose documents mention them, and a
-coach erases them from their own teams only.
+Erasing a player deletes their record and rewrites the caller's teams'
+documents that mention them, backups included, and cannot be undone. So it
+asks more than editing does: the caller has to coach every team whose roster
+lists the player. What another team's games, events or email lists say about
+the player is that team's and stays as it is; the answer says how much. A
+player with no record of their own (a pickup player, or one whose record was
+deleted) belongs to the teams whose documents mention them, and a coach
+erases them from their own teams only.
 
 What an erasure remembers is scoped the same way. The ID is refused everywhere
 afterwards; the display names are matched only in the documents of the teams
@@ -292,29 +294,77 @@ class TestPlayerOnSeveralTeams:
         assert client.post(f"/api/players/{CHARLIE['id']}/erase").status_code == 200
         assert files_mentioning(world["root"], CHARLIE["id"]) == []
 
-    def test_a_game_of_another_team_counts_even_without_a_roster_entry(self, client, world):
-        """Off team B's roster, Charlie is still in team B's game history."""
+    def test_another_teams_old_games_do_not_stop_it_and_are_left_alone(self, client, world):
+        """Off team B's roster, Charlie is still in team B's game history.
+        That history is team B's: it neither holds the erasure up nor is it
+        rewritten by team A's coach."""
         act_as(COACH_B)
         client.put(f"/api/teams/{TEAM_B}",
                    json={"name": "Team B", "playerIds": [DANA["id"], HANK["id"]]})
-        before = tree(world["root"])
+        team_b = {path: blob for path, blob in tree(world["root"]).items()
+                  if TEAM_B in path or GAME_B in path}
 
         act_as(COACH_A)
-        assert client.get(f"/api/players/{CHARLIE['id']}/erase-preview").status_code == 409
-        assert client.post(f"/api/players/{CHARLIE['id']}/erase").status_code == 409
-        assert tree(world["root"]) == before
+        preview = client.get(f"/api/players/{CHARLIE['id']}/erase-preview")
+        response = client.post(f"/api/players/{CHARLIE['id']}/erase")
 
-    def test_an_email_list_of_another_team_counts(self, client, world):
+        assert preview.status_code == 200
+        assert response.status_code == 200
+        assert response.json()["erased"] == preview.json()["willErase"]
+        assert response.json()["erased"]["players"] == 1
+        after = tree(world["root"])
+        assert {path: after[path] for path in team_b} == team_b
+        assert files_mentioning(world["root"], CHARLIE["id"], under="games/" + GAME_A) == []
+        assert CHARLIE["id"] not in stored_team(TEAM_A)["playerIds"]
+        assert not (world["root"] / "players" / f"{CHARLIE['id']}.json").exists()
+        # ...and both answers say that something was left.
+        for answer in (preview, response):
+            left = [w for w in answer.json()["warnings"] if "another team" in w]
+            assert len(left) == 1 and "left as they are" in left[0]
+            assert TEAM_B not in left[0]
+
+    def test_that_teams_coach_can_then_erase_what_is_left_there(self, client, world):
+        act_as(COACH_B)
+        client.put(f"/api/teams/{TEAM_B}",
+                   json={"name": "Team B", "playerIds": [DANA["id"], HANK["id"]]})
+        act_as(COACH_A)
+        assert client.post(f"/api/players/{CHARLIE['id']}/erase").status_code == 200
+        assert files_mentioning(world["root"], CHARLIE["id"], under="games/" + GAME_B) != []
+
+        act_as(COACH_B)
+        assert client.post(f"/api/players/{CHARLIE['id']}/erase").status_code == 200
+        for value in (CHARLIE["id"], CHARLIE["name"], CHARLIE["nickname"]):
+            assert files_mentioning(world["root"], value) == []
+
+    def test_another_teams_email_list_is_left_alone_too(self, client, world):
         """Team B has dropped Charlie everywhere but its email lists."""
         from storage import game_storage
         act_as(COACH_B)
         client.put(f"/api/teams/{TEAM_B}",
                    json={"name": "Team B", "playerIds": [DANA["id"], HANK["id"]]})
         game_storage.delete_game(GAME_B)
+        mail_b = tree(world["root"] / "mail" / TEAM_B)
 
         act_as(COACH_A)
-        assert client.post(f"/api/players/{CHARLIE['id']}/erase").status_code == 409
-        assert files_mentioning(world["root"], "charlies.parent@example.test") != []
+        response = client.post(f"/api/players/{CHARLIE['id']}/erase")
+
+        assert response.status_code == 200
+        assert tree(world["root"] / "mail" / TEAM_B) == mail_b
+        assert any("another team" in w for w in response.json()["warnings"])
+
+    def test_the_index_keeps_the_games_that_still_name_the_player(self, client, world):
+        from storage import index_storage
+        act_as(COACH_B)
+        client.put(f"/api/teams/{TEAM_B}",
+                   json={"name": "Team B", "playerIds": [DANA["id"], HANK["id"]]})
+        act_as(COACH_A)
+        client.post(f"/api/players/{CHARLIE['id']}/erase")
+
+        assert index_storage.get_player_games(CHARLIE["id"]) == [GAME_B]
+        assert CHARLIE["id"] in index_storage.get_game_players(GAME_B)
+        assert CHARLIE["id"] not in index_storage.get_game_players(GAME_A)
+        rebuilt = index_storage.rebuild_index()
+        assert rebuilt["playerGames"].get(CHARLIE["id"]) == [GAME_B]
 
     def test_a_player_on_one_team_is_erased_by_that_teams_coach(self, client, world):
         act_as(COACH_A)
@@ -331,6 +381,271 @@ class TestPlayerOnSeveralTeams:
         act_as(VIEWER_A)
         assert client.post(f"/api/players/{ALICE['id']}/erase").status_code == 403
         assert client.get(f"/api/players/{ALICE['id']}/erase-preview").status_code == 403
+
+
+# =============================================================================
+# What somebody else has written down about the player
+# =============================================================================
+
+THEIR_GAME = "2026-10-05_Team-C_vs_Team-F_1791000000003"
+
+
+def _names_the_player(client, team, player, where):
+    """The acting user stores ``player``'s ID in a document of their own
+    ``team``: nothing checks a player ID there, and nothing needs to."""
+    from storage import mail_storage
+
+    if where == "event roster":
+        response = client.post("/api/events", json={
+            "name": "Their Cup", "teamId": team,
+            "roster": {"playerIds": [player["id"]], "pickupPlayers": []}})
+    elif where == "pickup list":
+        response = client.post("/api/events", json={
+            "name": "Their Cup", "teamId": team,
+            "roster": {"playerIds": [], "pickupPlayers": [
+                {"id": player["id"], "name": player["name"], "gender": "FMP"}]}})
+    elif where == "game":
+        document = game_document(THEIR_GAME, team, [player, BOB])
+        response = client.post(f"/api/games/{THEIR_GAME}/sync", json=document)
+    else:
+        mail_storage.create_mail_directory(team, "teamc", "Team C")
+        mail_storage.add_mail_contact(team, {
+            "kind": "guardian", "name": "Somebody", "emails": ["somebody@example.test"],
+            "playerIds": [player["id"]]})
+        return
+    assert response.status_code == 200, response.text
+
+
+EVERYWHERE = ["event roster", "pickup list", "game", "email list"]
+
+
+def _theirs(root, team):
+    """The files of a team the acting stranger made, and of its documents."""
+    return {path: blob for path, blob in tree(root).items()
+            if team in path or THEIR_GAME in path or "Their-Cup" in path}
+
+
+class TestSomebodyElsesDocuments:
+    """A team that only mentions a player has no say over erasing them. Its
+    documents are its own: they are not rewritten, and they hold nothing up."""
+
+    @pytest.mark.parametrize("where", EVERYWHERE)
+    def test_they_do_not_stop_the_players_coach(self, client, world, where):
+        theirs = own_team(client, NEWCOMER)
+        _names_the_player(client, theirs, ALICE, where)
+        before = _theirs(world["root"], theirs)
+        assert before
+
+        act_as(COACH_A)
+        preview = client.get(f"/api/players/{ALICE['id']}/erase-preview")
+        response = client.post(f"/api/players/{ALICE['id']}/erase")
+
+        assert preview.status_code == 200, preview.text
+        assert response.status_code == 200, response.text
+        assert response.json()["erased"]["players"] == 1
+        assert not (world["root"] / "players" / f"{ALICE['id']}.json").exists()
+        assert files_mentioning(world["root"], ALICE["id"], under="games/" + GAME_A) == []
+        assert ALICE["id"] not in json.dumps(stored_team(TEAM_A))
+        assert _theirs(world["root"], theirs) == before
+
+    @pytest.mark.parametrize("where", EVERYWHERE)
+    def test_nor_when_they_were_written_before_the_player_had_a_record(
+            self, client, world, where):
+        eve = {"id": "Eve-e5e5", "name": "Eve", "nickname": ""}
+        theirs = own_team(client, NEWCOMER)
+        _names_the_player(client, theirs, eve, where)
+        own_player(client, COACH_A, TEAM_A, eve["id"], eve["name"])
+
+        act_as(COACH_A)
+        assert client.post(f"/api/players/{eve['id']}/erase").status_code == 200
+        assert not (world["root"] / "players" / f"{eve['id']}.json").exists()
+
+    @pytest.mark.parametrize("where", EVERYWHERE)
+    def test_a_team_erased_with_its_players_takes_them_all_the_same(
+            self, client, world, where):
+        theirs = own_team(client, NEWCOMER)
+        _names_the_player(client, theirs, ALICE, where)
+        before = _theirs(world["root"], theirs)
+
+        act_as(COACH_BOTH)
+        client.put(f"/api/teams/{TEAM_A}", json={"name": "Team A",
+                                                 "playerIds": [ALICE["id"], BOB["id"]]})
+        preview = client.get(f"/api/teams/{TEAM_A}/erase-preview?erase_orphaned_players=true")
+        response = client.post(f"/api/teams/{TEAM_A}/erase?erase_orphaned_players=true")
+
+        assert preview.json()["willErase"]["players"] == 2
+        assert response.status_code == 200
+        assert response.json()["erased"]["players"] == 2
+        assert response.json()["orphanedPlayerIds"] == []
+        assert not (world["root"] / "players" / f"{ALICE['id']}.json").exists()
+        assert _theirs(world["root"], theirs) == before
+
+    def test_the_answer_counts_what_was_left_and_names_no_team(self, client, world):
+        theirs = own_team(client, NEWCOMER)
+        _names_the_player(client, theirs, ALICE, "game")
+
+        act_as(COACH_A)
+        warnings = client.post(f"/api/players/{ALICE['id']}/erase").json()["warnings"]
+
+        left = [w for w in warnings if "another team" in w]
+        assert len(left) == 1
+        assert left[0].startswith("2 document(s) of 1 other team")   # the game and its backup
+        assert theirs not in left[0]
+
+    def test_an_administrator_leaves_nothing(self, client, world):
+        theirs = own_team(client, NEWCOMER)
+        _names_the_player(client, theirs, ALICE, "game")
+
+        act_as(ADMIN)
+        response = client.post(f"/api/players/{ALICE['id']}/erase")
+
+        assert response.status_code == 200
+        assert files_mentioning(world["root"], ALICE["id"]) == []
+        assert not any("another team" in w for w in response.json()["warnings"])
+
+    def test_a_roster_that_lists_the_player_is_what_counts(self, client, world):
+        """Charlie is on team B's roster. That is a say."""
+        before = tree(world["root"])
+        act_as(COACH_A)
+        response = client.post(f"/api/players/{CHARLIE['id']}/erase")
+        assert response.status_code == 409
+        assert "roster of 1 other team" in response.json()["detail"]
+        assert tree(world["root"]) == before
+
+    def test_a_saved_line_is_not_a_roster(self, client, world):
+        """A team file can name a player in a saved line without listing them."""
+        theirs = own_team(client, NEWCOMER)
+        client.put(f"/api/teams/{theirs}", json={
+            "name": "Team C", "playerIds": [],
+            "lines": [{"name": "O", "players": [ALICE["id"], "Ace"]}]})
+        before = _theirs(world["root"], theirs)
+
+        act_as(COACH_A)
+        assert client.post(f"/api/players/{ALICE['id']}/erase").status_code == 200
+        assert _theirs(world["root"], theirs) == before
+
+
+class TestAnIdWithoutARecordInSomebodyElsesDocuments:
+    """Erasing a player who has no record reads and changes the caller's own
+    teams' documents, and says nothing about anybody else's."""
+
+    def _stranger_with_pat(self, client):
+        theirs = own_team(client, NEWCOMER)
+        _names_the_player(client, theirs, PAT, "pickup list")
+        return theirs
+
+    def test_another_teams_event_is_not_rewritten(self, client, world):
+        self._stranger_with_pat(client)
+        team_a = {path: blob for path, blob in tree(world["root"]).items()
+                  if EVENT_A in path or GAME_A in path or f"mail/{TEAM_A}" in path}
+
+        act_as(NEWCOMER)
+        response = client.post(f"/api/players/{PAT['id']}/erase")
+
+        assert response.status_code == 200
+        after = tree(world["root"])
+        assert {path: after[path] for path in team_a} == team_a
+
+    def test_the_answer_is_the_same_whether_or_not_another_team_has_the_id(
+            self, client, world):
+        """Pat is in team A's event; Zoe-0a0a is in nobody's."""
+        theirs = self._stranger_with_pat(client)
+        client.post("/api/events", json={
+            "name": "Their Open", "teamId": theirs,
+            "roster": {"playerIds": [], "pickupPlayers": [
+                {"id": "Zoe-0a0a", "name": "Zoe", "gender": "FMP"}]}})
+
+        pat = client.get(f"/api/players/{PAT['id']}/erase-preview").json()
+        zoe = client.get("/api/players/Zoe-0a0a/erase-preview").json()
+
+        assert pat["willErase"] == zoe["willErase"]
+        assert pat["warnings"] == zoe["warnings"]
+        assert not any("another team" in w for w in pat["warnings"])
+
+    def test_a_stat_keeper_erases_nobody(self, client, world):
+        from storage import membership_storage
+
+        keeper = {"id": "scope-keeper-a", "email": "keeper-a@test", "role": "authenticated"}
+        membership_storage.create_membership(TEAM_A, keeper["id"], "statkeeper")
+        before = tree(world["root"])
+
+        act_as(keeper)
+        for player in (PAT, ALICE):
+            assert client.get(f"/api/players/{player['id']}/erase-preview").status_code == 403
+            assert client.post(f"/api/players/{player['id']}/erase").status_code == 403
+        assert tree(world["root"]) == before
+
+
+class TestATeamErasedWithItsPlayers:
+    def test_another_teams_history_of_one_of_them_is_not_rewritten(self, client, world):
+        """Alice is on team A's roster only, and team B's game credits her."""
+        save_game(game_document(GAME_B, TEAM_B, [CHARLIE, DANA, ALICE]))
+        team_b_game = tree(world["root"] / "games" / GAME_B)
+
+        act_as(COACH_A)
+        response = client.post(f"/api/teams/{TEAM_A}/erase?erase_orphaned_players=true")
+
+        assert response.status_code == 200
+        assert response.json()["erased"]["players"] == 2          # Alice and Bob
+        assert not (world["root"] / "players" / f"{ALICE['id']}.json").exists()
+        assert tree(world["root"] / "games" / GAME_B) == team_b_game
+        assert any("another team" in w for w in response.json()["warnings"])
+
+    def test_the_preview_says_so_beforehand(self, client, world):
+        save_game(game_document(GAME_B, TEAM_B, [CHARLIE, DANA, ALICE]))
+        from storage import index_storage
+        index_storage.rebuild_index()
+
+        act_as(COACH_A)
+        preview = client.get(
+            f"/api/teams/{TEAM_A}/erase-preview?erase_orphaned_players=true").json()
+
+        assert preview["willErase"]["players"] == 2
+        assert any("another team" in w and "left as they are" in w
+                   for w in preview["warnings"])
+
+    def test_a_player_another_roster_lists_stays(self, client, world):
+        act_as(COACH_A)
+        response = client.post(f"/api/teams/{TEAM_A}/erase?erase_orphaned_players=true")
+
+        assert response.status_code == 200
+        assert (world["root"] / "players" / f"{CHARLIE['id']}.json").exists()
+        assert CHARLIE["id"] in stored_team(TEAM_B)["playerIds"]
+        assert stored_game(GAME_B)["rosterSnapshot"]["players"][0]["id"] == CHARLIE["id"]
+
+
+class TestDeletingARecord:
+    """``DELETE /api/players/{id}`` removes the record and nothing else. It
+    takes the same say as erasing: a coach of every team that lists the
+    player."""
+
+    def test_a_coach_of_one_of_two_teams_cannot(self, client, world):
+        before = tree(world["root"])
+        act_as(COACH_A)
+        response = client.delete(f"/api/players/{CHARLIE['id']}")
+        assert response.status_code == 409
+        assert TEAM_B not in response.text
+        assert tree(world["root"]) == before
+
+    def test_so_deleting_first_is_no_way_round_the_erase_rule(self, client, world):
+        act_as(COACH_A)
+        assert client.post(f"/api/players/{CHARLIE['id']}/erase").status_code == 409
+        assert client.delete(f"/api/players/{CHARLIE['id']}").status_code == 409
+        assert client.post(f"/api/players/{CHARLIE['id']}/erase").status_code == 409
+        assert CHARLIE["id"] in stored_team(TEAM_B)["playerIds"]
+
+    def test_a_coach_of_both_may(self, client, world):
+        act_as(COACH_BOTH)
+        assert client.delete(f"/api/players/{CHARLIE['id']}").status_code == 200
+
+    def test_an_administrator_may(self, client, world):
+        act_as(ADMIN)
+        assert client.delete(f"/api/players/{CHARLIE['id']}").status_code == 200
+
+    def test_a_player_on_one_team_is_deleted_by_its_coach(self, client, world):
+        act_as(COACH_A)
+        assert client.delete(f"/api/players/{ALICE['id']}").status_code == 200
+        assert not (world["root"] / "players" / f"{ALICE['id']}.json").exists()
 
 
 # =============================================================================
@@ -652,6 +967,163 @@ class TestNamesStayInTheTeam:
         stored = stored_game(probe["id"])
         assert "Removed" not in json.dumps(stored)
         assert stored["points"][0]["players"] == [ALICE["id"], BOB["id"]]
+
+
+def _name_only_game(game_id, team_id, names):
+    """A game from before games carried player IDs: names and nothing else."""
+    document = game_document(game_id, team_id, [ALICE, BOB], with_snapshot=False)
+    document["pendingNextLine"]["oLine"] = list(names)
+    document["points"][0]["players"] = list(names)
+    document["points"][0]["possessions"][0]["events"] = [
+        {"type": "Throw", "thrower": names[0], "receiver": names[1], "score_flag": True}]
+    return document
+
+
+OLD_GAME_A = "2025-05-01_Team-A_vs_Team-G_1746000000001"
+OLD_GAME_B = "2025-05-02_Team-B_vs_Team-G_1746000000002"
+
+
+class TestATeamThatOnlyHasTheName:
+    """A player who is off the roster, in documents that name them without an
+    ID: saved lines, and games from before games carried IDs."""
+
+    def _alice_off_the_roster(self, client):
+        """...and out of everything of team A's that has her ID, as for a
+        player who left before the server kept track of that: what is left of
+        her there is the name."""
+        from storage import (
+            event_storage, game_storage, index_storage, mail_storage, team_storage,
+        )
+        act_as(COACH_A)
+        client.put(f"/api/teams/{TEAM_A}", json={
+            "name": "Team A", "playerIds": [BOB["id"], CHARLIE["id"]],
+            "lines": [{"name": "O", "players": ["Ace", "Bob", "Chaz"]}]})
+        team_storage.set_former_player_ids(TEAM_A, [])
+        game_storage.delete_game(GAME_A)
+        event_storage.delete_event(EVENT_A)
+        mail_storage.delete_mail_directory(TEAM_A)
+        save_game(_name_only_game(OLD_GAME_A, TEAM_A, ["Ace", "Bob"]))
+        index_storage.rebuild_index()
+        assert files_mentioning(Path(game_storage.GAMES_DIR).parent, ALICE["id"]) == [
+            f"players/{ALICE['id']}.json"]
+
+    def test_the_callers_own_team_is_cleaned_by_name(self, client, world):
+        self._alice_off_the_roster(client)
+        act_as(COACH_A)
+
+        preview = client.get(f"/api/players/{ALICE['id']}/erase-preview").json()
+        response = client.post(f"/api/players/{ALICE['id']}/erase")
+
+        assert response.status_code == 200
+        assert response.json()["erased"] == preview["willErase"]
+        assert response.json()["erased"]["games"] == 1
+        assert response.json()["erased"]["rosters"] == 1
+        assert files_mentioning(world["root"], "Ace") == []
+        assert stored_team(TEAM_A)["lines"][0]["players"] == ["Bob", "Chaz"]
+        assert stored_game(OLD_GAME_A)["points"][0]["players"] == ["Removed Player", "Bob"]
+        assert any("by name alone" in w for w in preview["warnings"])
+
+    def test_a_stale_device_of_that_team_is_scrubbed_afterwards(self, client, world):
+        self._alice_off_the_roster(client)
+        act_as(COACH_A)
+        client.post(f"/api/players/{ALICE['id']}/erase")
+
+        stale = _name_only_game(OLD_GAME_A, TEAM_A, ["Ace", "Bob"])
+        assert client.post(f"/api/games/{OLD_GAME_A}/sync", json=stale).status_code == 200
+        assert "Ace" not in json.dumps(stored_game(OLD_GAME_A))
+
+    def test_a_teammate_with_the_same_name_keeps_it(self, client, world):
+        """Bob is on the roster. A second, former "Bob" is erased; the saved
+        line means the Bob who is still there."""
+        self._alice_off_the_roster(client)
+        from storage import player_storage
+        former = player_storage.save_player(
+            {"name": "Bob", "nickname": "", "createdBy": COACH_A["id"]}, "Bob-9z9z")
+        act_as(COACH_A)
+
+        assert client.post(f"/api/players/{former}/erase").status_code == 200
+        assert stored_team(TEAM_A)["lines"][0]["players"] == ["Ace", "Bob", "Chaz"]
+
+    def test_another_teams_documents_with_the_same_name_are_not_touched(self, client, world):
+        """Team B has its own "Ace", by name only. Whoever erases Alice, that
+        is not her."""
+        save_game(_name_only_game(OLD_GAME_B, TEAM_B, ["Ace", "Dana"]))
+        act_as(COACH_B)
+        client.put(f"/api/teams/{TEAM_B}", json={
+            "name": "Team B", "playerIds": [CHARLIE["id"], DANA["id"], HANK["id"]],
+            "lines": [{"name": "D", "players": ["Ace", "Dana"]}]})
+        team_b = {path: blob for path, blob in tree(world["root"]).items()
+                  if OLD_GAME_B in path or f"teams/{TEAM_B}" in path}
+
+        for user in (COACH_A, ADMIN):
+            act_as(user)
+            preview = client.get(f"/api/players/{ALICE['id']}/erase-preview")
+            assert preview.status_code == 200
+            if user is COACH_A:
+                # Nothing about another team's documents, not even a count.
+                assert not any("by name" in w and "other team" in w
+                               for w in preview.json()["warnings"])
+            else:
+                assert any("no player ID" in w and "left as they are" in w
+                           for w in preview.json()["warnings"])
+        act_as(ADMIN)
+        assert client.post(f"/api/players/{ALICE['id']}/erase").status_code == 200
+
+        after = tree(world["root"])
+        assert {path: after[path] for path in team_b} == team_b
+
+    def test_a_coach_who_did_not_create_her_has_no_say_once_she_is_off_the_roster(
+            self, client, world):
+        self._alice_off_the_roster(client)
+        act_as(COACH_BOTH)
+        assert client.get(f"/api/players/{ALICE['id']}/erase-preview").status_code == 403
+
+
+class TestWhatAnotherTeamCallsThePlayer:
+    """A document says what it calls a player: the name beside the ID. That
+    is used to find the player in the same team's other documents, and it is
+    never carried over to another team's."""
+
+    def _a_strangers_game_calls_alice_zoe(self, client):
+        theirs = own_team(client, NEWCOMER)
+        zoe = dict(ALICE, name="Zoe", nickname="")
+        document = game_document(THEIR_GAME, theirs, [zoe, BOB])
+        assert client.post(f"/api/games/{THEIR_GAME}/sync", json=document).status_code == 200
+
+    def _team_a_has_a_zoe_of_its_own_by_name(self, client):
+        act_as(COACH_A)
+        client.put(f"/api/teams/{TEAM_A}", json={
+            "name": "Team A", "playerIds": [ALICE["id"], BOB["id"], CHARLIE["id"]],
+            "lines": [{"name": "O", "players": ["Ace", "Bob", "Chaz", "Zoe"]}]})
+        save_game(_name_only_game(OLD_GAME_A, TEAM_A, ["Zoe", "Bob"]))
+
+    @pytest.mark.parametrize("who", [COACH_A, ADMIN], ids=["coach", "administrator"])
+    def test_it_is_not_looked_for_in_the_players_own_team(self, client, world, who):
+        self._a_strangers_game_calls_alice_zoe(client)
+        self._team_a_has_a_zoe_of_its_own_by_name(client)
+
+        act_as(who)
+        assert client.post(f"/api/players/{ALICE['id']}/erase").status_code == 200
+
+        assert stored_team(TEAM_A)["lines"][0]["players"] == ["Bob", "Chaz", "Zoe"]
+        assert stored_game(OLD_GAME_A)["points"][0]["players"] == ["Zoe", "Bob"]
+
+    @pytest.mark.parametrize("who", [COACH_A, ADMIN], ids=["coach", "administrator"])
+    def test_nor_remembered_for_it_afterwards(self, client, world, who):
+        self._a_strangers_game_calls_alice_zoe(client)
+        self._team_a_has_a_zoe_of_its_own_by_name(client)
+        act_as(who)
+        client.post(f"/api/players/{ALICE['id']}/erase")
+
+        act_as(COACH_A)
+        client.put(f"/api/teams/{TEAM_A}", json={
+            "name": "Team A", "playerIds": [BOB["id"], CHARLIE["id"]],
+            "lines": [{"name": "D", "players": ["Zoe", "Bob"]}]})
+        again = _name_only_game(OLD_GAME_A, TEAM_A, ["Zoe", "Bob"])
+        client.post(f"/api/games/{OLD_GAME_A}/sync", json=again)
+
+        assert stored_team(TEAM_A)["lines"][0]["players"] == ["Zoe", "Bob"]
+        assert stored_game(OLD_GAME_A)["points"][0]["players"] == ["Zoe", "Bob"]
 
 
 class TestNamesInsideTheTeam:

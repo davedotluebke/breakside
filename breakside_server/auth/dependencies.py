@@ -1065,8 +1065,8 @@ async def require_player_erase_access(
     A player **with a record** falls under the ordinary edit rule here (Coach
     of a team the player is on, or the creator of a record on no team), which
     is necessary and not sufficient: the endpoint then refuses if a team the
-    caller does not coach also holds the player (``erase_scope`` and
-    ``storage.erasure``).
+    caller does not coach also lists the player on its roster (``erase_scope``
+    and ``storage.erasure``).
 
     A player **without one** cannot be judged here at all. It may be a pickup
     player of the caller's own team, a player this same caller erased a

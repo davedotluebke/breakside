@@ -761,11 +761,12 @@ class TestTeamsErasedWithTheAccount:
         assert player_storage.player_exists(seeded["solo_player"])
         assert team_storage.get_team(seeded["co_team"])["playerIds"] == [seeded["solo_player"]]
 
-    def test_a_player_in_another_teams_games_is_kept_and_that_game_untouched(
+    def test_a_player_in_another_teams_games_goes_and_that_game_is_untouched(
         self, client, seeded, monkeypatch, no_supabase_calls
     ):
         """On no other roster, but in the history of a team that carries on:
-        that history is not this account's to rewrite."""
+        the record goes with the team it belonged to, and that history is not
+        this account's to rewrite."""
         from storage import game_storage, index_storage, player_storage
 
         game = game_storage.get_game_current(CO_GAME)
@@ -777,13 +778,13 @@ class TestTeamsErasedWithTheAccount:
 
         _as(SOLO)
         preview = client.get("/api/auth/me/delete-preview").json()
-        assert preview["willErase"]["players"] == 0
-        assert "kept" in " ".join(preview["warnings"])
+        assert preview["willErase"]["players"] == 1
+        assert "kept" not in " ".join(preview["warnings"])
 
         result = self._delete(client, monkeypatch)
 
-        assert result["erased"]["players"] == 0
-        assert player_storage.player_exists(seeded["solo_player"])
+        assert result["erased"]["players"] == 1
+        assert not player_storage.player_exists(seeded["solo_player"])
         assert (seeded["data_dir"] / "games" / CO_GAME / "current.json").read_bytes() == before
 
     def test_two_teams_that_share_a_player_count_that_player_once(
@@ -910,9 +911,11 @@ class TestPlayersOnNoTeam:
         assert result["erased"]["players"] == 1
         assert not player_storage.player_exists(loose)
 
-    def test_a_record_that_a_teams_games_still_use_is_kept(
+    def test_a_record_that_a_teams_games_still_name_goes_and_the_game_stays(
         self, client, seeded, monkeypatch, no_supabase_calls
     ):
+        """Nobody but this account could reach the record, so it goes with
+        the account. The game is that team's and says what it said."""
         from storage import game_storage, index_storage, player_storage
 
         former = self._own_player("Former Player")
@@ -921,10 +924,15 @@ class TestPlayersOnNoTeam:
         game_storage.save_game_version(CO_GAME, game)
         index_storage.rebuild_index()
 
+        _as(CO_COACH)
+        preview = client.get("/api/auth/me/delete-preview").json()
+        assert preview["willErase"]["players"] == 1
+        assert any("another team" in w and "stays as it is" in w for w in preview["warnings"])
+
         result = self._delete(client, monkeypatch)
 
-        assert result["erased"]["players"] == 0
-        assert player_storage.player_exists(former)
+        assert result["erased"]["players"] == 1
+        assert not player_storage.player_exists(former)
         assert game_storage.get_game_current(CO_GAME)["rosterSnapshot"]["players"][0]["id"] == former
 
     def test_a_record_on_a_roster_is_kept(

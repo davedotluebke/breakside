@@ -19,6 +19,7 @@ from ._shared import (
     auth_required,
     erase_player,
     erase_scope,
+    get_teams_listing_player,
     get_current_user,
     get_optional_user,
     get_player,
@@ -206,12 +207,28 @@ async def update_player_endpoint(
 @router.delete("/api/players/{player_id}")
 async def delete_player_endpoint(player_id: str, user: dict = Depends(require_player_edit_access)):
     """
-    Delete a player.
+    Delete a player's record and nothing else (the app does not call this;
+    to remove a person, erase them: below).
 
-    Requires: Coach access to a team that has this player on the roster.
+    Requires: Coach access to **every** team whose roster lists the player,
+    as erasing does. The record is one file shared by those teams, so a coach
+    of one of them does not delete it for the others (409).
     """
     if not player_exists(player_id):
         raise HTTPException(status_code=404, detail=f"Player {player_id} not found")
+
+    mine = erase_scope(user)
+    if mine is not None:
+        others = [team for team in get_teams_listing_player(player_id) if team not in mine]
+        if others:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"This player is also on the roster of {len(others)} other team"
+                    f"{'' if len(others) == 1 else 's'}. Remove the player from "
+                    f"your own roster instead."
+                ),
+            )
 
     delete_player_storage(player_id)
     return {"status": "deleted", "player_id": player_id}
@@ -307,11 +324,10 @@ def _run_player_erasure(player_id: str, user: dict, *, dry_run: bool) -> dict:
         raise HTTPException(
             status_code=409,
             detail=(
-                f"This player is also in the records of {others} other team"
-                f"{'' if others == 1 else 's'}. Erasing a player rewrites every "
-                f"team's games, so it takes a coach of each of those teams, or an "
-                f"administrator. You can still remove the player from your own "
-                f"roster."
+                f"This player is also on the roster of {others} other team"
+                f"{'' if others == 1 else 's'}. Erasing a player takes a coach "
+                f"of every team that lists them, or an administrator. You can "
+                f"still remove the player from your own roster."
             ),
         )
 
@@ -365,9 +381,12 @@ async def erase_player_endpoint(
     tombstone. The person is also added to the erasure deny-list so a client
     that has not synced since cannot push them back.
 
-    Requires: Coach access to **every** team that holds the player — on a
-    roster, in a game, in an event or on an email list. A coach of only some
-    of them gets 409 and nothing is changed; an administrator may always.
+    Requires: Coach access to **every** team whose roster lists the player.
+    A coach of only some of them gets 409 and nothing is changed; an
+    administrator may always. Only the caller's own teams' documents are
+    rewritten. What another team's games, events or email lists say about the
+    player stays as it is, and the answer says how much that is; a coach of
+    that team erases the player there in the same way.
 
     A player with no record of their own (a pickup player, or one whose
     record was deleted) is erased from the caller's own teams' documents and

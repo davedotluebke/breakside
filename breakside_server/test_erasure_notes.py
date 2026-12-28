@@ -683,16 +683,36 @@ class TestSeveralPlayersAtOnce:
         assert game_storage.get_game_current(OTHER_GAMES[1])["points"][0]["players"] == [REMOVED]
         assert files_mentioning(world["root"], "Allie") == []
 
-    def test_a_player_another_team_still_has_is_left_and_the_rest_go(self, world):
+    def test_a_player_another_teams_game_names_goes_too_and_that_game_stays(self, world):
         from storage import game_storage, player_storage
 
         game_storage.save_game_version(
             OTHER_GAMES[0], other_teams_game(OTHER_GAMES[0], players=(ALICE,)))
+        theirs = {path.name: path.read_bytes()
+                  for path in (world["root"] / "games" / OTHER_GAMES[0]).rglob("*.json")}
+
+        result = self._erase_team_c_with_its_players()
+
+        assert result["counts"]["players"] == 3
+        assert result["orphanedPlayerIds"] == []
+        for player in (ALICE, BOB, EVE):
+            assert not player_storage.player_exists(player["id"])
+        assert {path.name: path.read_bytes()
+                for path in (world["root"] / "games" / OTHER_GAMES[0]).rglob("*.json")} == theirs
+        assert any("another team" in w and "left as they are" in w for w in result["warnings"])
+
+    def test_a_player_another_roster_lists_is_left_and_the_rest_go(self, world):
+        from storage import index_storage, player_storage, team_storage
+
+        other = team_storage.get_team(OTHER_TEAM)
+        other["playerIds"] = list(other.get("playerIds") or []) + [ALICE["id"]]
+        team_storage.update_team(OTHER_TEAM, other)
+        index_storage.rebuild_index()
 
         result = self._erase_team_c_with_its_players()
 
         assert result["counts"]["players"] == 2
-        assert result["orphanedPlayerIds"] == [ALICE["id"]]
+        assert result["orphanedPlayerIds"] == []        # she is on a roster still
         assert player_storage.player_exists(ALICE["id"])
         assert not player_storage.player_exists(BOB["id"])
         assert not player_storage.player_exists(EVE["id"])
