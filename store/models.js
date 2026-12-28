@@ -998,14 +998,19 @@ function assignEventFields(event, raw) {
 /**
  * Build a model event from its serialized form. Player refs become
  * `{ name, id }` objects (never roster Players); `resolveName(id, name)`
- * may supply a display name when the JSON carries only an id. Unknown
- * types come back as a plain Event with a generic summarize().
+ * may supply a display name when the JSON carries only an id. A type that
+ * names no event class comes back as a plain Event of that type with a
+ * generic summarize(); a type that is missing, empty or not a string, as a
+ * plain Event of type "Unknown".
  * The input is not mutated.
  */
 function hydrateEvent(raw, resolveName) {
     if (!raw || typeof raw !== 'object') return null;
-    const Cls = Object.prototype.hasOwnProperty.call(EVENT_CLASSES, raw.type) ? EVENT_CLASSES[raw.type] : null;
-    const ev = Cls ? new Cls({}) : new Event(String(raw.type || 'Unknown'));
+    // A type is a string or it is none: a lookup by anything else would
+    // turn it into text first (an array of one name reads as that name).
+    const type = typeof raw.type === 'string' ? raw.type : '';
+    const Cls = Object.prototype.hasOwnProperty.call(EVENT_CLASSES, type) ? EVENT_CLASSES[type] : null;
+    const ev = Cls ? new Cls({}) : new Event(type || 'Unknown');
     assignEventFields(ev, raw);
     if (ev.dump_flag) ev.reset_flag = true;      // legacy alias, as deserializeEvent
     delete ev.dump_flag;

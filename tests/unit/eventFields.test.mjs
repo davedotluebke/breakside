@@ -64,8 +64,21 @@ test('hydrateEvent gives a plain Event for a type that is no event class, whatev
         assert.match(event.summarize(), /^Event of type: /, type);
         assert.equal(event.at, 5);
     }
-    // The type is what the constructor made of it, not the document's value.
-    assert.equal(hydrateEvent({ type: 5 }).type, '5');
+});
+
+test('a type that is not a string names no class, in either rebuild', () => {
+    // A lookup by an array of one name would find that name's class.
+    for (const type of [['Throw'], ['Other'], 5, true, { toString: () => 'Throw' }, null, undefined, '']) {
+        const label = JSON.stringify(type) ?? String(type);
+        const event = hydrateEvent({ type, at: 5 });
+        assert.equal(Object.getPrototypeOf(event), Event.prototype, label);
+        assert.equal(event.type, 'Unknown', label);
+        assert.equal(event.at, 5, label);
+        assert.throws(() => deserializeEvent({ type, at: 5 }), /Unknown event type/, label);
+    }
+    // A string that names one is the class it names.
+    assert.ok(hydrateEvent({ type: 'Other' }) instanceof Other);
+    assert.ok(deserializeEvent({ type: 'Other' }) instanceof Other);
 });
 
 test('deserializeEvent keeps the class too, and what it writes back holds only fields', () => {
