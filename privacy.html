@@ -213,8 +213,7 @@
                         <li>
                             a <strong>display name</strong> — taken from your Google profile if you
                             sign in with Google, or from the name you type when you create an
-                            account; otherwise the part of your email before the <code>@</code>.
-                            You can change it
+                            account; otherwise the part of your email before the <code>@</code>
                         </li>
                         <li>
                             which <strong>teams</strong> you belong to, your role on each (coach,
@@ -256,19 +255,23 @@
                     <p>
                         The app's own <strong>Sign Out</strong> button removes that local copy
                         from the device. If part of it had not reached the server yet, a backup
-                        of it stays in your browser's storage, so an accidental sign-out can't
-                        lose an unsynced game. That backup is discarded the next time the app is
-                        opened once it is a day old, or as soon as a different account signs in
-                        on the device.
+                        of it stays in your browser's storage for up to a day, so that an
+                        accidental sign-out need not lose an unsynced game. The app has no button
+                        that brings the backup back: if you need it, <a href="#contact">write to
+                        us</a> before the day is up, and let nobody else sign in on that device
+                        in the meantime. The backup is discarded the next time the app is opened
+                        once it is a day old, or as soon as a different account signs in on the
+                        device.
                     </p>
                     <p>
                         Only that button does this. Signing out from the home page or from an
                         invite page, or a session that ends without you signing out, leaves the
                         local copy on the device. A few things stay after any sign-out, because
-                        they belong to the device and not to the account: your settings, team
-                        icons the app had fetched (kept under the team's name), a feedback
-                        message you had started to type, and saved narration clips if you turned
-                        those on (see <a href="#narration">Voice narration</a>).
+                        they belong to the device and not to the account: your settings, the web
+                        address each team's icon was fetched from and when (kept under the team's
+                        internal ID, which contains the team's name), a feedback message you had
+                        started to type, and saved narration clips if you turned those on (see
+                        <a href="#narration">Voice narration</a>).
                     </p>
                     <div class="docs-note">
                         <strong>On a device you share</strong>, sign out with the app's Sign Out
@@ -343,7 +346,7 @@
                         </li>
                         <li>
                             <strong>Amazon Web Services</strong> — hosting. Handles every request to
-                            the site and holds the stored data. If your team turns on email lists, AWS's email service (SES) also receives mail sent to the team's list addresses and delivers the relayed copies; received messages are kept for 30 days for review and then deleted. Messages sent with Give Feedback also go out through SES.
+                            the site and holds the stored data. If your team turns on email lists, AWS's email service (SES) also receives mail sent to the team's list addresses and delivers the relayed copies; the received copy of each message is deleted after 30 days, and what else is kept about a team's mail is listed under <a href="#retention">How long it's kept</a>. Messages sent with Give Feedback also go out through SES.
                         </li>
                         <li>
                             <strong>Google Fonts</strong> — the home page (where you sign in), the
@@ -376,7 +379,7 @@
                         live. The link looks like
                         <code>https://www.breakside.pro/view/&lt;code&gt;</code>. The code is
                         unguessable, but the page behind it is <strong>public</strong>: there is no
-                        password and no sign-in. Anyone who has been forwarded the link to can open 
+                        password and no sign-in. Anyone the link has been forwarded to can open
                         it, and it would be readable by anyone who found it posted somewhere public.
                     </p>
                     <p>
@@ -403,9 +406,20 @@
                         involved in each play and the time it happened. Where a coach tracked
                         plays on the field diagram, the link also shows <strong>where on the field
                         each throw started and ended</strong>, next to those names: that is what
-                        the viewer's replay draws. Timeouts and injury stoppages show as such,
-                        without saying who was hurt. Players who appeared in the game are listed
-                        by name and nickname. Jersey numbers may be added in the future.
+                        the viewer's replay draws. Where a team tracks sets, the name of the set
+                        each possession was played in (the team's own labels, such as a zone or a
+                        stack) shows too. Timeouts and injury stoppages show as such. The link
+                        does not say who was hurt, but the players listed for that point are the
+                        ones on the field after the substitution, so someone comparing them with
+                        the plays before it may be able to tell who came off. Players who
+                        appeared in the game are listed by name and nickname. Jersey numbers may
+                        be added in the future.
+                    </p>
+                    <p>
+                        The data behind the page also carries each listed player's internal ID,
+                        which contains the name that player was first entered under (see
+                        <a href="#naming">Naming players</a>): renaming a player does not take
+                        the earlier name out of a link.
                     </p>
                     <p>
                         The page also shows the game's stats table and score chart, and anyone
@@ -414,9 +428,10 @@
                         you send it to.
                     </p>
                     <p>
-                        An event link shows the event's name and its list of games, with the two
-                        teams, the score and the times of each, and then each game exactly as a
-                        game link does.
+                        An event link shows the event's name, the names of its phases (pool
+                        play, bracket and so on) and whether the event is open or closed, and its
+                        list of games, with the phase, the two teams, the score and the times of
+                        each; and then each game exactly as a game link does.
                     </p>
                     <p>
                         It deliberately leaves out: the gender-matching marker, jersey numbers,
@@ -471,9 +486,14 @@
                         to send us a clip that was misheard). A clip holds the audio, the
                         transcript and the result, and with them the roster at that moment
                         (names, nicknames and jersey numbers), who was on the field, which game
-                        it was and the score. Those clips never leave your device unless you
-                        export them yourself, are trimmed automatically after 30 days, and can
-                        be deleted at any time from the same screen. Turning the setting on
+                        it was and the score. A clip of a narrated line or of the squads for a
+                        scrimmage also holds what was sent to work it out and the answer that
+                        came back: each player's gender-matching group and, for squads, who was
+                        marked as not there that day and whom the coach had already placed. An
+                        export contains all of that. Those clips never leave your device unless
+                        you export them yourself, are removed once they are 30 days old (when
+                        the app is next opened on that device, or the next clip is saved), and
+                        can be deleted at any time from the same screen. Turning the setting on
                         shows this again.
                     </p>
                     <p>
@@ -562,12 +582,24 @@
                             held in memory only and disappears when the server restarts.
                         </li>
                         <li>
+                            <strong>Mail sent to a team's email lists.</strong> The received copy
+                            of each message is deleted after 30 days. A message held for a coach to
+                            look at is removed once it is 14 days old, the next time a coach opens
+                            the team's email lists. For every message, the team's activity log
+                            keeps one line: the sender's address and name, the subject, the list
+                            it was sent to, when, and what happened to it. That log is kept until
+                            the team is erased; erasing a player removes the lines that name that
+                            player's address, or the address of a guardian who was listed only for
+                            them. Which addresses each relayed message went to, and whether it
+                            arrived, is kept for about three months.
+                        </li>
+                        <li>
                             <strong>What goes by itself:</strong> a share link stops working on the
-                            date its coach chose; mail received for a team's email lists is deleted
-                            after 30 days; saved narration clips are trimmed after 30 days; the
-                            backup made by signing out with unsynced work is discarded after a day;
-                            and the server's backup copy keeps something that was erased for at most
-                            30 days.
+                            date its coach chose; saved narration clips are removed once they are
+                            30 days old, and the backup made by signing out with unsynced work once
+                            it is a day old, in both cases when the app is next opened on that
+                            device; and the server's backup copy keeps something that was erased
+                            for at most 30 days.
                         </li>
                     </ul>
                 </div>
@@ -776,8 +808,9 @@
                     <p>
                         For bugs and feature requests, use <strong>Give Feedback</strong> in the
                         app's menu, or email the address above. Give Feedback emails your message to
-                        that same inbox, along with your name and account email (so we can reply)
-                        and details that help track a problem down: the app version and the site
+                        that same inbox, along with your name, your account email (so we can
+                        reply) and account ID, and details that help track a problem down: the
+                        app version and the site
                         it came from, whether it runs as an installed app, your browser and
                         device, the size of the screen, whether you were online, the screen you
                         were on, the current team and your role on it, the current game and its
