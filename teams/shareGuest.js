@@ -94,7 +94,7 @@ function startShareGuest(hash) {
 
     // Theme: utils/theme.js getPreference() knows it is on a share route and
     // ranks the guest's own footer toggle above the app setting, and the
-    // device above the app's dark default; index.html's pre-paint boot
+    // device above the app's dark default; the pre-paint copy in /boot.js
     // makes the same call. Nothing to apply here — only the footer to wire.
     wireGuestFooter();
 
@@ -120,8 +120,9 @@ function startShareGuest(hash) {
     });
 }
 
-// The guest's own theme pick; utils/theme.js reads the same key (and
-// index.html's pre-paint boot), so it wins on every later load too.
+// The guest's own theme pick; utils/theme.js reads the same key (and so does
+// the pre-paint copy in /boot.js), so it wins on every later load too.
+// tests/unit/boot.test.mjs holds the three to one key.
 const GUEST_THEME_KEY = 'breakside_share_theme';
 // The public-page notice is dismissed per browser session: a fresh visit
 // (new tab, next day) shows it again.

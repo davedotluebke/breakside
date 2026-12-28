@@ -56,7 +56,8 @@ const darkQuery = typeof window.matchMedia === 'function'
  * the app is used outdoors on a phone for hours at a stretch, and true black
  * is the battery-cheapest thing to show on an OLED panel, so dark is the
  * better default even for a user whose device is set to light. Changing this
- * means changing the pre-paint copy in index.html too.
+ * means changing the pre-paint copy in /boot.js too (tests/unit/boot.test.mjs
+ * runs the two side by side and fails when they resolve differently).
  */
 function getPreference() {
     const share = isShareRoute();
@@ -73,8 +74,8 @@ function getPreference() {
         if (VALID.includes(v)) return v;
     } catch (e) { /* fall through to the default */ }
     // Unset: the app is dark for sideline battery life; a spectator on a
-    // share link just follows the device. index.html's pre-paint boot makes
-    // the same call.
+    // share link just follows the device. The pre-paint copy in /boot.js
+    // makes the same call.
     return share ? 'auto' : 'dark';
 }
 

@@ -26,6 +26,17 @@ html {
     cursor: pointer;
 }
 
+/* A two-tone image (src is the light one, data-dark-src the dark one: the
+   wordmark) is not shown in the dark theme until it has been given its dark
+   source. /boot.js and utils/theme.js leave data-light-src on every image
+   they have handled, so an image without it is one nobody has reached yet,
+   and its light variant must not be painted on the dark page. /boot.js
+   normally reaches the splash's wordmark before its first paint; this rule
+   is what holds when a browser paints first. */
+[data-theme="dark"] img[data-dark-src]:not([data-light-src]) {
+    visibility: hidden;
+}
+
 body {
     font-family: 'Poppins', sans-serif;
     background-color: var(--surface-page);

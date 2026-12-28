@@ -12,6 +12,7 @@
  *   │   └── sync.js             # Server sync + offline queue
  *   │
  *   ├── utils/                   # Utility functions
+ *   │   ├── appAddress.js       # The app runs only at the root of its site (the first import)
  *   │   ├── helpers.js          # Pure utility functions and current state accessors
  *   │   ├── eventStats.js       # Player/team stats from game events (id-keyed)
  *   │   ├── gameFlow.js         # Score margin by point, runs, leads, halves (pure)
@@ -70,6 +71,12 @@
 // ARCHITECTURE.md § Module Loading. Names imported here are the ones main.js
 // itself calls; bare `import './x.js'` lines are order-keeping side-effect
 // imports.
+//
+// FIRST, before every other module: the app runs only at the root of its
+// site. At any other path this module sends the page there and throws, and a
+// module that throws stops all the ones below it from being evaluated. Keep
+// it the first import (tests/unit/appAddress.test.mjs does).
+import './utils/appAddress.js';
 import { log } from './utils/logger.js';
 // First: renames legacy `ultistats_` localStorage keys onto `breakside_`.
 // Must precede every module that reads them (auth.js, sync.js).
@@ -94,6 +101,8 @@ import './store/roles.js';
 // and text).
 import './utils/escapeHtml.js';
 import './utils/actions.js';
+// And one for every table keyed by an id that came from a document.
+import './utils/idTable.js';
 import './utils/helpers.js';
 import './utils/changeStamp.js';
 import './utils/otherCopies.js';

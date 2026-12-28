@@ -304,7 +304,7 @@ body.game-screen-active header {
 
 /* Staging badge in the in-game header — anchored within the title row at the
    right, overlapping the timer readout (acceptable). pointer-events:none so taps
-   pass through to the timer. Shown only on staging via the body.staging rule. */
+   pass through to the timer. Shown only on staging via the html.staging rule. */
 .panel-header .header-content-row {
     position: relative;
 }

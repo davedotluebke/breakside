@@ -103,6 +103,115 @@ test('the guest toggle means nothing off a share link', () => {
     assert.equal(themeOf(page), 'dark');
 });
 
+test('settings that cannot be parsed do not hide a guest\'s own choice', () => {
+    // utils/theme.js reads the guest's choice before it parses the settings,
+    // so a corrupt settings value leaves the choice standing. The two must
+    // resolve the same theme, or the page paints one and snaps to the other.
+    const href = 'https://www.breakside.pro/?share=a8f3e2b1c9d4';
+    for (const chosen of ['light', 'dark']) {
+        for (const prefersDark of [true, false]) {
+            assert.equal(themeOf(runBoot({
+                href, prefersDark,
+                storage: { breakside_advanced_settings: '{not json', breakside_share_theme: chosen },
+            })), chosen);
+        }
+    }
+});
+
+// ── The same answer as utils/theme.js ───────────────────────────────────
+
+// boot.js is a small copy of the read-and-resolve step of utils/theme.js (it
+// has to run before any module can). Nothing but these tests holds the two
+// together: change a storage key or the default in one and the page paints
+// one theme and snaps to the other on every load.
+
+const THEME_SOURCE = readFileSync(join(repoRoot, 'utils', 'theme.js'), 'utf8');
+
+/** A string constant of utils/theme.js, by name. */
+function themeConstant(name) {
+    const declared = THEME_SOURCE.match(new RegExp(`^const ${name} = '([^']+)';`, 'm'));
+    assert.ok(declared, `utils/theme.js no longer declares ${name} as a string constant`);
+    return declared[1];
+}
+
+/**
+ * getPreference() and resolve() of utils/theme.js, lifted out of the file
+ * and run against the same storage, address and device as boot.js.
+ */
+function themeModuleResolves({ href, storage = {}, prefersDark = false }) {
+    const url = new URL(href);
+    const start = THEME_SOURCE.indexOf('const STORAGE_KEY');
+    const end = THEME_SOURCE.indexOf('function isDark()');
+    assert.ok(start > 0 && end > start, 'utils/theme.js is not laid out as this test expects');
+    const body = THEME_SOURCE.slice(start, end);
+    assert.match(body, /function getPreference\(\)/);
+    assert.match(body, /function resolve\(pref\)/);
+    const run = new Function('window', 'localStorage', 'location', `${body}\nreturn resolve();`);
+    return run(
+        { matchMedia: () => ({ matches: prefersDark }) },
+        { getItem: key => (key in storage ? storage[key] : null) },
+        { pathname: url.pathname, search: url.search },
+    );
+}
+
+test('boot.js reads the theme from the storage keys utils/theme.js names', () => {
+    const storageKey = themeConstant('STORAGE_KEY');
+    const settingKey = themeConstant('SETTING_KEY');
+    const guestKey = themeConstant('GUEST_KEY');
+    for (const key of [storageKey, settingKey, guestKey]) {
+        assert.ok(BOOT_SOURCE.includes(`'${key}'`), `boot.js does not read ${key}`);
+    }
+    // The guest's choice is written by teams/shareGuest.js, under a constant
+    // of its own: a third copy of the key, and it must be the same one.
+    const guestSource = readFileSync(join(repoRoot, 'teams', 'shareGuest.js'), 'utf8');
+    assert.ok(guestSource.includes(`const GUEST_THEME_KEY = '${guestKey}';`),
+        'teams/shareGuest.js writes the guest\'s theme under another key than utils/theme.js reads');
+    // And the setting is stored where settings/advancedSettings.js stores it.
+    const settingsSource = readFileSync(join(repoRoot, 'settings', 'advancedSettings.js'), 'utf8');
+    assert.ok(settingsSource.includes(`'${storageKey}'`), 'settings/advancedSettings.js stores under another key');
+    assert.ok(settingsSource.includes(`'${settingKey}': 'dark'`), 'the default of the setting is no longer dark');
+    // And it does read them: a value under each key changes the outcome.
+    assert.equal(themeOf(runBoot({ storage: { [storageKey]: JSON.stringify({ [settingKey]: 'light' }) } })), 'light');
+    assert.equal(themeOf(runBoot({
+        href: 'https://www.breakside.pro/?share=a8f3e2b1c9d4', prefersDark: true,
+        storage: { [guestKey]: 'light' },
+    })), 'light');
+});
+
+test('boot.js and utils/theme.js resolve the same theme, whatever is stored', () => {
+    const storageKey = themeConstant('STORAGE_KEY');
+    const settingKey = themeConstant('SETTING_KEY');
+    const guestKey = themeConstant('GUEST_KEY');
+    const settingsValues = [
+        undefined, '{not json', 'null', '{}',
+        ...['auto', 'light', 'dark', 'sepia', 7].map(value => JSON.stringify({ [settingKey]: value })),
+    ];
+    const guestValues = [undefined, 'light', 'dark', 'auto', ''];
+    const addresses = [
+        'https://www.breakside.pro/',
+        'https://www.breakside.pro/?share=a8f3e2b1c9d4',
+        'https://www.breakside.pro/?game=abc&share=a8f3e2b1c9d4',
+        'https://www.breakside.pro/view/a8f3e2b1c9d4',
+        'https://www.breakside.pro/?shared=1',
+    ];
+    let compared = 0;
+    for (const href of addresses) {
+        for (const stored of settingsValues) {
+            for (const guest of guestValues) {
+                for (const prefersDark of [true, false]) {
+                    const storage = {};
+                    if (stored !== undefined) storage[storageKey] = stored;
+                    if (guest !== undefined) storage[guestKey] = guest;
+                    const scene = { href, storage, prefersDark };
+                    assert.equal(themeOf(runBoot(scene)), themeModuleResolves(scene), JSON.stringify(scene));
+                    compared++;
+                }
+            }
+        }
+    }
+    assert.equal(compared, addresses.length * settingsValues.length * guestValues.length * 2);
+});
+
 test('a browser with no matchMedia resolves "auto" to light and does not throw', () => {
     const page = runBoot({ storage: settings('auto'), matchMedia: false });
     assert.equal(themeOf(page), 'light');
@@ -113,6 +222,7 @@ test('a browser with no matchMedia resolves "auto" to light and does not throw',
 
 test('only the staging host is staging', () => {
     assert.equal(runBoot({ href: 'https://staging.breakside.pro/' }).window._isStaging, true);
+    assert.deepEqual(runBoot({ href: 'https://staging.breakside.pro/' }).html.classes, ['staging']);
     for (const href of [
         'https://www.breakside.pro/',
         'https://breakside.pro/',
@@ -121,6 +231,7 @@ test('only the staging host is staging', () => {
         'https://notstaging.breakside.pro/',
     ]) {
         assert.equal(runBoot({ href }).window._isStaging, false, href);
+        assert.deepEqual(runBoot({ href }).html.classes, [], href);
     }
 });
 
@@ -185,7 +296,7 @@ test('every icon and manifest the script can name is a file in the repository', 
     }
 });
 
-// ── What needs the <body> ───────────────────────────────────────────────
+// ── What needs the <body>: the dark source of a two-tone image ──────────
 
 const WORDMARK = { src: 'images/logo.wordmark.png', 'data-dark-src': 'images/logo.wordmark.dark.png' };
 
@@ -233,39 +344,56 @@ test('in the light theme on production nothing watches the parse at all', () => 
     const [splash] = page.parse([WORDMARK]);
     page.finishParsing();
     assert.equal(splash.getAttribute('src'), 'images/logo.wordmark.png');
+    assert.deepEqual(page.html.classes, []);
     assert.deepEqual(page.body.classes, []);
 });
 
-test('on staging the body gets its class as soon as it exists', () => {
+test('staging is marked on <html> at once, before there is a <body> to wait for', () => {
+    // The class used to go on the <body>, by an observer, once the parser
+    // had made one. <html> exists when the script runs, so there is nothing
+    // to wait for and no browser can paint first.
     const page = runBoot({ href: 'https://staging.breakside.pro/', storage: settings('light') });
     assert.equal(page.body, null);
-    assert.equal(page.observers.length, 1);
-    page.parse();
-    assert.deepEqual(page.body.classes, ['staging']);
+    assert.deepEqual(page.html.classes, ['staging']);
+    // Light theme: nothing left to do once the parser gets going.
+    assert.equal(page.observers.length, 0);
+    assert.equal(page.listeners.DOMContentLoaded, undefined);
     page.parse();
     page.finishParsing();
-    assert.deepEqual(page.body.classes, ['staging']);
+    assert.deepEqual(page.html.classes, ['staging']);
+    assert.deepEqual(page.body.classes, [], 'the class is on <html>, where the stylesheets look for it');
+});
+
+test('the stylesheets look for the staging class where the script puts it', () => {
+    const sheets = ['css/splash.css', 'css/shell.css', 'ui/panelSystem.css']
+        .map(file => readFileSync(join(repoRoot, file), 'utf8').replace(/\/\*[\s\S]*?\*\//g, ''))
+        .join('\n');
+    const selectors = sheets.match(/[^{}]*\.staging\b[^{}]*(?=\{)/g) || [];
+    assert.equal(selectors.length, 3, 'the splash (two rules) and the header pill');
+    for (const selector of selectors) {
+        assert.match(selector.trim(), /^html\.staging\s/, selector.trim());
+    }
 });
 
 test('production never gets the staging class', () => {
     const page = runBoot();
     page.parse([WORDMARK]);
     page.finishParsing();
+    assert.deepEqual(page.html.classes, []);
     assert.deepEqual(page.body.classes, []);
 });
 
 test('light theme on staging: the class is set, the images are left light', () => {
     const page = runBoot({ href: 'https://staging.breakside.pro/', storage: settings('light') });
     const [splash] = page.parse([WORDMARK]);
-    assert.deepEqual(page.body.classes, ['staging']);
+    assert.deepEqual(page.html.classes, ['staging']);
     assert.equal(splash.getAttribute('src'), 'images/logo.wordmark.png');
     assert.equal(splash.getAttribute('data-light-src'), null);
 });
 
 test('when the parse is over there is one last pass, and the watching stops', () => {
     const page = runBoot({ href: 'https://staging.breakside.pro/' });
-    // The parser added these without the observer being told (it may batch).
-    page.body = { classes: [], classList: { add: name => page.body.classes.push(name) } };
+    // The parser added this without the observer being told (it may batch).
     const img = { attributes: { ...WORDMARK },
         getAttribute: name => (name in img.attributes ? img.attributes[name] : null),
         setAttribute: (name, value) => { img.attributes[name] = value; } };
@@ -273,19 +401,35 @@ test('when the parse is over there is one last pass, and the watching stops', ()
 
     assert.equal(page.observers[0].disconnected, false);
     page.finishParsing();
-    assert.deepEqual(page.body.classes, ['staging']);
     assert.equal(img.attributes.src, 'images/logo.wordmark.dark.png');
     assert.equal(page.observers[0].disconnected, true);
 });
 
-test('a browser with no MutationObserver still gets both, when the parse is over', () => {
+test('a browser with no MutationObserver still swaps the image, when the parse is over', () => {
     const page = runBoot({ href: 'https://staging.breakside.pro/', mutationObserver: false });
     assert.equal(page.observers.length, 0);
+    assert.deepEqual(page.html.classes, ['staging'], 'the class needs no observer');
     const [splash] = page.parse([WORDMARK]);
     assert.equal(splash.getAttribute('src'), 'images/logo.wordmark.png', 'nothing told the script yet');
     page.finishParsing();
     assert.equal(splash.getAttribute('src'), 'images/logo.wordmark.dark.png');
-    assert.deepEqual(page.body.classes, ['staging']);
+});
+
+test('in the dark theme an image nobody has reached yet is not shown', () => {
+    // The observer's callback runs before the next paint by the standard,
+    // and in practice; the page does not depend on it. Until an image
+    // carries data-light-src (the mark boot.js and utils/theme.js leave on
+    // one they have handled), the dark theme does not show it.
+    const base = readFileSync(join(repoRoot, 'css', 'base.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    assert.match(base,
+        /\[data-theme="dark"\] img\[data-dark-src\]:not\(\[data-light-src\]\)\s*\{\s*visibility:\s*hidden;\s*\}/);
+    // The stylesheet is one the app page loads.
+    assert.match(readFileSync(join(repoRoot, 'index.html'), 'utf8'), /<link rel="stylesheet" href="css\/base\.css">/);
+    // Both passes leave the mark, in either theme.
+    const [splash] = runBoot().parse([WORDMARK]);
+    assert.equal(splash.getAttribute('data-light-src'), 'images/logo.wordmark.png');
+    const applyImages = THEME_SOURCE.slice(THEME_SOURCE.indexOf('function applyImages('), THEME_SOURCE.indexOf('function applyTheme('));
+    assert.match(applyImages, /if \(!img\.getAttribute\('data-light-src'\)\) img\.setAttribute\('data-light-src', light\);/);
 });
 
 // ── How the file is written and loaded ──────────────────────────────────

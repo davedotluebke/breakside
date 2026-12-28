@@ -108,6 +108,7 @@ export function runBoot({
             pathname: url.pathname,
             hostname: url.hostname,
             search: url.search,
+            hash: url.hash,
             replace: to => { page.replacedWith = to; },
         },
         URLSearchParams,
