@@ -33,7 +33,10 @@ data/index.json
 data/events/
 data/sessions/
 data/erased.json
+data/erased.json.unreadable-*
 data/deleted-accounts.json
+data/deleted-accounts.json.unreadable-*
+data/account-deletions-unfinished.json
 data/signing-keys.json
 
 # Feature worktrees (parallel Claude Code sessions)
