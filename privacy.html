@@ -130,10 +130,17 @@
                     <p>
                         It does <em>not</em> collect a date of birth, address, phone number, photo,
                         or any medical information about a player. If a coach turns on the team's
-                        <strong>email lists</strong>, they may enter an email address for a player
-                        and for the player's parents or guardians so that list mail reaches them.
-                        Those addresses are visible only to the team's coaches, are never shown to
-                        other members, and are deleted when the player is erased.
+                        <strong>email lists</strong>, they may enter contacts so that list mail
+                        reaches people: a name and email addresses for a player, for the player's
+                        parents or guardians, for a team manager or for anyone else the coach adds,
+                        and, on the list for one tournament or trip, for pickup players and their
+                        parents. A contact also records what kind of contact it is, whether it is
+                        active, paused or a former member, and which lists it is left off, and it
+                        can carry a short note. Contacts are visible only to the team's coaches and
+                        are never shown to other members. The contact of a player on the roster,
+                        and of a parent listed only for that player, is deleted when the player is
+                        erased. The contact of a pickup player, or of a pickup player's parent,
+                        stays until a coach removes it or the event's list, or the team is erased.
                     </p>
                     <div class="docs-note">
                         Internal player IDs are built from the player's name — for example
@@ -585,9 +592,12 @@
                             <strong>Mail sent to a team's email lists.</strong> The received copy
                             of each message is deleted after 30 days. A message held for a coach to
                             look at is removed once it is 14 days old, the next time a coach opens
-                            the team's email lists. For every message, the team's activity log
-                            keeps one line: the sender's address and name, the subject, the list
-                            it was sent to, when, and what happened to it. When a message cannot
+                            the team's email lists. For each of the team's list addresses a
+                            message was sent to, the team's activity log keeps a line: the
+                            sender's address and name, the subject, the list, when, what happened
+                            to the message and to how many addresses it went, and the message's
+                            technical marks (its ids and the results of the spam and sender
+                            checks). When a message cannot
                             be delivered to an address, or the person who received it reports it
                             as unwanted, the address is marked wherever it stands in a contact
                             list, in every team that has it and not only the team whose message
@@ -596,19 +606,30 @@
                             and, where that is known, which message it was. Each of those teams'
                             logs keeps a line for it as well, naming the address. While a mark
                             records a permanent failure or a report, list mail does not go to
-                            that address. A mark stays until a coach clears it, the address or
+                            that address by way of that contact. There is one exception: a
+                            team's coaches get its list mail as members of the team, and that
+                            way looks at no marks, so an address that is also a coach's goes on
+                            receiving it. A mark stays until a coach clears it, the address or
                             its contact is removed, or a later failure or report for the same
-                            address takes its place. A coach's own address is not in a contact
-                            list (the lists take it from the team's members), so it gets no mark
-                            and no line of this kind. The log is kept until the team is erased;
-                            erasing a player removes the lines that name that player's address,
-                            or the address of a guardian who was listed only for them. Which
-                            addresses each relayed message went to, and what became of it at
-                            each, is recorded too. A record of that kind is deleted once it is
-                            three to four months old, the next time a message goes out through
-                            the team's lists; a team that sends nothing more keeps what it has.
-                            Erasing a player takes the same addresses out of these records, and
-                            erasing the team deletes them.
+                            address takes its place. A coach's address is taken from the team's
+                            members and not from a contact list, so it gets a mark and a line of
+                            this kind only where a coach has also entered it as a contact, for
+                            instance as a parent. The log is kept until the team is erased;
+                            erasing a player removes the lines for mail sent to that player's
+                            own list address, and the lines for mail from, or failures at, the
+                            player's email address or the address of a guardian who was listed
+                            only for them. Which addresses each relayed message went to, a
+                            coach's among them, and what became of it at each, is recorded too.
+                            A record of that kind is deleted once it is three to four months
+                            old, the next time a message goes out through the team's lists; a
+                            team that sends nothing more keeps what it has. Erasing a player
+                            takes the same addresses out of these records, and erasing the team
+                            deletes them. One trace of an erased player can stay behind: the
+                            player's own list address, which is made from the player's name. It
+                            stays in the record of a message that was sent to it and also
+                            reached somebody else, a coach for instance, until that record is
+                            deleted, and in the log line of another player whose list address
+                            got the same message, until that player or the team is erased.
                         </li>
                         <li>
                             <strong>What goes by itself:</strong> a share link stops working on the
@@ -682,6 +703,14 @@
                         Breakside won't delete your account until you hand coaching to someone
                         else &mdash; it tells you which teams those are. A team where you are the
                         only member is erased along with the account, once you confirm.
+                    </p>
+                    <p>
+                        Where a team that carries on uses email lists, three things with your
+                        address stay with that team: the lines of its mail log for messages you
+                        sent to its lists, which hold your address and name; the record of list
+                        mail delivered to your address, until that record is deleted (see
+                        <em>How long it's kept</em>); and your address in a contact list, if a
+                        coach entered it there, for as long as that entry is kept.
                     </p>
                 </div>
             </article>
