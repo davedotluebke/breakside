@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { scriptCode } from './sourceText.mjs';
+import { pageCode, scriptCode, statementLines, stylesheetCode } from './sourceText.mjs';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const read = path => readFileSync(join(repoRoot, path), 'utf8');
@@ -136,14 +136,26 @@ test('registerAction needs a name and a function', () => {
 // A name in markup with no registration is a dead control, and nothing else
 // would notice: the click does nothing. So the two lists are held to each
 // other here, read from the source.
+//
+// This is a guard against a slip. It reads the source as written and does
+// not run the app, so two things are beyond it: a mark put together at run
+// time from pieces that do not spell the attribute; and whether a
+// registration is reached, which is counted wherever it stands at the top
+// level of a module that main.js imports.
 
-/** Every script and page of ours that the site serves. */
+/**
+ * Every script and page of the app's that the site serves. The folders
+ * left out are those at the top of the tree; one of the same name further
+ * down is read. The design mockups are served as well and are left out:
+ * they are pages of their own, and no part of the app.
+ */
 function shippedSources() {
+    const notOurs = new Set(['node_modules', 'tests', 'mockups', 'scripts', 'breakside_server', 'breakside_vision', 'data', 'vendor', 'docs']);
     const files = [];
     (function walk(dir) {
         for (const name of readdirSync(join(repoRoot, dir))) {
             const rel = dir ? `${dir}/${name}` : name;
-            if (/^(node_modules|tests|mockups|scripts|breakside_server|breakside_vision|data|vendor|docs|\..*)$/.test(name)) continue;
+            if (name.startsWith('.') || notOurs.has(rel)) continue;
             if (statSync(join(repoRoot, rel)).isDirectory()) walk(rel);
             else if (/\.(js|html)$/.test(name)) files.push(rel);
         }
@@ -151,17 +163,21 @@ function shippedSources() {
     return files.sort();
 }
 
-/** Source without its comments, so an example in a comment is not counted. */
+/** Source without its comments, so an example in a comment is not counted (./sourceText.mjs). */
 function withoutComments(path) {
     const text = read(path);
-    if (path.endsWith('.html')) return text.replace(/<!--[\s\S]*?-->/g, '');
-    return scriptCode(text);
+    return path.endsWith('.html') ? pageCode(text) : scriptCode(text);
 }
 
-function namesIn(pattern) {
+/** The lines of a source that can hold a statement (./sourceText.mjs), as one text; a page has none. */
+function statementsOf(path) {
+    return path.endsWith('.html') ? '' : statementLines(read(path)).join('\n');
+}
+
+function namesIn(pattern, textOf = withoutComments) {
     const found = new Map();   // name -> the files it appears in
     for (const path of shippedSources()) {
-        for (const match of withoutComments(path).matchAll(pattern)) {
+        for (const match of textOf(path).matchAll(pattern)) {
             if (!found.has(match[1])) found.set(match[1], []);
             found.get(match[1]).push(path);
         }
@@ -169,11 +185,19 @@ function namesIn(pattern) {
     return found;
 }
 
-const MARKED = namesIn(/data-app-action="([^"]*)"/g);
-// A registration has to be there, so it counts only where it begins a line:
-// a comment after code on a line is kept by the reader (./sourceText.mjs),
-// and one that named a registration would otherwise stand in for it.
-const REGISTERED = namesIn(/^[ \t]*registerAction\(\s*'([^']*)'/gm);
+/** A control as markup carries it: the attribute, and a name that is fixed text. */
+const MARK = /data-app-action="([a-z][a-z0-9-]*)"/g;
+const REGISTRATION = /^[ \t]*registerAction\(\s*'([^']*)'/gm;
+/** The dispatcher's own file names the attribute to look for it, and marks nothing. */
+const DISPATCHER = 'utils/actions.js';
+
+const MARKED = namesIn(MARK);
+// A registration has to be there, so it counts only where it begins a line
+// that can hold a statement: a comment after code on a line is kept by the
+// reader (./sourceText.mjs), and one that named a registration would
+// otherwise stand in for it, as would a line of a template that read like
+// one.
+const REGISTERED = namesIn(REGISTRATION, statementsOf);
 
 test('the scan finds the app\'s controls and their registrations', () => {
     // Guards the two patterns: a change in how either is written must not
@@ -183,13 +207,20 @@ test('the scan finds the app\'s controls and their registrations', () => {
     assert.ok(MARKED.has('show-connection-info') && REGISTERED.has('show-connection-info'));
 });
 
-test('a registration named only in a comment after code is not one', () => {
-    const pattern = /^[ \t]*registerAction\(\s*'([^']*)'/gm;
-    const names = text => [...scriptCode(text).matchAll(pattern)].map(m => m[1]);
+test('a registration named only in a comment or in a template is not one', () => {
+    const names = text => [...statementLines(text).join('\n').matchAll(REGISTRATION)].map(m => m[1]);
     assert.deepEqual(names("registerAction('a', () => a());\n    registerAction('b', b);"), ['a', 'b']);
     assert.deepEqual(names("const later = 1; /* registerAction('c', c) */"), []);
     assert.deepEqual(names("const later = 1; // registerAction('d', d);"), []);
     assert.deepEqual(names("// registerAction('e', e);\n/*\n registerAction('f', f);\n*/"), []);
+    assert.deepEqual(names("const help = `\nregisterAction('g', () => g());\n`;\nregisterAction('h', h);"), ['h']);
+});
+
+test('a control in a page is counted where a browser would show it', () => {
+    const marked = text => [...pageCode(text).matchAll(MARK)].map(m => m[1]);
+    assert.deepEqual(marked('<!-- <b data-app-action="a"></b> --><i data-app-action="b"></i>'), ['b']);
+    // An empty comment opens nothing: what follows it is on the page.
+    assert.deepEqual(marked('<!--> <b data-app-action="a"></b> <!-- the end -->'), ['a']);
 });
 
 test('every control marked in markup has a registered action', () => {
@@ -202,22 +233,63 @@ test('every registered action has a control', () => {
     assert.deepEqual(unused, [], `registered in ${unused.map(n => REGISTERED.get(n)).flat().join(', ')} but no markup carries the name`);
 });
 
-test('a control name is fixed text: no template writes one from a value', () => {
+/**
+ * What a source says of the attribute that the scan cannot read as a
+ * control: every place it names the attribute, in any case, other than the
+ * mark itself with a fixed name and the bare selector; and the name the
+ * attribute has on an element's dataset.
+ */
+function unreadMarks(text) {
+    const rest = String(text).replace(MARK, '').replace(/\[data-app-action\]/g, '');
+    return [...rest.matchAll(/data-app-action|(?<![\w$])appAction(?![\w$])/gi)].map(m => m[0]);
+}
+
+test('a control is marked in markup, with a name that is fixed text, and in no other way', () => {
+    // The two lists above can be held to each other only if every control
+    // is in the first. So a served script or page names the attribute
+    // nowhere but in such a mark: not with a name written from a value, not
+    // in other quotes or another case, not kept in a constant, not given by
+    // setAttribute, and not through dataset.
     for (const path of shippedSources()) {
-        assert.ok(!/data-app-action="?\$\{/.test(withoutComments(path)),
-            `${path} builds a data-app-action name from a value`);
-        assert.ok(!/data-app-action=(?!")/.test(withoutComments(path).replace(/\[data-app-action\]|`\[\$\{ATTRIBUTE\}\]`/g, '')),
-            `${path} writes data-app-action without a quoted name`);
+        if (path === DISPATCHER) continue;
+        assert.deepEqual(unreadMarks(withoutComments(path)), [],
+            `${path} names data-app-action where it is not data-app-action="a-fixed-name"`);
+    }
+    assert.ok(shippedSources().includes(DISPATCHER), `${DISPATCHER} is still a served script`);
+    assert.deepEqual(unreadMarks('<button class="x" data-app-action="open-thing">Open</button>'), []);
+    assert.deepEqual(unreadMarks("document.querySelector('[data-app-action]')"), []);
+    for (const unread of [
+        '<button data-app-action="${name}">',
+        '<button data-app-action="open-${kind}">',
+        "<button data-app-action='open-thing'>",
+        '<button data-app-action=open-thing>',
+        '<button data-app-action = "open-thing">',
+        '<button DATA-APP-ACTION="open-thing">',
+        '<button data-app-action="Open Thing">',
+        "const ATTR = 'data-app-action';",
+        "button.setAttribute('data-app-action', 'open-thing');",
+        "button.dataset.appAction = 'open-thing';",
+        "button.dataset['appAction'] = 'open-thing';",
+        "Object.assign(button.dataset, { appAction: 'open-thing' });",
+    ]) {
+        assert.equal(unreadMarks(unread).length, 1, unread);
     }
 });
 
 test('each registration is at the top level of a module that main.js imports', () => {
-    const main = read('main.js');
+    // An import counts as a statement on a line of its own; one that is
+    // commented out loads nothing.
+    const main = scriptCode(read('main.js'));
+    const imports = path => new RegExp(`^import\\s[^;\\n]*'\\./${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}';`, 'm');
+    assert.match("import './teams/teamList.js';", imports('teams/teamList.js'));
+    assert.match("import { a } from './teams/teamList.js';", imports('teams/teamList.js'));
+    assert.doesNotMatch(scriptCode("// import './teams/teamList.js';"), imports('teams/teamList.js'));
+    assert.doesNotMatch("const later = \"import './teams/teamList.js';\";", imports('teams/teamList.js'));
     for (const [name, paths] of REGISTERED) {
         for (const path of paths) {
-            assert.ok(main.includes(`'./${path}'`), `${path} registers "${name}" but main.js does not import it`);
+            assert.match(main, imports(path), `${path} registers "${name}" but main.js does not import it`);
             // Top level: the call starts a line, with no indentation.
-            assert.ok(new RegExp(`^registerAction\\(\\s*'${name}'`, 'm').test(read(path)),
+            assert.ok(new RegExp(`^registerAction\\(\\s*'${name}'`, 'm').test(statementsOf(path)),
                 `${path} registers "${name}" inside a function, which may never run`);
         }
     }
@@ -229,7 +301,7 @@ test('the stylesheet makes a marked control tappable where it is not a button', 
     // The selector is the attribute alone: it reaches every element, and it
     // weighs less than any rule that names a class as well, so a button the
     // app marks as inactive keeps the cursor that rule gives it.
-    const css = read('css/base.css').replace(/\/\*[\s\S]*?\*\//g, '');
+    const css = stylesheetCode(read('css/base.css'));
     assert.match(css, /(?:^|\})\s*\[data-app-action\]\s*\{[^}]*cursor:\s*pointer/);
     assert.ok(read('index.html').includes('href="css/base.css"'), 'the app page loads css/base.css');
 });
