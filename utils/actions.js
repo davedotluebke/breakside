@@ -13,8 +13,16 @@
  *
  * One click listener on the document does the dispatch, so it keeps working
  * however often the markup is rebuilt, and inside toasts. A name nobody
- * registered does nothing. The name is fixed text in the template, never a
- * value from data.
+ * registered does nothing but a console warning (it is a mistake in the
+ * code: a misspelt name, or an owner that was never imported;
+ * tests/unit/actions.test.mjs holds the names in markup and the registered
+ * ones to each other). The name is fixed text in the template, never a value
+ * from data.
+ *
+ * A control that is not a button or a link (a <span>, a <div>) is clicked
+ * through this one listener on the document too. iOS Safari passes a tap on
+ * such an element up to the document only if the element looks clickable, so
+ * css/base.css gives every [data-app-action] element `cursor: pointer`.
  *
  * The attribute is data-app-action and not data-action on purpose: a screen
  * that delegates clicks within its own container (the mail tab's
@@ -55,8 +63,13 @@ export function dispatchAction(event) {
         ? target.closest(`[${ATTRIBUTE}]`)
         : null;
     if (!element) return false;
-    const handler = handlers.get(element.getAttribute(ATTRIBUTE));
-    if (!handler || element.disabled) return false;
+    const name = element.getAttribute(ATTRIBUTE);
+    const handler = handlers.get(name);
+    if (!handler) {
+        console.warn(`No action is registered for ${ATTRIBUTE}="${name}"`);
+        return false;
+    }
+    if (element.disabled) return false;
     handler(event, element);
     return true;
 }

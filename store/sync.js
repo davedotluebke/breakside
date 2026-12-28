@@ -24,6 +24,7 @@ import { newerSquadDefinition, applySquadDefinition, squadDefinition } from './s
 import { makeAuthFetch } from './authFetchLogic.js';
 import { log } from '../utils/logger.js';
 import { resolveApiOverride } from '../utils/apiOrigin.js';
+import { newIdTable, toIdTable } from '../utils/idTable.js';
 import {
     purgePlayerFromQueue, purgeTeamFromQueue, dropFromEntityMap, purgeDeadLetter,
 } from './erasureCleanup.js';
@@ -983,13 +984,32 @@ function purgeDeadLetterFor(target) {
 // Local Storage for Offline Entities
 // =============================================================================
 
-function loadLocalPlayers() {
+// The three offline tables are keyed by a player, team or game id, and an id
+// is whatever a document says it is. Each is a table without a prototype
+// (utils/idTable.js), so `localGames[id]` finds only what was stored under
+// that id, and a write through it changes only that entry.
+/**
+ * A team icon address for a log line: its first characters, or how it is
+ * wrong. The value is whatever a team document holds, so nothing here
+ * assumes a string.
+ */
+function iconForLog(iconUrl) {
+    if (!iconUrl) return null;
+    if (typeof iconUrl !== 'string') return `(not a string: ${typeof iconUrl})`;
+    return `${iconUrl.substring(0, 50)}... (${iconUrl.length} chars)`;
+}
+
+function loadEntityTable(storageKey) {
     try {
-        const stored = localStorage.getItem(LOCAL_PLAYERS_KEY);
-        return stored ? JSON.parse(stored) : {};
+        const stored = localStorage.getItem(storageKey);
+        return toIdTable(stored ? JSON.parse(stored) : null);
     } catch (e) {
-        return {};
+        return newIdTable();
     }
+}
+
+function loadLocalPlayers() {
+    return loadEntityTable(LOCAL_PLAYERS_KEY);
 }
 
 function saveLocalPlayers() {
@@ -997,12 +1017,7 @@ function saveLocalPlayers() {
 }
 
 function loadLocalTeams() {
-    try {
-        const stored = localStorage.getItem(LOCAL_TEAMS_KEY);
-        return stored ? JSON.parse(stored) : {};
-    } catch (e) {
-        return {};
-    }
+    return loadEntityTable(LOCAL_TEAMS_KEY);
 }
 
 function saveLocalTeams() {
@@ -1010,12 +1025,7 @@ function saveLocalTeams() {
 }
 
 function loadLocalGames() {
-    try {
-        const stored = localStorage.getItem(LOCAL_GAMES_KEY);
-        return stored ? JSON.parse(stored) : {};
-    } catch (e) {
-        return {};
-    }
+    return loadEntityTable(LOCAL_GAMES_KEY);
 }
 
 function saveLocalGames() {
@@ -1259,7 +1269,7 @@ async function syncTeamToCloud(team) {
         id: teamData.id,
         name: teamData.name,
         teamSymbol: teamData.teamSymbol,
-        iconUrl: teamData.iconUrl ? `${teamData.iconUrl.substring(0, 50)}... (${teamData.iconUrl.length} chars)` : null
+        iconUrl: iconForLog(teamData.iconUrl)
     });
     
     // Queue for sync
@@ -2137,7 +2147,7 @@ async function syncUserTeams() {
                 // Team doesn't exist locally - create it
                 log(`📥 Downloading team: ${serverTeam.name} (${serverTeam.id})`, {
                     teamSymbol: serverTeam.teamSymbol,
-                    iconUrl: serverTeam.iconUrl ? `${serverTeam.iconUrl.substring(0, 50)}...` : null
+                    iconUrl: iconForLog(serverTeam.iconUrl)
                 });
                 
                 // Create a new Team object
@@ -2178,7 +2188,7 @@ async function syncUserTeams() {
                 // Debug: Log what we received from server
                 log(`📥 Server team data for ${serverTeam.name}:`, {
                     teamSymbol: serverTeam.teamSymbol,
-                    iconUrl: serverTeam.iconUrl ? `${serverTeam.iconUrl.substring(0, 50)}...` : null,
+                    iconUrl: iconForLog(serverTeam.iconUrl),
                     serverUpdated: serverTeam.updatedAt,
                     localUpdated: localTeam.updatedAt
                 });
@@ -2675,9 +2685,9 @@ function clearSyncData() {
     
     // Clear in-memory caches
     syncQueue = [];
-    localPlayers = {};
-    localTeams = {};
-    localGames = {};
+    localPlayers = newIdTable();
+    localTeams = newIdTable();
+    localGames = newIdTable();
     
     // Clear from localStorage. The dead-letter list is part of this: each
     // quarantined entry is a full team/player/game payload — precisely the

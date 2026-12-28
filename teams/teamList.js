@@ -48,6 +48,7 @@ import { showShareEventDialog } from '../game/shareGame.js';
 import { log } from '../utils/logger.js';
 import { escapeHtml, escapeAttr, safeIconUrl } from '../utils/escapeHtml.js';
 import { registerAction } from '../utils/actions.js';
+import { newIdTable, toIdTable, groupById } from '../utils/idTable.js';
 
 function showSelectTeamScreen(firsttime = false) {
     log('showSelectTeamScreen called (cloud-only mode)');
@@ -265,7 +266,9 @@ async function populateCloudTeamsAndGames() {
     try {
         let userTeams;
         let allGames = [];
-        let eventsByTeamId = {};
+        // Keyed by team id, which is whatever the server says it is: a table
+        // without a prototype (utils/idTable.js), like the ones below.
+        let eventsByTeamId = newIdTable();
         let servedFromLocal = false;
 
         try {
@@ -310,7 +313,8 @@ async function populateCloudTeamsAndGames() {
                 // Nothing cached either: the original error is the honest answer.
                 throw networkError;
             }
-            ({ userTeams, allGames, eventsByTeamId } = local);
+            ({ userTeams, allGames } = local);
+            eventsByTeamId = toIdTable(local.eventsByTeamId);
             servedFromLocal = true;
             log(`📴 Team list served from local storage (${userTeams.length} teams)`);
         }
@@ -350,14 +354,7 @@ function renderCloudTeamsList(data = _lastListData) {
     const { userTeams, allGames, eventsByTeamId, servedFromLocal } = data;
 
     // Group games by teamId
-    const gamesByTeamId = {};
-    allGames.forEach(game => {
-        const teamId = game.teamId || null;
-        if (!gamesByTeamId[teamId]) {
-            gamesByTeamId[teamId] = [];
-        }
-        gamesByTeamId[teamId].push(game);
-    });
+    const gamesByTeamId = groupById(allGames, game => game.teamId || null);
 
     // Sort games within each team by date (newest first)
     for (const teamId in gamesByTeamId) {
@@ -612,21 +609,19 @@ function buildTeamSection(team, role, { teamGames, teamEvents, pinned }) {
     }
     gamesContainer.style.display = _expandedTeams.has(team.id) ? 'block' : 'none';
 
-    // Index this team's events by id
-    const eventMap = {};
+    // Index this team's events by id, and group its games by the event each
+    // names. A game that names an event the team does not have is listed
+    // with the standalone games.
+    const eventMap = newIdTable();
     teamEvents.forEach(ev => { eventMap[ev.id] = ev; });
 
-    // Group games by eventId
     const eventGameIds = new Set();
-    const gamesByEventId = {};
-    realGames.forEach(game => {
-        const eid = game.eventId || null;
-        if (eid && eventMap[eid]) {
-            if (!gamesByEventId[eid]) gamesByEventId[eid] = [];
-            gamesByEventId[eid].push(game);
-            eventGameIds.add(game.game_id);
-        }
-    });
+    const gamesByEventId = groupById(
+        realGames.filter(game => game.eventId && eventMap[game.eventId]),
+        game => game.eventId);
+    for (const eid in gamesByEventId) {
+        gamesByEventId[eid].forEach(game => eventGameIds.add(game.game_id));
+    }
     const standaloneGames = realGames.filter(g => !eventGameIds.has(g.game_id));
 
     // Build the list: the Scrimmages group first, then events and standalone

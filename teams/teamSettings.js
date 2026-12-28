@@ -14,6 +14,7 @@ import { showSelectTeamScreen } from './teamList.js';
 import { log } from '../utils/logger.js';
 import { encodeQr, qrSvg } from '../utils/qrCode.js';
 import { escapeHtml, escapeAttr, safeIconUrl } from '../utils/escapeHtml.js';
+import { newIdTable, toIdTable } from '../utils/idTable.js';
 
 // =============================================================================
 // State
@@ -754,6 +755,19 @@ function dataUrlByteSize(dataUrl) {
 }
 
 /**
+ * The icon cache as stored: one entry per team id. A table without a
+ * prototype (utils/idTable.js), because a team id is whatever the server
+ * says it is.
+ */
+function readIconCache() {
+    try {
+        return toIdTable(JSON.parse(localStorage.getItem(ICON_CACHE_KEY) || '{}'));
+    } catch (e) {
+        return newIdTable();
+    }
+}
+
+/**
  * Persist the icon cache. Returns true on success, false if the write failed
  * (e.g. localStorage quota exceeded) — callers decide how to surface that.
  */
@@ -975,25 +989,15 @@ function loadTeamIdentity() {
  * Get the original URL for a cached icon
  */
 function getOriginalIconUrl(teamId) {
-    try {
-        const cache = JSON.parse(localStorage.getItem(ICON_CACHE_KEY) || '{}');
-        return cache[teamId]?.originalUrl || null;
-    } catch (e) {
-        return null;
-    }
+    return readIconCache()[teamId]?.originalUrl || null;
 }
 
 /**
  * Save the original URL when caching an icon
  */
 function saveOriginalIconUrl(teamId, url) {
-    let cache;
-    try {
-        cache = JSON.parse(localStorage.getItem(ICON_CACHE_KEY) || '{}');
-    } catch (e) {
-        cache = {};
-    }
-    if (!cache[teamId]) cache[teamId] = {};
+    const cache = readIconCache();
+    if (!cache[teamId] || typeof cache[teamId] !== 'object') cache[teamId] = {};
     cache[teamId].originalUrl = url;
     cache[teamId].cachedAt = Date.now();
 
@@ -1124,14 +1128,10 @@ function clearTeamIcon() {
     currentTeam.iconUrl = null;
     
     // Clear the cached original URL
-    try {
-        const cache = JSON.parse(localStorage.getItem(ICON_CACHE_KEY) || '{}');
-        if (cache[currentTeam.id]) {
-            delete cache[currentTeam.id];
-            localStorage.setItem(ICON_CACHE_KEY, JSON.stringify(cache));
-        }
-    } catch (e) {
-        // Ignore
+    const cache = readIconCache();
+    if (cache[currentTeam.id]) {
+        delete cache[currentTeam.id];
+        persistIconCache(cache);
     }
     
     if (iconPreviewContainer) {
@@ -1178,7 +1178,8 @@ function saveTeamIdentity() {
         log('🔄 Syncing team identity to cloud:', {
             id: currentTeam.id,
             teamSymbol: currentTeam.teamSymbol,
-            iconUrl: currentTeam.iconUrl ? `${currentTeam.iconUrl.substring(0, 50)}...` : null
+            iconUrl: typeof currentTeam.iconUrl === 'string' && currentTeam.iconUrl
+                ? `${currentTeam.iconUrl.substring(0, 50)}...` : null
         });
         syncTeamToCloud(currentTeam);
     } else {

@@ -78,7 +78,7 @@ async function getEventTeamStats(event, options = {}) {
  * @returns {Promise<Object>} Map of playerId → stats
  */
 async function getTeamPlayerStats(team) {
-    if (!team) return {};
+    if (!team) return newStatsMap();
     const stats = newStatsMap();
     const seen = new Set();
 
@@ -120,7 +120,7 @@ async function getTeamPlayerStats(team) {
  * @returns {Promise<Object>} Map of playerId → stats
  */
 async function getEventPlayerStats(event, options = {}) {
-    if (!event) return {};
+    if (!event) return newStatsMap();
 
     const games = await loadEventGames(event);
     return getGamesPlayerStats(filterGames(games, options));

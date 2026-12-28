@@ -45,6 +45,19 @@ test('escapeHtml maps null and undefined to empty and turns other values into st
     assert.equal(escapeHtml({ toString: () => '<i>' }), '&lt;i&gt;');
 });
 
+test('escapeHtml gives empty text for a value that cannot be turned into a string', () => {
+    // What a synced document can hold where a name belongs: a record whose
+    // own "toString" is not a function, or one with no prototype at all.
+    // The screen that shows it must still be drawn.
+    assert.equal(escapeHtml(JSON.parse('{"toString": 1}')), '');
+    assert.equal(escapeHtml(JSON.parse('{"toString": null, "valueOf": null}')), '');
+    assert.equal(escapeHtml(Object.create(null)), '');
+    assert.equal(escapeHtml([JSON.parse('{"toString": 1}')]), '');
+    assert.equal(escapeHtml({ toString() { throw new Error('no'); } }), '');
+    // An ordinary record still reads as one, so a mistake stays visible.
+    assert.equal(escapeHtml({}), '[object Object]');
+});
+
 test('escapeHtml leaves ordinary names alone', () => {
     for (const name of ['Alice', 'Cyrus L', 'Zoë Müller', 'Ng', '#12 Bob', 'Riverside (U17)']) {
         assert.equal(escapeHtml(name), name);
@@ -170,11 +183,37 @@ test('no app module defines an escaper of its own', () => {
         `the scan should cover the app (found ${files.length} files)`);
 
     // A definition by name (function esc(…), const escapeAttr = s => …), or
-    // by what it does: replacing "<" with its entity, or reading back the
-    // innerHTML of an element whose textContent was just set.
+    // by what it does: replacing "<" with its entity (replace with any
+    // flags, replaceAll, split and join), or reading back the innerHTML of
+    // an element that was given the text (textContent, a text node).
+    //
+    // This catches the usual ways of writing an escaper. It is a check of
+    // names and shapes, so it cannot prove there is no other, and it says
+    // nothing about a value that was not escaped at all: the shown-as-typed
+    // browser tests (tests/scenarios/31-*.spec.ts) are what covers that.
     const byName = /\b(?:function\s+(esc\w*|htmlEscape\w*)\s*\(|(?:const|let|var)\s+(esc\w*|htmlEscape\w*)\s*=\s*(?:function\b|\(?[\w\s,={}]*\)?\s*=>))/;
-    const byBody = /replace\(\s*\/<\/g?\s*,\s*['"`]&lt;|replace\(\s*\/\[[^\]]*<[^\]]*\]\/g?\s*,/;
-    const byDom = /\.textContent\s*=[^;]*;\s*return\s+\w+\.innerHTML/;
+    const byBody = new RegExp([
+        String.raw`replace(?:All)?\(\s*\/<\/[a-z]*\s*,\s*['"\`]&lt;`,          // .replace(/</g, '&lt;')
+        String.raw`replace(?:All)?\(\s*['"\`]<['"\`]\s*,\s*['"\`]&lt;`,        // .replaceAll('<', '&lt;')
+        String.raw`replace(?:All)?\(\s*\/\[[^\]]*<[^\]]*\]\/[a-z]*\s*,`,        // .replace(/[&<>]/g, …)
+        String.raw`split\(\s*['"\`]<['"\`]\s*\)\s*\.join\(\s*['"\`]&lt;`,     // .split('<').join('&lt;')
+    ].join('|'));
+    const byDom = /\.textContent\s*=[^;]*;\s*return\s+\w+\.innerHTML|createTextNode\([^)]*\)[\s\S]{0,160}?\.innerHTML/;
+
+    // The patterns themselves, tried on the forms they are for.
+    for (const sample of [
+        'function escapeName(s) { return s; }',
+        'const escapeAttr = s => String(s)',
+        "s.replace(/</g, '&lt;')",
+        "s.replace(/</gi, '&lt;')",
+        "s.replaceAll('<', '&lt;')",
+        's.replace(/[&<>]/gi, c => MAP[c])',
+        "s.split('<').join('&lt;')",
+        'el.textContent = s; return el.innerHTML',
+        'div.appendChild(document.createTextNode(s)); return div.innerHTML',
+    ]) {
+        assert.ok(byName.test(sample) || byBody.test(sample) || byDom.test(sample), `not recognised: ${sample}`);
+    }
 
     const offenders = [];
     for (const file of files) {

@@ -18,6 +18,14 @@ html {
     font-size: 16px; /* Base font size */
 }
 
+/* A control in generated markup that is wired by name (data-app-action,
+   utils/actions.js) is clicked through one listener on the document. iOS
+   Safari passes a tap on an element that is not a button or a link up to the
+   document only if the element looks clickable; this is what makes it so. */
+[data-app-action] {
+    cursor: pointer;
+}
+
 body {
     font-family: 'Poppins', sans-serif;
     background-color: var(--surface-page);

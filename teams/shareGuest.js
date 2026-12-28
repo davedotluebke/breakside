@@ -34,6 +34,7 @@ import { hydrateGame } from '../store/models.js';
 import { gameStatus } from '../store/gameInfo.js';
 import { applyTheme, isDark } from '../utils/theme.js';
 import { setGuestStatsLevel } from '../utils/statsAudience.js';
+import { newIdTable } from '../utils/idTable.js';
 import { showScreen } from '../screens/navigation.js';
 import { showGameSummaryForShare, refreshGameSummaryForShare } from './gameSummary.js';
 import { renderShareEvent } from './shareEventScreen.js';
@@ -57,7 +58,9 @@ let pollingInterval = null;
 let gameOnBadge = null;    // the game the status badge describes (caps move with the clock)
 // Player id → display name (nickname preferred), from the roster snapshot
 // of the game on screen.
-let playerIdToName = {};
+// Keyed by a player id from the shared game: a table without a prototype
+// (utils/idTable.js), so an id is found only if the roster holds it.
+let playerIdToName = newIdTable();
 
 // Event mode (the hash opened an event). `games` holds the hydrated games
 // fetched so far, keyed by id; `stamps` the version each was fetched at.
@@ -494,7 +497,7 @@ function resolveEventName(id, name) {
 }
 
 function indexRosterNames(game) {
-    playerIdToName = {};
+    playerIdToName = newIdTable();
     ((game.rosterSnapshot && game.rosterSnapshot.players) || []).forEach(p => {
         playerIdToName[p.id] = p.nickname || p.name;
     });

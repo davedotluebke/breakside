@@ -13,7 +13,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-    buildGameLogText, classifyGameLogLine, renderGameLogHTML,
+    buildGameLogText, classifyGameLogLine, renderGameLogHTML, renderGameLogEntriesHTML,
 } from '../../utils/gameLogRenderer.js';
 import { Throw, Turnover, Other, Pull } from '../../store/models.js';
 
@@ -326,6 +326,20 @@ test('renderGameLogHTML wraps non-blank lines in classed divs and escapes HTML',
     assert.equal(html,
         '<div class="game-log-line game-log-header">Game Summary: Us vs. Them.</div>'
         + '<div class="game-log-line">A &lt;b&gt;bold&lt;/b&gt; &amp; risky play</div>');
+});
+
+test('renderGameLogEntriesHTML: the Log tab\'s lines are escaped too, and keep their entry index', () => {
+    // The in-game Log tab and the share-link replay draw from entries, not
+    // from text; a name in a line is shown as typed there as well.
+    const html = renderGameLogEntriesHTML([
+        { text: 'Game Summary: Us vs. Them.' },
+        { text: '   ' },
+        { text: 'Alice <i> throws to Bob & "Charlie" O\'Dana' },
+    ], 'Us');
+    assert.equal(html,
+        '<div class="game-log-line game-log-header" data-entry="0">Game Summary: Us vs. Them.</div>'
+        + '<div class="game-log-line" data-entry="2">'
+        + 'Alice &lt;i&gt; throws to Bob &amp; &quot;Charlie&quot; O&#39;Dana</div>');
 });
 
 // ── golden integration test: real model events, real scenario ───────────

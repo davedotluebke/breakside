@@ -18,24 +18,29 @@ import { matches, contactFields, playerFields, highlight, looksLikeAddress, join
 import { deliverySummary, recipientStatus, recipientWho } from './mailDelivery.js';
 // One escaper for text and for attribute values (utils/escapeHtml.js); the
 // two names say which position a value is going into.
-import { escapeHtml as esc, escapeAttr as escAttr } from '../utils/escapeHtml.js';
+import { escapeHtml as esc, escapeAttr as escAttr, safeNumber } from '../utils/escapeHtml.js';
+import { newIdTable, toIdTable } from '../utils/idTable.js';
 
-const KIND_LABELS = {
+// The label tables are looked up with a word from a server reply (a contact's
+// kind, a list's kind, the reason a message was held), so they are tables
+// without a prototype (utils/idTable.js): a word they do not hold has no
+// label, and the caller shows the word itself, as text.
+const KIND_LABELS = toIdTable({
     coach: 'Coach', guardian: 'Parent / guardian', player: 'Player', manager: 'Team manager', other: 'Other',
-};
-const LIST_LABELS = {
+});
+const LIST_LABELS = toIdTable({
     all: 'Everyone', parents: 'Parents', coaches: 'Coaches', staff: 'Staff', players: 'Players', player: 'Player addresses',
-};
-const LIST_BLURBS = {
+});
+const LIST_BLURBS = toIdTable({
     all: 'Delivers to everyone in the directory. Replies go to the coaches by default so one question does not become a reply-all storm.',
     parents: 'Parents/guardians, coaches and managers.',
     coaches: 'Coaches only. Anyone on the team may write to it — it is the "contact the coaches" address.',
     staff: 'Coaches and team managers.',
     players: 'Players and coaches (coaches are always copied). Off by default; turn on for older teams.',
     player: 'One address per player: the player (if they have an address), all of their guardians, and every coach.',
-};
+});
 const POSTER_KINDS = ['coach', 'manager', 'guardian', 'player', 'other'];
-const REASON_LABELS = {
+const REASON_LABELS = toIdTable({
     'unknown-sender': 'Sender not in the directory',
     'not-allowed-to-post': 'Sender may not post to this list',
     'not-on-event': 'Sender is not on this event\'s list',
@@ -53,7 +58,7 @@ const REASON_LABELS = {
     'auto-report': 'Automated report from a mail server',
     'auto-mailer-daemon': 'Automated mail from a mail server',
     'auto-null-sender': 'Automated mail (no sender address)',
-};
+});
 
 let state = null;          // last /mail payload
 let busy = false;
@@ -243,7 +248,7 @@ function renderAddresses() {
 }
 
 function renderQuarantine() {
-    const n = state.quarantineCount || 0;
+    const n = safeNumber(state.quarantineCount);
     return `
         <div class="settings-section" id="mailQuarantineSection">
             <h3>Held messages${n ? ` <span class="mail-badge">${n}</span>` : ''}</h3>
@@ -360,8 +365,21 @@ function updateLookup(immediate = false) {
     else lookupTimer = setTimeout(run, 250);
 }
 
+/** "1 player", "3 players": a count that is written as a number, and its noun. */
+function plural(count, noun) {
+    return `${count} ${noun}${count === 1 ? '' : 's'}`;
+}
+
 function ordinal(n) {
     return ['first', 'second', 'third', 'fourth', 'fifth'][n - 1] || `${n}th`;
+}
+
+/** Where an address stands among a contact's addresses; the counts are the server's. */
+function addressPosition(c) {
+    const count = safeNumber(c.addressCount);
+    return count > 1
+        ? `the ${ordinal(safeNumber(c.addressIndex))} of ${count} addresses on`
+        : 'the address of';
 }
 
 function renderLookup(r) {
@@ -374,10 +392,8 @@ function renderLookup(r) {
             ? `parent / guardian of ${esc(joinLabels(c.playerNames))}`
             : c.kind === 'player' ? `the player${c.playerNames.length ? ` ${esc(c.playerNames[0])}` : ''}`
             : c.derived ? 'coach, from the team\'s members'
-            : esc((KIND_LABELS[c.kind] || c.kind).toLowerCase());
-        const position = c.addressCount > 1
-            ? `the ${ordinal(c.addressIndex)} of ${c.addressCount} addresses on`
-            : 'the address of';
+            : esc(KIND_LABELS[c.kind] || c.kind).toLowerCase();
+        const position = addressPosition(c);
         const status = c.status !== 'active' ? ` <span class="mail-flag">${esc(c.status)}</span>`
             : !c.deliverable ? ' <span class="mail-flag">bounced</span>' : '';
         lines.push(`${addr} is ${position} ${who} (${role})${status}.`);
@@ -388,7 +404,7 @@ function renderLookup(r) {
             const role = c.kind === 'guardian' && c.playerNames.length
                 ? `parent / guardian of pickup player ${esc(joinLabels(c.playerNames))}`
                 : c.kind === 'player' ? 'pickup player' : esc(c.kind);
-            const position = c.addressCount > 1 ? `the ${ordinal(c.addressIndex)} of ${c.addressCount} addresses on` : 'the address of';
+            const position = addressPosition(c);
             const status = c.status !== 'active' ? ` <span class="mail-flag">${esc(c.status)}</span>`
                 : !c.deliverable ? ' <span class="mail-flag">bounced</span>' : '';
             lines.push(`${addr} is ${position} <strong>${esc(c.name)}</strong> (${role}) on the event list <strong>${esc(ev.name)}</strong> only${status}.`);
@@ -402,9 +418,10 @@ function renderLookup(r) {
         }
         return `<p>${lines.join('</p><p>')}</p>`;
     }
-    const postLabels = (r.mayPost || []).map(k => LIST_LABELS[k] || k);
+    // Every label in these two lists is markup-ready: a constant, or escaped.
+    const postLabels = (r.mayPost || []).map(k => LIST_LABELS[k] || esc(k));
     if (r.mayPostToPlayerAddresses) postLabels.push("any player's address");
-    const receiveLabels = (r.receives || []).map(k => LIST_LABELS[k] || k);
+    const receiveLabels = (r.receives || []).map(k => LIST_LABELS[k] || esc(k));
     const behind = r.playerAddresses || [];
     const aliasCount = (state?.roster || []).filter(p => p.alias).length;
     if (behind.length > 1 && behind.length >= aliasCount) receiveLabels.push("every player's address");   // a coach
@@ -625,7 +642,9 @@ function renderContactEditor(c) {
 function renderRoster() {
     const roster = state.roster || [];
     const players = (state.contacts || []).filter(c => c.kind === 'player');
-    const byPlayer = Object.fromEntries(players.map(c => [c.playerIds?.[0], c]));
+    // Keyed by player id: a table without a prototype (utils/idTable.js).
+    const byPlayer = newIdTable();
+    players.forEach(c => { byPlayer[c.playerIds?.[0]] = c; });
     const missing = roster.filter(p => !byPlayer[p.id]);
     const guardiansOf = p => (state.contacts || []).filter(g => g.kind === 'guardian' && (g.playerIds || []).includes(p.id)).map(g => g.name);
     const shown = roster.filter(p => matches(playerFields(p, byPlayer[p.id], guardiansOf(p)), peopleQuery));
@@ -842,7 +861,7 @@ function renderAddEvent() {
                 <label>Tournament event (optional — fills the list from its roster)
                     <select name="eventId">
                         <option value="">Not linked</option>
-                        ${tournaments.map(t => `<option value="${escAttr(t.id)}" data-name="${escAttr(t.name)}">${esc(t.name)}${t.status && t.status !== 'open' ? ` (${esc(t.status)})` : ''} — ${t.playerCount} player${t.playerCount === 1 ? '' : 's'}${t.pickupCount ? `, ${t.pickupCount} pickup${t.pickupCount === 1 ? '' : 's'}` : ''}</option>`).join('')}
+                        ${tournaments.map(t => `<option value="${escAttr(t.id)}" data-name="${escAttr(t.name)}">${esc(t.name)}${t.status && t.status !== 'open' ? ` (${esc(t.status)})` : ''} — ${plural(safeNumber(t.playerCount), 'player')}${safeNumber(t.pickupCount) ? `, ${plural(safeNumber(t.pickupCount), 'pickup')}` : ''}</option>`).join('')}
                     </select>
                 </label>` : ''}
                 <label>Name (for subject tags and "via" lines) <input type="text" name="name" class="url-input" maxlength="60" required placeholder="States 2026"></label>

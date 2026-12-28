@@ -23,13 +23,22 @@ const ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '
 /**
  * `value` as text that is safe in element content and in a quoted attribute.
  * null and undefined become ''; anything else is turned into a string first
- * (a number, or a value of an unexpected type from a synced document).
+ * (a number, or a value of an unexpected type from a synced document). A
+ * value that cannot be turned into a string at all (a record whose own
+ * `toString` is not a function) becomes '' too: one odd field must not stop
+ * the screen that shows it from being drawn.
  * @param {*} value
  * @returns {string}
  */
 export function escapeHtml(value) {
     if (value === null || value === undefined) return '';
-    return String(value).replace(/[&<>"']/g, ch => ENTITIES[ch]);
+    let text;
+    try {
+        text = String(value);
+    } catch (e) {
+        return '';
+    }
+    return text.replace(/[&<>"']/g, ch => ENTITIES[ch]);
 }
 
 /** escapeHtml, for an attribute value: `title="${escapeAttr(name)}"`. */

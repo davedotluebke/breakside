@@ -26,7 +26,7 @@ function buildSyncStatusHTML() {
     const statusIcon = isOnline ? '🌐' : '📴';
     const statusText = isOnline ? 'Online' : 'Offline';
     const pendingBadge = totalPending > 0
-        ? `<span class="pending-badge" data-app-action="show-pending-sync" style="cursor: pointer;">${totalPending} pending</span>`
+        ? `<span class="pending-badge" data-app-action="show-pending-sync">${totalPending} pending</span>`
         : '';
 
     // Check if user is authenticated
@@ -39,7 +39,7 @@ function buildSyncStatusHTML() {
         : '';
 
     return `
-        <div class="sync-status-info" data-app-action="show-connection-info" style="cursor: pointer;">
+        <div class="sync-status-info" data-app-action="show-connection-info">
             <span class="sync-status-icon">${statusIcon}</span>
             <span class="sync-status-text">${statusText}</span>
         </div>
@@ -162,7 +162,7 @@ async function confirmSignOutWithPending() {
         const btn = document.getElementById('signOutBtn');
         if (btn) {
             btn.disabled = true;
-            btn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Syncing ${pending}...`;
+            btn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Syncing ${safeNumber(pending)}...`;
         }
         try {
             await processSyncQueue();

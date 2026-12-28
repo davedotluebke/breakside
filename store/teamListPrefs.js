@@ -145,11 +145,18 @@ export function arrangeTeams(userTeams, prefs, recentActivity = () => 0) {
     const pinned = base.pinned.map(id => byId.get(id)).filter(Boolean);
     const pinnedIds = new Set(pinned.map(e => e.team.id));
 
+    // lastViewed is a plain object keyed by team id, and an id is whatever
+    // the server says it is: read only what was stored under it, so that an
+    // id spelled like a name every object has ("constructor") reads as never
+    // opened rather than as a function.
+    const viewedAt = id =>
+        (Object.prototype.hasOwnProperty.call(base.lastViewed, id) && base.lastViewed[id]) || 0;
+
     const others = entries
         .filter(e => !pinnedIds.has(e.team.id))
         .map(e => ({
             entry: e,
-            viewed: base.lastViewed[e.team.id] || 0,
+            viewed: viewedAt(e.team.id),
             activity: Number(recentActivity(e.team.id)) || 0,
             name: String(e.team.name || ''),
         }))

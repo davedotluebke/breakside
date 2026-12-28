@@ -573,7 +573,7 @@ function formatTeamStatsLine(t) {
  * @returns {Object} Map of playerId → stats
  */
 function getGamePlayerStats(game) {
-    if (!game) return {};
+    if (!game) return newStatsMap();
     const stats = newStatsMap();
     accumulateGameStats(game, stats);
     return stats;
