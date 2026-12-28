@@ -110,7 +110,18 @@ test.describe('shown as typed', () => {
     await startGame(page, 'offense');
     await selectAllPlayers(page);
     await startPoint(page);
-    // Let the post-start cloud-sync echo land, so nothing changes the log
+    // Let the post-start cloud-sync echo land before the first gesture.
+    await page.waitForTimeout(4_500);
+
+    // One play placed on the field. A game with a place in it is the usual
+    // game, and it is the one where the Log has a second writer: the replay
+    // view, which marks the line it is at and the lines after it.
+    await page.click('button[data-tab="field"]');
+    await expect(page.locator(`${FIELD} #fpField`)).toBeVisible({ timeout: 5_000 });
+    await page.locator(`${FIELD} .fp-chip`).filter({ hasText: 'Sam' }).click();
+    await tapField(page, 0.30, 0.40);
+    await expect(page.locator(`${FIELD} .fp-statusbar`)).toContainText('has the disc', { timeout: 5_000 });
+    // Let the sync that follows the gesture land, so nothing changes the log
     // behind the checks below.
     await page.waitForTimeout(4_500);
 
@@ -120,19 +131,67 @@ test.describe('shown as typed', () => {
     // The point's roster line lists the seven players, this one among them.
     await expect(lines.filter({ hasText: ODD_NAME })).not.toHaveCount(0);
     await expect(log.locator('b, i, u'), 'no element was made out of a name').toHaveCount(0);
+    // The replay view is there and has marked a line: what the element holds
+    // is no longer the markup that was written into it.
+    await expect(log.locator('[data-entry].rv-cur')).toHaveCount(1);
+    // A few lines are a whole log on this screen; give them a window too
+    // small to hold them, as a long game's log has.
+    await log.evaluate((el) => { el.style.flex = 'none'; el.style.height = '40px'; });
 
     // The app refreshes the log often (every sync, every panel update). With
     // nothing new to show it must leave the lines alone: rebuilding them
-    // would throw the coach's scroll position back to the bottom each time.
-    // A mark on the first line's element is gone if the lines were rebuilt.
+    // throws the coach's place in the log back to the bottom each time.
+    // So: read back to the top, as a coach does; a mark on the first line's
+    // element is gone if the lines were rebuilt, and the place is lost if
+    // the log was scrolled.
+    //
+    // Each look is made in one turn of the page's script (to the top, mark
+    // the line, refresh, look). The app has a clock of its own: a change of
+    // roles re-applies the open tab, which takes the Log to its foot, and
+    // that must not come between a refresh and the look at what it did.
     const lineCount = await lines.count();
-    await lines.first().evaluate(el => { (el as any).keptByTest = true; });
-    for (let i = 0; i < 3; i++) {
-      await page.evaluate(() => (window as any).updateGameLogEvents());
-    }
-    expect(await lines.first().evaluate(el => (el as any).keptByTest === true),
-      'the first line is the same element after three refreshes').toBe(true);
+    expect(await log.evaluate(el => el.scrollHeight > el.clientHeight + 40), 'the log is long enough to scroll').toBe(true);
+    const refreshes = await page.evaluate(() => {
+      const el = document.getElementById('gameLogEvents')!;
+      const firstLine = () => el.querySelector('[data-entry]') as any;
+      el.scrollTop = 0;
+      firstLine().keptByTest = true;
+      const seen: Array<{ kept: boolean, top: number }> = [];
+      for (let i = 0; i < 3; i++) {
+        (window as any).updateGameLogEvents();
+        seen.push({ kept: firstLine().keptByTest === true, top: el.scrollTop });
+      }
+      return seen;
+    });
+    expect(refreshes).toHaveLength(3);
+    refreshes.forEach((seen, i) => {
+      expect(seen.kept, `the first line is the same element after refresh ${i + 1}`).toBe(true);
+      expect(seen.top, `the log is where the coach left it after refresh ${i + 1}`).toBe(0);
+    });
     await expect(lines).toHaveCount(lineCount);
+    // The whole-screen redraw that a sync sets off is the same story.
+    const redraw = await page.evaluate(async () => {
+      const { currentGame } = await import('/utils/helpers.js');
+      const el = document.getElementById('gameLogEvents')!;
+      const firstLine = () => el.querySelector('[data-entry]') as any;
+      el.scrollTop = 0;
+      firstLine().keptByTest = true;
+      document.dispatchEvent(new CustomEvent('breakside:game-replaced', {
+        detail: { gameId: currentGame().id, reason: 'wake' },
+      }));
+      return { kept: firstLine().keptByTest === true, top: el.scrollTop };
+    });
+    expect(redraw.kept, 'the first line is the same element after a whole-screen refresh').toBe(true);
+    expect(redraw.top, 'and the log is where the coach left it').toBe(0);
+
+    // Lines that something else has rewritten are not taken for the app's
+    // own: the next refresh puts the log back.
+    await log.evaluate((el) => { el.innerHTML = '<div class="game-log-line">not the log</div>'; });
+    await page.evaluate(() => (window as any).updateGameLogEvents());
+    await expect(lines).toHaveCount(lineCount);
+    await expect(log).not.toContainText('not the log');
+    await log.evaluate((el) => { el.scrollTop = 0; });
+    await lines.first().evaluate(el => { (el as any).keptByTest = true; });
 
     // Something new does rebuild them, so the check above is not passing on
     // a log that never updates.

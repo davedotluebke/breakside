@@ -128,13 +128,15 @@ function updateGameLogTitleScore() {
     }
 }
 
-// What updateGameLogEvents() last wrote into the log, and what the element
-// held straight afterwards. The markup written and the markup read back are
-// not the same string (a quote in a name is written as an entity and read
-// back as the character), so "has the log changed?" compares like with like:
-// the new markup against the markup written last time, and the element's
-// present content against its content after that write.
-let lastLogWrite = { element: null, html: null, rendered: null };
+// What updateGameLogEvents() last wrote into the log: the element, the
+// markup, and the first and the last of the nodes that markup became. "Has
+// the log changed?" is asked of those and never of the element's innerHTML.
+// Markup read back is not the string that was written (a quote in a name is
+// written as an entity and read back as the character), and it does not stay
+// as it was either: the replay view marks the line it is at and the ones
+// after it, on the lines themselves.
+const NOTHING_WRITTEN = { element: null, html: null, first: null, last: null };
+let lastLogWrite = NOTHING_WRITTEN;
 
 /**
  * Update the Game Log panel event list
@@ -160,6 +162,7 @@ function updateGameLogEvents() {
                 <span>Game events will appear here</span>
             </div>
         `;
+        lastLogWrite = NOTHING_WRITTEN;
         return;
     }
     
@@ -169,13 +172,16 @@ function updateGameLogEvents() {
     wireLogUndoToHere(eventsEl);
 
     // Only update DOM and auto-scroll if content actually changed: the same
-    // lines as last time, in an element nothing has touched since.
+    // lines as last time, and the nodes they became still standing where
+    // they were put (nothing else has rewritten the element since).
     const unchanged = lastLogWrite.element === eventsEl
         && lastLogWrite.html === html
-        && eventsEl.innerHTML === lastLogWrite.rendered;
+        && lastLogWrite.first !== null
+        && eventsEl.firstChild === lastLogWrite.first
+        && eventsEl.lastChild === lastLogWrite.last;
     if (!unchanged) {
         eventsEl.innerHTML = html;
-        lastLogWrite = { element: eventsEl, html, rendered: eventsEl.innerHTML };
+        lastLogWrite = { element: eventsEl, html, first: eventsEl.firstChild, last: eventsEl.lastChild };
         // Auto-scroll to bottom only when new content arrives
         eventsEl.scrollTop = eventsEl.scrollHeight;
         ensureReplayView();
