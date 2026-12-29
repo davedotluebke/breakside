@@ -126,7 +126,9 @@
                         optionally a <strong>nickname</strong>, a <strong>jersey number</strong>, a
                         <strong>gender-matching preference</strong> (used for gender-ratio rules), a
                         position (handler/cutter/hybrid), and a default line (offense/defense). 
-                        That's the whole record.
+                        That's the whole record, apart from three things Breakside adds by itself:
+                        an internal ID (below), when the record was made and last changed, and which
+                        account added it.
                     </p>
                     <p>
                         It does <em>not</em> collect a date of birth, address, phone number, photo,
@@ -578,7 +580,9 @@
                         screen once the player is off the roster, so the app gives a coach no
                         way to change, pause or remove them: they stay, with any email address
                         entered for the player, until the team is erased, or the player is
-                        erased by someone who coaches this team.
+                        erased by someone who coaches this team. The app offers Erase only for
+                        a player who is on a roster; for a player who is on none any more,
+                        <a href="#contact">write to us</a>.
                     </p>
                 </div>
             </article>
@@ -617,8 +621,9 @@
                         </li>
                         <li>
                             <strong>Delivery records.</strong> Which addresses each relayed
-                            message went to, a coach's among them, and what became of it at each,
-                            is recorded too. A record of that kind is deleted once it is three to
+                            message went to, a coach's among them, for which of the team's lists,
+                            and what became of it at each, is recorded too. A record of that kind
+                            is deleted once it is three to
                             four months old, the next time a message goes out through the team's
                             lists; a team that sends nothing more keeps what it has.
                         </li>
@@ -686,8 +691,11 @@
                     </p>
                     <p>
                         All of this is done in the lists of the teams that the person erasing
-                        the player coaches. What another team's lists hold about the player
-                        stays as it is: see <a href="#deletion">Deleting things</a>.
+                        the player coaches, and the search of what people typed only in those
+                        of these teams whose own records hold the player's ID (in a roster, a
+                        game, a tournament's roster or the email lists, for instance). What
+                        another team's lists hold about the player stays as it is: see
+                        <a href="#deletion">Deleting things</a>.
                     </p>
                     <p>
                         So some traces of an erased player can stay behind, among them:
@@ -708,18 +716,21 @@
                             the player named in fewer words, or another way, in one of those
                             typed lines. A name or nickname that is a single word is left as it
                             is, because one word can be an ordinary word or somebody else's
-                            name; Breakside counts the lines that hold one and tells you. A
-                            first name on its own, or another spelling, is not found at all. A
-                            coach can change a contact's name and note in Email Lists. A subject
-                            in the activity log cannot be changed, and stays until the team is
+                            name; Breakside counts the places that hold one and tells you before
+                            you confirm. A first name on its own, or another spelling, is not
+                            found at all. A coach can change a contact's name in Email Lists; the
+                            app has no field for a contact's note, so for a note,
+                            <a href="#contact">write to us</a>. A subject or a sender's name in
+                            the activity log cannot be changed, and stays until the team is
                             erased;
                         </li>
                         <li>
-                            a message that is being held. Its text is not searched. One that was
+                            a message that is being held. Nothing in it is changed. One that was
                             sent to the player's list address, or came from the player's or that
                             parent's email addresses, is removed (above); any other stays until
-                            a coach deals with it or it is 14 days old, and Breakside tells you
-                            how many there are;
+                            a coach deals with it or it is 14 days old. Breakside tells you
+                            before you confirm how many there are and, if any do, how many of
+                            them spell out the player's name in the subject;
                         </li>
                         <li>
                             mail that arrives afterwards. A message sent to the erased player's
@@ -734,13 +745,16 @@
                     </ul>
                     <p>
                         <strong>Pickup players and their parents</strong> have no player record,
-                        so no erasure of a player reaches them. Their contacts stay until a
+                        and the app has no button that erases one. Their contacts stay until a
                         coach removes them or that tournament's or trip's list, or the team is
                         erased, and the log lines for their mail stay until the team is erased.
-                        The one exception is an email address that is also an erased player's,
-                        or that of a parent listed only for the erased player: what erasing
-                        that player removes (above) goes by the address, whichever list the
-                        mail was on.
+                        Erasing a player from the roster touches them in two ways only. Where
+                        an email address is also the erased player's, or that of a parent
+                        listed only for the erased player, what erasing that player removes
+                        (above) goes by the address, whichever list the mail was on. And the
+                        search of what people typed (above) takes in the contacts on these
+                        lists. To have a pickup player erased,
+                        <a href="#contact">write to us</a>.
                     </p>
                     <p>
                         <strong>Erasing the team</strong> deletes its contacts, its lists, its
@@ -805,7 +819,14 @@
                         </li>
                         <li>
                             <strong>Players, teams, and games</strong> are kept until someone erases
-                            them.
+                            them. Taking a player off a roster erases nothing: the record stays,
+                            and the team's file on the server keeps the player's internal ID,
+                            which is built from the name, in a list of the players its roster
+                            used to hold (the latest 500). The app does not show that list; the
+                            server uses it to let a coach of the team put such a player back on
+                            the roster. An ID leaves it when the player is put back, when the
+                            player is erased by someone who coaches the team, or when the team
+                            is erased.
                         </li>
                         <li>
                             <strong>Your account record</strong> (email, display name, memberships) is
@@ -815,7 +836,7 @@
                         <li>
                             <strong>Invite records</strong> are kept after an invite is revoked, so
                             there is a record of who joined a team as coach, and when. Erasing the 
-                            team deletes them.
+                            team deletes them, and so does deleting the account that made them.
                         </li>
                         <li>
                             <strong>Who currently holds a coaching role in a live game</strong> is
@@ -868,7 +889,10 @@
                         record</strong> — name, nickname, number, gender-matching, etc. — takes them 
                         off the roster and out of any saved lines, and then goes back through every 
                         game the team has already played, including the older snapshots of those games, 
-                        and replaces their name everywhere it appears.
+                        and replaces their name everywhere it appears. One case is left as it is:
+                        where a teammate who stays goes by the same name, a lineup or saved line
+                        that holds only the name keeps it, and a substitution note keeps a first
+                        name the two share, because there the name is the teammate's as much.
                     </p>
                     <p>
                         The games themselves survive, because other people's stats depend on them: the
@@ -899,7 +923,9 @@
                         Players who are also on another team keep their record there. Players who were
                         on <em>only</em> the deleted team would be left with no team at all, so Breakside
                         counts them and asks you what you'd like to do rather than quietly erasing
-                        people.
+                        people. If you keep them, their records stay on the server, on no team,
+                        and the app has no button that erases a player who is on no roster: to
+                        have one erased later, <a href="#contact">write to us</a>.
                     </p>
                 </div>
             </article>
@@ -917,10 +943,18 @@
                         Teams you share with other coaches carry on without you. If you are the
                         <strong>only</strong> coach of a team that other people are still on,
                         Breakside won't delete your account until you hand coaching to someone
-                        else &mdash; it tells you which teams those are. A team where you are the
-                        only member is erased along with the account, once you confirm, and so
-                        are its players who are on no other team's roster. Player records that
-                        you created and that are on no team's roster by then are erased as well.
+                        else &mdash; it tells you which teams those are. A team that you coach and
+                        where you are the only member is erased along with the account, once you
+                        confirm, and so are its players who are on no other team's roster. Player
+                        records that you created and that are on no team's roster by then are
+                        erased as well.
+                    </p>
+                    <p>
+                        Two more things about a team that carries on. Share links you made for
+                        it keep working until they expire or one of its coaches revokes them,
+                        while invite codes you made for it are deleted. And a game of that team
+                        can keep your display name, as the person who last marked a lineup as
+                        ready in it.
                     </p>
                     <p>
                         Where a team that carries on uses email lists, deleting your account does
@@ -954,13 +988,21 @@
                     </p>
                     <p>
                         A team can also name a player who is not on its roster: in a game the
-                        player took part in, on the roster for a tournament, or on its email
-                        lists. Where you do not coach that team, those records are its own and
+                        player took part in, on the roster for a tournament, on its email
+                        lists, or in the list the server keeps of players its roster used to
+                        hold. Where you do not coach that team, those records are its own and
                         stay as they are, whether you erase the player or the player is erased
-                        along with a team; Breakside tells you before you confirm if there are
-                        any. When you delete your account, the same goes for every team that
-                        carries on, one you coached included. To have a name taken out of such
-                        records, <a href="#contact">write to us</a>.
+                        along with a team. Breakside tells you before you confirm if there are
+                        any; where the player goes along with a team, it looks for them in
+                        games, tournament rosters and email lists only.
+                    </p>
+                    <p>
+                        When you delete your account, such records stay as well, for every team
+                        that carries on, one you coached included. Before you confirm, Breakside
+                        tells you about them only for the player records of yours that are on no
+                        roster, not for the players of a team that is erased with the account.
+                        To have a name taken out of such records,
+                        <a href="#contact">write to us</a>.
                     </p>
                 </div>
             </article>
@@ -994,18 +1036,24 @@
                         in each team the erasure reached, fingerprints of those teams, the
                         stand-in ID that took the player's place, when it was done, and which
                         account asked for it. For an erased team the note holds a fingerprint
-                        of the team's ID, when it was done, and which account asked. The note
-                        holds no name and cannot be read as a list of people, though someone
+                        of the team's ID, when it was done, and which account asked. No account
+                        is noted for an erasure that came with the deletion of an account, and
+                        an older note holds less: no fingerprints of teams and no account. The
+                        note holds no name and cannot be read as a list of people, though someone
                         who had the file and already had a name in mind could test whether
                         that name is in it. It does not expire. The account that asked is
                         taken out of it when that account is deleted.
                     </p>
                     <p>
                         Deleting an account leaves a mark as well: a one-way fingerprint of the
-                        account's ID, and nothing else about the account, so that a sign-in
-                        still open on some phone or computer is refused. The mark stops
-                        counting after eight days and is dropped the next time an account is
-                        deleted.
+                        account's ID with the date it stops counting, and nothing else about the
+                        account, so that a sign-in still open on some phone or computer is
+                        refused. The mark stops counting after eight days and is taken out of
+                        the file the next time an account is deleted after that. While a
+                        deletion is under way the server also keeps the account's ID itself in
+                        a file, with the time it began, normally for a few seconds; if the
+                        deletion fails part-way, the ID stays there until the deletion is
+                        finished.
                     </p>
                 </div>
             </article>
@@ -1044,6 +1092,10 @@
                             or the coach can't be reached;
                         </li>
                         <li>the data is on a team you aren't a coach of;</li>
+                        <li>
+                            the player is on teams with different coaches, was taken off a
+                            roster without being erased, or is a pickup player;
+                        </li>
                         <li>
                             something still looks wrong after an erasure — a name showing up somewhere
                             you didn't expect.
@@ -1098,8 +1150,9 @@
                     <p>
                         <strong>If you're a parent</strong> and you'd rather your child's name not be
                         in Breakside, ask their coach: they can erase the player themselves, which
-                        takes the name off the roster and out of the games already recorded. If that
-                        isn't possible — the season is over, the coach has moved on —
+                        takes the name off the roster and out of the games that coach's teams have
+                        recorded. If that isn't possible — the season is over, the coach has moved
+                        on, or your child is on teams with different coaches —
                         <a href="#contact">contact us</a> directly and we'll take the name out. You
                         don't need an account either way.
                     </p>
