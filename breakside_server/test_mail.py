@@ -1970,6 +1970,22 @@ class TestANoticeAboutMailNotSentHere:
         _poller().handle_body(ses_bounce(row["providerId"], "mom@x.test"))     # the coaches' list does not reach mom
         assert mail_files(configured) == before
 
+    def test_a_send_does_not_count_for_an_address_only_another_send_went_to(self, configured):
+        """Two sends of one team: the parents' list reached mom, the
+        coaches' list did not. A notice that names the second send and mom
+        is about mail she was not sent."""
+        from mail import relay
+        from storage import mail_storage as ms
+        _relay_to_parents(configured)
+        addr = f"coaches-cudo@{DOMAIN}"
+        relay.process_inbound(raw_mail("coach@x.test", addr), envelope_recipients=[addr])
+        row = ms.read_mail_log(configured["team_id"], 1)[0]
+        assert row["action"] == "relayed" and row["list"] == "coaches-cudo"
+        before = mail_files(configured)
+        for notice in (ses_bounce, ses_soft_bounce, ses_complaint):
+            _poller().handle_body(notice(row["providerId"], "mom@x.test"))
+        assert mail_files(configured) == before
+
     def test_a_notice_that_names_two_addresses_is_judged_address_by_address(self, configured):
         from storage import mail_storage as ms
         tid = configured["team_id"]
@@ -2125,7 +2141,8 @@ class TestWhichOfTheServersOwnMailCanLeaveAMark:
         assert result.action == "relay" and with_base["outbox"].sent()[-1]["recipients"] == ["owner@x.test"]
         assert result.message_id == with_base["outbox"].sent()[-1]["name"]
         before = mail_files(with_base)
-        for body in (ses_bounce(result.message_id, "owner@x.test"), ses_complaint(result.message_id, "owner@x.test")):
+        for body in (ses_bounce(result.message_id, "owner@x.test"), ses_soft_bounce(result.message_id, "owner@x.test"),
+                     ses_complaint(result.message_id, "owner@x.test")):
             _poller().handle_body(body)
         assert mail_files(with_base) == before
 
@@ -2142,7 +2159,8 @@ class TestWhichOfTheServersOwnMailCanLeaveAMark:
         sent = with_base["outbox"].sent()[-1]
         assert sent["recipients"] == ["owner@x.test"] and sent["name"] == pid
         before = mail_files(with_base)
-        for body in (ses_bounce(pid, "owner@x.test"), ses_complaint(pid, "owner@x.test")):
+        for body in (ses_bounce(pid, "owner@x.test"), ses_soft_bounce(pid, "owner@x.test"),
+                     ses_complaint(pid, "owner@x.test")):
             _poller().handle_body(body)
         assert mail_files(with_base) == before
 

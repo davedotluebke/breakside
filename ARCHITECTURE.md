@@ -1441,9 +1441,17 @@ provider's calls for it have returned, and the poller that relays a message
 is the one loop that reads the notices, so a notice does not get ahead of
 the record of its own send. A held message that a coach releases is sent
 from a request instead, and there a notice could come first while a list
-of more than 50 addresses is still going out in later calls. In each of
-these cases an address that really fails is marked by the next list
-message sent to it. For a send that counts,
+of more than 50 addresses is still going out in later calls. A list that
+large goes out in several provider calls, and when a later call fails
+nothing of that attempt is written down, so a notice about one of the calls
+that did succeed finds no send; the queue hands the message over again, and
+that attempt, which sends to everyone once more, is recorded. And when the
+team that sent a message is erased, its records go with it, so a notice
+that arrives afterwards marks nobody in another team that keeps the same
+address. In each of these cases an address that really fails is marked by
+the next list message sent to it. A complaint is different: the next
+message does not bring it again, so a complaint that finds no send on
+record is not recorded at all. For a send that counts,
 `record_mail_bounce` stamps `bounces[address] = {at, kind, detail}` on every
 contact carrying the address, in every team, keeping only the latest event
 per address, and appends a `bounce` / `complaint` log row. A hard bounce or
