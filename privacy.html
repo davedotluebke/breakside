@@ -880,15 +880,18 @@
                         </li>
                         <li>
                             <strong>The server's own log.</strong> The server notes each request it
-                            receives: when it came, the IP address it came from, the browser, and
-                            the address that was asked for, which can contain the internal ID of a
-                            team, a player or a game (IDs are built from names), an invite code or
-                            a share link's code. It also notes what it does as it works, such as a
-                            line for each message to a team's email list, with the list's address
-                            and the sender's address shortened to its first two letters and its
+                            receives: when it came, the IP address it came from, the browser, the
+                            page the request came from where the browser names one, and the web
+                            address that was asked for. That address can contain the internal ID
+                            of a team, a player, a game or an event (IDs are built from names), an
+                            invite code or a share link's code, and, when a coach looks up an
+                            email address in a team's email lists, that email address in full. The
+                            server also notes what it does as it works, such as a line for a
+                            message relayed to a team's email list, with the list's address and
+                            the sender's address shortened to its first letter or two and its
                             domain. Nothing in this log is kept longer than 30 days. An erasure
-                            does not reach it, so the internal ID of an erased player can stand
-                            there until then.
+                            does not reach it, so the internal ID of an erased player, or an email
+                            address that was looked up, can stand there for up to 30 days.
                         </li>
                         <li>
                             <strong>What is remembered of a deletion.</strong> A note of each
