@@ -23,6 +23,7 @@ from ._shared import update_user as update_user_storage
 # Policy for the two deletion routes below. Kept out of the router so the
 # ordering rules and the sole-coach decision are testable without HTTP.
 account_deletion = import_server_module("account_deletion")
+document_checks = import_server_module("document_checks")
 
 router = APIRouter()
 
@@ -35,11 +36,14 @@ async def get_current_user_info(user: dict = Depends(get_current_user)):
     This endpoint validates the JWT and returns user information.
     It also syncs the user to our local storage if they don't exist yet.
     """
-    # Sync user to our local storage (creates if doesn't exist)
+    # Sync user to our local storage (creates if doesn't exist). The name is
+    # what the user typed at the sign-in service, in whatever form it comes;
+    # storage makes a display name of it or falls back to the email address.
+    metadata = user.get("user_metadata")
     local_user = create_or_update_user(
         user_id=user["id"],
         email=user["email"],
-        display_name=user.get("user_metadata", {}).get("full_name")
+        display_name=metadata.get("full_name") if isinstance(metadata, dict) else None
     )
 
     # Get their team memberships
@@ -74,6 +78,15 @@ async def update_current_user(
             status_code=400,
             detail=f"No valid fields to update. Allowed: {allowed_fields}"
         )
+
+    # A display name is one line of text. Anything else is refused; text is
+    # cleaned of control characters and cut to the length limit.
+    if not isinstance(filtered_updates["displayName"], str):
+        raise HTTPException(status_code=400, detail="displayName must be text")
+    display_name = document_checks.clean_display_name(filtered_updates["displayName"])
+    if display_name is None:
+        raise HTTPException(status_code=400, detail="displayName must not be empty")
+    filtered_updates["displayName"] = display_name
 
     updated_user = update_user_storage(user["id"], filtered_updates)
     if not updated_user:

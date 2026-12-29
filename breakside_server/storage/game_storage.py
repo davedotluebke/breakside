@@ -15,7 +15,7 @@ from . import tombstones
 from ._config import config
 from .file_utils import atomic_write_json
 from .game_conflict import play_token, resolve_divergence
-from .index_storage import remove_game_from_index, update_index_for_game
+from .index_storage import is_valid_id, remove_game_from_index, update_index_for_game
 
 logger = logging.getLogger(__name__)
 
@@ -47,15 +47,18 @@ def _safe_game_dir(game_id: str) -> Path:
     """Resolve a game's directory and confirm it stays under GAMES_DIR.
 
     Defense-in-depth against path traversal: the API layer validates IDs
-    against ``^[A-Za-z0-9_-]+$``, but this storage helper independently
-    rejects any ``game_id`` (or ``timestamp``) that would escape GAMES_DIR,
-    so a missed validation upstream still can't read/write outside the games
-    tree. Raises FileNotFoundError on escape (treated as "not found").
+    (``validation.is_valid_id``), but this storage helper independently
+    rejects any ``game_id`` that is not an ID or would escape GAMES_DIR, so
+    a missed validation upstream still can't read/write outside the games
+    tree, or make a folder there under a name no game can have. Raises
+    FileNotFoundError (treated as "not found").
     """
+    if not is_valid_id(game_id):
+        raise FileNotFoundError("Invalid game id")
     base = GAMES_DIR.resolve()
     candidate = (base / game_id).resolve()
     if base != candidate and base not in candidate.parents:
-        raise FileNotFoundError(f"Invalid game id: {game_id!r}")
+        raise FileNotFoundError("Invalid game id")
     return candidate
 
 # odOnDeckLine is the side-agnostic "On Deck" line (point-after-next); it

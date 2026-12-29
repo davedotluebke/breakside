@@ -29,6 +29,7 @@ from ._shared import (
     get_user_team_membership,
     get_user_team_role,
     get_user_teams,
+    import_server_module,
     is_admin,
     is_team_erased,
     is_valid_id,
@@ -53,6 +54,9 @@ from ._shared import (
     write_gate,
 )
 from .games import _enrich_game_with_activity
+
+# The shape of a team document (document_checks.py).
+document_checks = import_server_module("document_checks")
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +161,34 @@ async def remove_team_member(
 # =============================================================================
 # Team endpoints
 # =============================================================================
+
+def _name_order(record: Dict[str, Any]) -> str:
+    """Sort key: a record's name in lower case, empty when it has none."""
+    name = record.get("name")
+    return name.lower() if isinstance(name, str) else ""
+
+
+def _checked_team(team_data: Dict[str, Any], team_id: Any) -> list:
+    """Settle the shape of an inbound team document, in place, or refuse the
+    request (``document_checks.check_team``). ``team_id`` is the team it is
+    written to, if there is one already. Returns the notes of what was cut
+    or left out, for ``_log_repairs`` once the team is written."""
+    stored = None
+    if isinstance(team_id, str) and team_id and team_exists(team_id):
+        try:
+            stored = get_team(team_id)
+        except (OSError, ValueError):
+            stored = None
+    try:
+        return document_checks.check_team(team_data, stored=stored)
+    except document_checks.Refused as refused:
+        raise HTTPException(status_code=400, detail=refused.detail)
+
+
+def _log_repairs(team_id: str, repairs: list) -> None:
+    if repairs:
+        logger.warning("Team %s was stored with repairs: %s", team_id, "; ".join(repairs))
+
 
 def _checked_roster(team_data: Dict[str, Any]) -> None:
     """Make the roster of an inbound team document a list of player IDs, in
@@ -272,12 +304,14 @@ async def create_team(
     """
     if "name" not in team_data:
         raise HTTPException(status_code=400, detail="Team name is required")
-    _checked_roster(team_data)
 
     # Check if client provided an ID (offline creation)
     provided_id = team_data.get('id')
     if provided_id:
         validate_id(provided_id, "team id")
+
+    repairs = _checked_team(team_data, provided_id)
+    _checked_roster(team_data)
 
     # Erasure guards, both for the same reason: the offline sync queue re-POSTs
     # whole entities, so a stale device would otherwise undo an erasure here.
@@ -326,11 +360,13 @@ async def create_team(
                 admitted = _admit_roster(user, provided_id, team_data)
                 update_team(provided_id, team_data)
                 _roster_written(provided_id, team_data, admitted)
+                _log_repairs(provided_id, repairs)
                 return _team_answer("updated", provided_id, admitted)
 
             # Create new team
             admitted = _admit_roster(user, None, team_data)
             team_id = save_team(team_data, provided_id)
+            _log_repairs(team_id, repairs)
 
             # Make the creator a Coach
             try:
@@ -359,17 +395,24 @@ async def list_teams_endpoint(user: Optional[dict] = Depends(get_optional_user))
     if not user:
         return {"teams": [], "count": 0}
 
-    all_teams = list_teams()
-
     # Admin sees all
     if is_admin(user["id"]):
+        all_teams = list_teams()
         return {"teams": all_teams, "count": len(all_teams)}
 
-    # Filter to accessible teams
-    accessible_team_ids = set(get_user_teams(user["id"]))
-    filtered = [t for t in all_teams if t.get("id") in accessible_team_ids]
+    # Everyone else: the teams they belong to, and only those files are
+    # opened (none at all for someone who is on no team).
+    teams = []
+    for team_id in dict.fromkeys(get_user_teams(user["id"])):
+        try:
+            team = get_team(team_id)
+        except (OSError, ValueError):
+            continue  # a membership of a team that is gone, or a file that does not read
+        if isinstance(team, dict):
+            teams.append(team)
+    teams.sort(key=_name_order)
 
-    return {"teams": filtered, "count": len(filtered)}
+    return {"teams": teams, "count": len(teams)}
 
 
 @router.get("/api/teams/{team_id}")
@@ -399,6 +442,7 @@ async def update_team_endpoint(
     if not team_exists(team_id):
         raise HTTPException(status_code=404, detail=f"Team {team_id} not found")
 
+    repairs = _checked_team(team_data, team_id)
     _checked_roster(team_data)
     strip_erased_from_team(team_data, team_id)
     try:
@@ -409,6 +453,7 @@ async def update_team_endpoint(
             admitted = _admit_roster(user, team_id, team_data)
             update_team(team_id, team_data)
             _roster_written(team_id, team_data, admitted)
+            _log_repairs(team_id, repairs)
             return _team_answer("updated", team_id, admitted)
     except TeamClosed as closed:
         raise team_closed_error(closed)

@@ -516,3 +516,434 @@ class TestTheIndex:
         from storage import index_storage
         index_storage.rebuild_index()
         assert "\n" not in index_storage.INDEX_FILE.read_text()
+
+
+# =============================================================================
+# Teams
+# =============================================================================
+
+PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+BAD_IDS = ["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty",
+           "_index", "_x", "a" * 300, "a b", "../x", ["Team-X-1a2b"], {"id": "x"}, 7, True]
+
+
+def stored_team(team_id):
+    from storage import team_storage
+    return team_storage.get_team(team_id)
+
+
+def write_record(folder, record_id, document):
+    """Put ``document`` where a team, player, event or user record is kept,
+    without asking the API."""
+    from storage import team_storage
+    path = team_storage.TEAMS_DIR.parent / folder / f"{record_id}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(document if isinstance(document, str) else json.dumps(document))
+
+
+class TestTeams:
+    @pytest.mark.parametrize("change", [
+        {"name": 7}, {"name": ["Team C"]}, {"name": {"en": "Team C"}}, {"name": None},
+        {"name": ""}, {"name": "  \n"},
+        {"teamSymbol": 7}, {"teamSymbol": ["TMC"]}, {"teamSymbol": {"s": 1}},
+    ], ids=lambda value: None)
+    def test_a_new_team_with_a_wrong_type_or_no_name_is_a_400(self, client, world, change):
+        from storage import team_storage
+        act_as(COACH_A)
+        before = len(team_storage.list_teams())
+        response = client.post("/api/teams", json={"name": "Team C", "playerIds": [], **change})
+        assert response.status_code == 400, response.text
+        assert len(team_storage.list_teams()) == before
+
+    @pytest.mark.parametrize("bad_id", BAD_IDS, ids=lambda value: None)
+    def test_what_is_not_an_id_cannot_become_a_teams_id(self, client, world, bad_id):
+        from storage import team_storage
+        act_as(COACH_A)
+        before = len(team_storage.list_teams())
+        response = client.post("/api/teams", json={"id": bad_id, "name": "Team C", "playerIds": []})
+        assert response.status_code == 400, response.text
+        assert len(team_storage.list_teams()) == before
+
+    def test_long_text_is_cut_and_the_team_is_saved(self, client, world, caplog):
+        act_as(COACH_A)
+        with caplog.at_level("WARNING"):
+            response = client.post("/api/teams", json={
+                "id": "Team-C-cccc", "name": "  " + "C" * 250,
+                "teamSymbol": "ABCDEFGHIJKLMNOP", "playerIds": []})
+        assert response.status_code == 200, response.text
+        team = response.json()["team"]
+        assert team["name"] == "C" * config.MAX_NAME_CHARS
+        assert team["teamSymbol"] == "ABCDEFGH"
+        assert stored_team(response.json()["team_id"])["name"] == "C" * config.MAX_NAME_CHARS
+        notes = [r.getMessage() for r in caplog.records if "stored with repairs" in r.getMessage()]
+        assert len(notes) == 1 and "name cut from 250 to 100" in notes[0] and "CCCC" not in notes[0]
+
+    @pytest.mark.parametrize("icon,kept", [
+        (PNG, True), (None, True), ("", False),
+        ("https://example.com/logo.png", False), ("javascript:alert(1)", False),
+        ("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=", False), (["x"], False), (7, False),
+    ], ids=lambda value: None)
+    def test_an_icon_is_an_inline_image_or_nothing_and_the_team_is_saved_either_way(
+            self, client, world, icon, kept):
+        act_as(COACH_A)
+        response = client.put(f"/api/teams/{TEAM_A}", json={
+            "name": "Team A", "playerIds": [], "lines": [], "iconUrl": icon})
+        assert response.status_code == 200, response.text
+        assert stored_team(TEAM_A)["iconUrl"] == (icon if kept else None)
+        assert stored_team(TEAM_A)["name"] == "Team A"
+
+    @pytest.mark.parametrize("method,body", [
+        ("put", {"playerIds": []}),
+        ("put", {"name": None, "playerIds": []}), ("post", {"name": None, "playerIds": []}),
+        ("put", {"name": "", "playerIds": []}), ("post", {"name": "", "playerIds": []}),
+        ("put", {"name": " \t ", "playerIds": []}), ("post", {"name": " \t ", "playerIds": []}),
+    ], ids=lambda value: None)
+    def test_an_edit_without_a_name_keeps_the_name_the_team_has(self, client, world, body, method):
+        act_as(COACH_A)
+        edit = {**body, "lines": [{"name": "O", "players": []}]}
+        if method == "put":
+            response = client.put(f"/api/teams/{TEAM_A}", json=edit)
+        else:
+            response = client.post("/api/teams", json={**edit, "id": TEAM_A})
+        assert response.status_code == 200, response.text
+        team = stored_team(TEAM_A)
+        assert team["name"] == "Team A"
+        assert team["lines"] == [{"name": "O", "players": []}]
+
+    @pytest.mark.parametrize("change", [{"name": 7}, {"name": ["x"]}, {"teamSymbol": {"a": 1}}],
+                             ids=lambda value: None)
+    def test_an_edit_with_a_wrong_type_is_a_400_and_the_team_stays(self, client, world, change):
+        act_as(COACH_A)
+        before = stored_team(TEAM_A)
+        response = client.put(f"/api/teams/{TEAM_A}", json={"name": "Team A", "playerIds": [], **change})
+        assert response.status_code == 400, response.text
+        assert stored_team(TEAM_A) == before
+
+    def test_a_team_nested_too_deeply_is_a_400(self, client, world):
+        act_as(COACH_A)
+        response = client.put(f"/api/teams/{TEAM_A}", json={
+            "name": "Team A", "playerIds": [], "lines": nested(config.MAX_JSON_DEPTH)})
+        assert response.status_code == 400 and "nested too deeply" in response.json()["detail"]
+
+    def test_inherited_keys_do_not_reach_the_stored_team(self, client, world):
+        act_as(COACH_A)
+        response = client.put(f"/api/teams/{TEAM_A}", json={
+            "name": "Team A", "playerIds": [], "__proto__": {"isAdmin": True},
+            "lines": [{"name": "O", "players": [], "constructor": {"x": 1}}]})
+        assert response.status_code == 200, response.text
+        text = json.dumps(stored_team(TEAM_A))
+        assert "__proto__" not in text and "constructor" not in text
+
+
+ODD_RECORDS = {
+    "the name is a number": {"id": "Odd-0000", "name": 7, "playerIds": []},
+    "the name is an object": {"id": "Odd-0000", "name": {"a": 1}, "playerIds": []},
+    "the name is null": {"id": "Odd-0000", "name": None, "playerIds": []},
+    "no name": {"id": "Odd-0000", "playerIds": []},
+    "a list": [1, 2],
+    "a number": 7,
+    "not JSON": "{\"id\": \"Odd-0000\", ",
+}
+
+
+class TestTheListOfTeams:
+    def _listed(self, client):
+        response = client.get("/api/teams")
+        assert response.status_code == 200, response.text
+        return [t.get("id") for t in response.json()["teams"]]
+
+    @pytest.mark.parametrize("name", sorted(ODD_RECORDS))
+    def test_one_odd_file_does_not_break_the_list(self, client, world, name):
+        from storage import membership_storage
+        write_record("teams", "Odd-0000", ODD_RECORDS[name])
+        membership_storage.create_membership("Odd-0000", COACH_A["id"], "coach")
+
+        act_as(COACH_A)
+        assert TEAM_A in self._listed(client) and TEAM_B not in self._listed(client)
+        act_as(COACH_B)
+        assert self._listed(client) == [TEAM_B]
+        act_as(ADMIN)
+        assert {TEAM_A, TEAM_B} <= set(self._listed(client))
+
+    def test_someone_on_no_team_gets_an_empty_list_and_no_file_is_opened(self, client, world, monkeypatch):
+        from routers import teams as teams_router
+
+        def must_not_run(*args, **kwargs):
+            raise AssertionError("a team file was opened")
+
+        monkeypatch.setattr(teams_router, "list_teams", must_not_run)
+        monkeypatch.setattr(teams_router, "get_team", must_not_run)
+        act_as(NOBODY)
+        assert client.get("/api/teams").json() == {"teams": [], "count": 0}
+
+    def test_a_member_gets_their_teams_sorted_by_name_and_only_those_are_opened(
+            self, client, world, monkeypatch):
+        from routers import teams as teams_router
+        from storage import membership_storage, team_storage
+        team_storage.save_team({"name": "alpha squad", "playerIds": []}, "Team-C-cccc")
+        membership_storage.create_membership("Team-C-cccc", COACH_A["id"], "viewer")
+
+        opened = []
+        real_get = teams_router.get_team
+        monkeypatch.setattr(teams_router, "get_team", lambda team_id: opened.append(team_id) or real_get(team_id))
+        monkeypatch.setattr(teams_router, "list_teams", lambda: (_ for _ in ()).throw(AssertionError("every team was read")))
+
+        act_as(COACH_A)
+        response = client.get("/api/teams")
+        assert [t["name"] for t in response.json()["teams"]] == ["alpha squad", "Team A"]
+        assert sorted(opened) == ["Team-A-aaaa", "Team-C-cccc"]
+        assert response.json()["count"] == 2
+
+
+# =============================================================================
+# Players
+# =============================================================================
+
+class TestPlayers:
+    def _create(self, client, **fields):
+        return client.post("/api/players", json={"name": "Nora", "teamId": TEAM_A, **fields})
+
+    @pytest.mark.parametrize("change", [
+        {"name": 7}, {"name": ["Nora"]}, {"name": {"first": "Nora"}}, {"name": None}, {"name": " "},
+        {"nickname": 7}, {"nickname": ["N"]}, {"number": ["7"]}, {"number": {"n": 7}}, {"number": True},
+    ], ids=lambda value: None)
+    def test_a_new_player_with_a_wrong_type_or_no_name_is_a_400(self, client, world, change):
+        from storage import player_storage
+        act_as(COACH_A)
+        response = self._create(client, **change)
+        assert response.status_code == 400, response.text
+        assert player_storage.list_players() == []
+
+    @pytest.mark.parametrize("bad_id", BAD_IDS, ids=lambda value: None)
+    def test_what_is_not_an_id_cannot_become_a_players_id(self, client, world, bad_id):
+        from storage import player_storage
+        act_as(COACH_A)
+        response = self._create(client, id=bad_id)
+        assert response.status_code == 400, response.text
+        assert player_storage.list_players() == []
+
+    def test_a_player_as_the_app_sends_one_is_stored_as_sent(self, client, world):
+        act_as(COACH_A)
+        sent = {"id": "Nora-1a2b", "name": "Nora", "nickname": "", "gender": "FMP", "number": "14",
+                "position": "cutter", "defaultLine": "O"}
+        response = self._create(client, **sent)
+        assert response.status_code == 200, response.text
+        player = response.json()["player"]
+        for key, value in sent.items():
+            assert player[key] == value
+
+    def test_long_text_is_cut_and_an_unknown_gender_is_left_out(self, client, world, caplog):
+        act_as(COACH_A)
+        with caplog.at_level("WARNING"):
+            response = self._create(client, id="Nora-1a2b", name="N" * 300, nickname="K" * 150,
+                                    number="1234567890123", gender="unsure")
+        assert response.status_code == 200, response.text
+        player = response.json()["player"]
+        assert player["name"] == "N" * 100 and player["nickname"] == "K" * 100
+        assert player["number"] == "12345678" and "gender" not in player
+        notes = [r.getMessage() for r in caplog.records if "stored with repairs" in r.getMessage()]
+        assert len(notes) == 1 and "Nora-1a2b" in notes[0] and "NNNN" not in notes[0]
+
+    def test_an_edit_without_a_name_keeps_the_name_the_player_has(self, client, world):
+        act_as(COACH_A)
+        assert self._create(client, id="Nora-1a2b", number="14").status_code == 200
+        response = client.put("/api/players/Nora-1a2b", json={"name": "", "number": "15"})
+        assert response.status_code == 200, response.text
+        assert response.json()["player"]["name"] == "Nora"
+        assert response.json()["player"]["number"] == "15"
+
+    @pytest.mark.parametrize("change", [{"name": 7}, {"nickname": {"a": 1}}, {"number": [1]}],
+                             ids=lambda value: None)
+    def test_an_edit_with_a_wrong_type_is_a_400_and_the_player_stays(self, client, world, change):
+        from storage import player_storage
+        act_as(COACH_A)
+        assert self._create(client, id="Nora-1a2b", number="14").status_code == 200
+        before = player_storage.get_player("Nora-1a2b")
+        for send in (lambda body: client.put("/api/players/Nora-1a2b", json=body),
+                     lambda body: client.post("/api/players", json={**body, "id": "Nora-1a2b"})):
+            assert send({"name": "Nora", **change}).status_code == 400
+            assert player_storage.get_player("Nora-1a2b") == before
+
+    @pytest.mark.parametrize("name", sorted(ODD_RECORDS))
+    def test_one_odd_file_does_not_break_the_list_of_players(self, client, world, name):
+        from storage import team_storage
+        act_as(COACH_A)
+        assert self._create(client, id="Nora-1a2b").status_code == 200
+        write_record("players", "Odd-0000", ODD_RECORDS[name])
+        team = team_storage.get_team(TEAM_A)
+        team["playerIds"] = ["Nora-1a2b", "Odd-0000", "_index", "no such player"]
+        team_storage.update_team(TEAM_A, team)
+
+        for user in (COACH_A, ADMIN):
+            act_as(user)
+            response = client.get("/api/players")
+            assert response.status_code == 200, response.text
+            assert "Nora-1a2b" in [p.get("id") for p in response.json()["players"]]
+        act_as(COACH_A)
+        assert client.get(f"/api/teams/{TEAM_A}/players").status_code == 200
+
+    @pytest.mark.parametrize("player_id", ["a" * 300, "_index", "__proto__", "constructor"])
+    @pytest.mark.parametrize("call", [
+        lambda c, p: c.get(f"/api/players/{p}"),
+        lambda c, p: c.put(f"/api/players/{p}", json={"name": "Nora"}),
+        lambda c, p: c.delete(f"/api/players/{p}"),
+        lambda c, p: c.get(f"/api/players/{p}/erase-preview"),
+        lambda c, p: c.post(f"/api/players/{p}/erase"),
+    ], ids=["get", "put", "delete", "erase-preview", "erase"])
+    def test_a_player_route_given_what_is_not_an_id_answers_400(self, client, world, player_id, call):
+        for user in (COACH_A, ADMIN):
+            act_as(user)
+            assert call(client, player_id).status_code == 400
+
+
+# =============================================================================
+# Events
+# =============================================================================
+
+class TestEvents:
+    def _create(self, client, **fields):
+        return client.post("/api/events", json={"name": "Winter Cup", "teamId": TEAM_A, **fields})
+
+    @pytest.mark.parametrize("change", [
+        {"name": {"toString": "x"}}, {"name": 7}, {"name": ["Winter Cup"]}, {"name": None}, {"name": " "},
+        {"phases": "Pool"}, {"phases": 3}, {"phases": {"0": "Pool"}}, {"phases": ["Pool", 7]},
+        {"teamId": ["Team-A-aaaa"]}, {"teamId": {"a": 1}}, {"teamId": "constructor"},
+    ], ids=lambda value: None)
+    def test_a_new_event_with_a_wrong_type_or_no_name_is_a_400(self, client, world, change):
+        from storage import event_storage
+        act_as(COACH_A)
+        before = len(event_storage.list_events())
+        response = self._create(client, **change)
+        assert response.status_code == 400, response.text
+        assert len(event_storage.list_events()) == before
+
+    def test_long_text_is_cut_and_the_event_is_saved(self, client, world):
+        act_as(COACH_A)
+        response = self._create(client, name="W" * 400, phases=[" Pool ", "", "B" * 90])
+        assert response.status_code == 200, response.text
+        event = response.json()["event"]
+        assert event["name"] == "W" * config.MAX_NAME_CHARS
+        assert event["phases"] == ["Pool", "B" * config.MAX_PHASE_CHARS]
+        assert event["gameIds"] == [] and event["teamId"] == TEAM_A
+
+    def test_an_edit_without_a_name_keeps_the_name_the_event_has(self, client, world):
+        act_as(COACH_A)
+        response = client.put(f"/api/events/{world['event_a']}", json={"name": "", "phases": ["Pool"]})
+        assert response.status_code == 200, response.text
+        assert response.json()["event"]["name"] == "Fall Cup"
+        assert response.json()["event"]["phases"] == ["Pool"]
+
+    @pytest.mark.parametrize("change", [{"name": {"a": 1}}, {"phases": "Pool"}, {"phases": [1]}],
+                             ids=lambda value: None)
+    def test_an_edit_with_a_wrong_type_is_a_400_and_the_event_stays(self, client, world, change):
+        from storage import event_storage
+        act_as(COACH_A)
+        before = event_storage.get_event(world["event_a"])
+        response = client.put(f"/api/events/{world['event_a']}", json={"name": "Fall Cup", **change})
+        assert response.status_code == 400, response.text
+        assert event_storage.get_event(world["event_a"]) == before
+
+    @pytest.mark.parametrize("game_id", ["../x", "a b", "_index", "__proto__", "a" * 300, "", None, 7, ["x"]])
+    def test_only_an_id_gets_onto_an_events_list(self, world, game_id):
+        from storage import event_storage
+        assert event_storage.add_game_to_event(world["event_a"], game_id) is False
+        assert event_storage.get_event(world["event_a"])["gameIds"] == []
+
+    @pytest.mark.parametrize("name", sorted(ODD_RECORDS))
+    def test_one_odd_file_does_not_break_a_teams_list_of_events(self, client, world, name):
+        write_record("events", "Odd-0000", ODD_RECORDS[name])
+        act_as(COACH_A)
+        response = client.get(f"/api/teams/{TEAM_A}/events")
+        assert response.status_code == 200, response.text
+        assert world["event_a"] in [e.get("id") for e in response.json()["events"]]
+
+
+class TestGameFolders:
+    @pytest.mark.parametrize("game_id", ["_index", "__proto__", "constructor", "a" * 300, "a b", "", "x/../y"])
+    def test_only_an_id_names_a_game_folder(self, world, game_id):
+        from storage import game_storage
+        before = sorted(path.name for path in game_storage.GAMES_DIR.iterdir())
+        with pytest.raises(FileNotFoundError):
+            game_storage.save_game_version(game_id, game_body())
+        assert sorted(path.name for path in game_storage.GAMES_DIR.iterdir()) == before
+        assert game_storage.game_exists(game_id) is False
+
+    @pytest.mark.parametrize("game_id", ["_index", "__proto__", "a" * 300])
+    @pytest.mark.parametrize("call", [
+        lambda c, g: c.post(f"/api/games/{g}/sync", json=game_body()),
+        lambda c, g: c.get(f"/api/games/{g}"),
+        lambda c, g: c.get(f"/api/games/{g}/poll"),
+        lambda c, g: c.delete(f"/api/games/{g}"),
+        lambda c, g: c.get(f"/api/games/{g}/versions"),
+    ], ids=["sync", "get", "poll", "delete", "versions"])
+    def test_a_game_route_given_what_is_not_an_id_answers_400(self, client, world, game_id, call):
+        for user in (COACH_A, ADMIN):
+            act_as(user)
+            assert call(client, game_id).status_code == 400
+
+
+# =============================================================================
+# Display names
+# =============================================================================
+
+class TestDisplayNames:
+    def _me(self, client):
+        response = client.get("/api/auth/me")
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    @pytest.mark.parametrize("name", [7, ["Morgan"], {"name": "Morgan"}, None, True, "", "   ", "\x00\n"],
+                             ids=lambda value: None)
+    def test_a_display_name_that_is_not_a_line_of_text_is_a_400(self, client, world, name):
+        act_as(COACH_A)
+        before = self._me(client)["displayName"]
+        response = client.patch("/api/auth/me", json={"displayName": name})
+        assert response.status_code == 400, response.text
+        assert self._me(client)["displayName"] == before
+
+    def test_a_display_name_is_cleaned_and_cut(self, client, world):
+        act_as(COACH_A)
+        self._me(client)
+        response = client.patch("/api/auth/me", json={"displayName": "  Morgan\r\n\x1b[2JVale  "})
+        assert response.status_code == 200, response.text
+        assert response.json()["user"]["displayName"] == "Morgan[2JVale"
+        response = client.patch("/api/auth/me", json={"displayName": "M" * 5000})
+        assert response.json()["user"]["displayName"] == "M" * config.MAX_NAME_CHARS
+        assert self._me(client)["displayName"] == "M" * config.MAX_NAME_CHARS
+
+    @pytest.mark.parametrize("metadata,expected", [
+        ({"full_name": "Morgan Vale"}, "Morgan Vale"),
+        ({"full_name": "  Morgan\nVale "}, "MorganVale"),
+        ({"full_name": "M" * 5000}, "M" * 100),
+        ({"full_name": ["Morgan"]}, "new-user"),
+        ({"full_name": {"a": 1}}, "new-user"),
+        ({"full_name": 7}, "new-user"),
+        ({"full_name": ""}, "new-user"),
+        ({}, "new-user"), (None, "new-user"), ("text", "new-user"), ([1], "new-user"),
+    ], ids=lambda value: None)
+    def test_the_name_from_the_sign_in_service_is_cleaned_and_never_refused(
+            self, client, world, metadata, expected):
+        act_as({"id": "inp-new-user", "email": "new-user@test", "role": "authenticated",
+                "user_metadata": metadata})
+        assert self._me(client)["displayName"] == expected
+
+    @pytest.mark.parametrize("stored_name,expected", [
+        ("M" * 5000, "M" * 100), (["x"], "coach-a"), ({"a": 1}, "coach-a"), (7, "coach-a"),
+        (None, "coach-a"), ("", "coach-a"), ("Mor\ngan", "Morgan"),
+    ], ids=lambda value: None)
+    def test_a_stored_display_name_is_read_in_a_usable_form(self, client, world, stored_name, expected):
+        write_record("users", COACH_A["id"], {
+            "id": COACH_A["id"], "email": COACH_A["email"], "displayName": stored_name,
+            "isAdmin": False, "createdAt": "2026-10-01T00:00:00"})
+        act_as(COACH_A)
+        assert self._me(client)["displayName"] == expected
+        members = client.get(f"/api/teams/{TEAM_A}/members")
+        assert members.status_code == 200, members.text
+        assert expected in json.dumps(members.json())
+
+    def test_an_email_address_with_nothing_before_the_at_still_gives_a_name(self, world):
+        from storage import user_storage
+        assert user_storage.display_name_for(None, "@test") == "Unknown"
+        assert user_storage.display_name_for(None, None) == "Unknown"
+        assert user_storage.display_name_for("", 7) == "Unknown"

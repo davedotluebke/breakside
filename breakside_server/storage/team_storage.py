@@ -204,9 +204,12 @@ def get_team_players(team_id: str) -> List[dict]:
     for player_id in player_ids:
         try:
             player = get_player(player_id)
-            players.append(player)
-        except FileNotFoundError:
-            # Player was deleted, skip
+        except (FileNotFoundError, ValueError):
+            # Player was deleted, or the entry is not something a player
+            # could be stored under (a roster from before entries were
+            # checked): skip
             continue
+        if isinstance(player, dict):
+            players.append(player)
 
     return players

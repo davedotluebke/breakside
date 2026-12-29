@@ -8,13 +8,14 @@ User data structure:
 {
     "id": "uuid-from-supabase",      # Supabase auth.users.id
     "email": "user@example.com",     # From Supabase
-    "displayName": "Coach Dave",     # User-editable
+    "displayName": "Morgan Vale",    # User-editable
     "isAdmin": false,                # Global admin flag
     "createdAt": "2024-01-15T10:00:00Z",
     "updatedAt": "2024-01-15T10:00:00Z"
 }
 """
 
+import importlib
 import json
 from datetime import datetime
 from pathlib import Path
@@ -23,7 +24,28 @@ from typing import Dict, Any, List, Optional
 from ._config import config
 from .file_utils import atomic_write_json, entity_lock
 
+try:  # Both import modes, as for config (see _config.py).
+    clean_display_name = importlib.import_module("document_checks").clean_display_name
+except (ImportError, AttributeError):
+    clean_display_name = importlib.import_module(
+        "breakside_server.document_checks").clean_display_name
+
 USERS_DIR = config.USERS_DIR
+
+
+def display_name_for(value: Any, email: Any = None) -> str:
+    """The display name to store or show for a user: ``value`` as one clean
+    line within the length limit; failing that the part of their email
+    address before the @; failing that, "Unknown".
+
+    A display name is shown to everyone a coach shares a game with, so it is
+    never taken as it comes: neither from a profile edit nor from the name
+    the sign-in service passes along, which the user typed there.
+    """
+    name = clean_display_name(value)
+    if name is None and isinstance(email, str):
+        name = clean_display_name(email.split("@")[0])
+    return name or "Unknown"
 
 
 def _user_file(user_id: str) -> Path:
@@ -46,9 +68,13 @@ def get_user(user_id: str) -> Optional[Dict[str, Any]]:
     user_file = _user_file(user_id)
     if not user_file.exists():
         return None
-    
+
     with open(user_file, "r") as f:
-        return json.load(f)
+        user = json.load(f)
+    if isinstance(user, dict):
+        # Whatever the file holds, a reader gets a usable display name.
+        user["displayName"] = display_name_for(user.get("displayName"), user.get("email"))
+    return user
 
 
 def save_user(user_data: Dict[str, Any]) -> str:
@@ -70,7 +96,8 @@ def save_user(user_data: Dict[str, Any]) -> str:
     user_data.setdefault("createdAt", now)
     user_data["updatedAt"] = now
     user_data.setdefault("isAdmin", False)
-    user_data.setdefault("displayName", user_data.get("email", "").split("@")[0])
+    user_data["displayName"] = display_name_for(
+        user_data.get("displayName"), user_data.get("email"))
     
     # Ensure directory exists
     USERS_DIR.mkdir(parents=True, exist_ok=True)
@@ -110,7 +137,7 @@ def create_or_update_user(user_id: str, email: str, display_name: Optional[str] 
         user_data = {
             "id": user_id,
             "email": email,
-            "displayName": display_name or email.split("@")[0],
+            "displayName": display_name_for(display_name, email),
             "isAdmin": False,
         }
         save_user(user_data)
