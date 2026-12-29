@@ -178,24 +178,14 @@ async function getAuthHeaders() {
 // Invite Code Extraction
 // =============================================================================
 
+// The code goes into the address of this page's requests to the API, so it
+// is taken only when it has the shape of a code: landing/inviteCode.js
+// (loaded before this script) reads it from /join/{code} or ?code={code} and
+// answers null for anything else. If that script is missing, there is no code.
 function getInviteCodeFromURL() {
-    // URL format: /join/{code} or /landing/join.html?code={code}
-    const path = window.location.pathname;
-    
-    // Check path-based format first: /join/{code}
-    const joinMatch = path.match(/\/join\/([A-Za-z0-9]+)/);
-    if (joinMatch) {
-        return joinMatch[1].toUpperCase();
-    }
-    
-    // Check query param format: ?code={code}
-    const params = new URLSearchParams(window.location.search);
-    const codeParam = params.get('code');
-    if (codeParam) {
-        return codeParam.toUpperCase();
-    }
-    
-    return null;
+    return window.BREAKSIDE_INVITE_CODE
+        ? window.BREAKSIDE_INVITE_CODE.fromAddress(window.location.pathname, window.location.search)
+        : null;
 }
 
 // =============================================================================
@@ -214,7 +204,7 @@ async function fetchInviteInfo(code) {
             }
         } catch (_) { /* treat as anonymous */ }
 
-        const response = await fetch(`${API_BASE}/api/invites/${code}/info`, { headers });
+        const response = await fetch(`${API_BASE}/api/invites/${encodeURIComponent(code)}/info`, { headers });
 
         if (!response.ok) {
             // Tag the error with the HTTP status so callers classify on status,
@@ -322,7 +312,7 @@ async function redeemInvite() {
 
     try {
         const headers = await getAuthHeaders();
-        const response = await fetch(`${API_BASE}/api/invites/${inviteCode}/redeem`, {
+        const response = await fetch(`${API_BASE}/api/invites/${encodeURIComponent(inviteCode)}/redeem`, {
             method: 'POST',
             headers
         });
@@ -541,7 +531,10 @@ async function initialize() {
     // session may still be hydrating from the URL hash, so clearing it now
     // (before getSession resolves a user) would dead-end the join. redeemInvite()
     // removes it once the team is joined.
-    const pendingCode = localStorage.getItem('pendingInviteCode');
+    // What was kept is held to the same shape as a code from the address.
+    const pendingCode = window.BREAKSIDE_INVITE_CODE
+        ? window.BREAKSIDE_INVITE_CODE.clean(localStorage.getItem('pendingInviteCode'))
+        : null;
     if (pendingCode && !inviteCode) {
         inviteCode = pendingCode;
     }
