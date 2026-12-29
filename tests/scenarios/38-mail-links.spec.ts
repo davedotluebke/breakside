@@ -583,6 +583,24 @@ test.describe('The older kind of link, from a mail sent before', () => {
     expect(callsTo(calls, '/verify')).toEqual([]);
   });
 
+  test('a new account that comes back to its invite is signed in there, with the team still to join', async ({ page }) => {
+    // The same place the newer kind of link ends ("back on that invite,
+    // signed in", above): the two kinds leave a new member one press from
+    // the team.
+    const { calls } = await setUp(page);
+    await stubInvite(page);
+    await page.goto(`/landing/join.html?code=ABCD1234&${API}${OLDER}&type=signup`);
+    await expect(page.locator('#userEmailDisplay')).toHaveText('sam@example.org');
+    await expect(page.locator('#invitePreview')).toBeVisible();
+    await expect(page.locator('#joinSection')).toBeVisible();
+    await expect(page.locator('#joinTeamBtn')).toBeEnabled();
+    const here = new URL(page.url());
+    expect(here.pathname).toBe('/landing/join.html');
+    expect(here.searchParams.get('code')).toBe('ABCD1234');
+    expect(here.hash).toBe('');
+    expect(callsTo(calls, '/verify')).toEqual([]);
+  });
+
   test('one that has run out says so on the landing page, and is not taken for the new kind', async ({ page }) => {
     await setUp(page);
     await page.goto('/landing/?reset=true#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired');
