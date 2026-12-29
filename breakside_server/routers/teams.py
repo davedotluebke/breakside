@@ -18,6 +18,7 @@ from ._shared import (
     delete_membership,
     former_player_ids,
     get_current_user,
+    game_exists,
     get_game_current,
     get_optional_user,
     get_team,
@@ -468,12 +469,17 @@ async def get_team_games_endpoint(team_id: str, user: dict = Depends(require_tea
     """
     Get all games for a team.
 
+    Only games that are stored: the list comes from the index, which is a
+    cache, and a row for a game that is gone is not passed on (a game's ID
+    is made of its date and the two teams' names).
+
     Requires: Coach or Viewer access to the team.
     """
     if not team_exists(team_id):
         raise HTTPException(status_code=404, detail=f"Team {team_id} not found")
 
-    game_ids = get_team_games(team_id)
+    game_ids = [game_id for game_id in get_team_games(team_id)
+                if isinstance(game_id, str) and game_exists(game_id)]
     return {"team_id": team_id, "game_ids": game_ids, "count": len(game_ids)}
 
 

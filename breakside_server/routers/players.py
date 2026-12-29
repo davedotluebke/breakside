@@ -19,6 +19,7 @@ from ._shared import (
     auth_required,
     erase_player,
     erase_scope,
+    game_exists,
     get_teams_listing_player,
     get_current_user,
     get_optional_user,
@@ -239,12 +240,16 @@ async def get_player_games_endpoint(player_id: str, user: dict = Depends(require
     """
     Get all games a player has participated in.
 
+    Only games that are stored, as for a team's list of games
+    (``GET /api/teams/{team_id}/games``).
+
     Requires: membership (coach or viewer) of a team the player is on.
     """
     if not player_exists(player_id):
         raise HTTPException(status_code=404, detail=f"Player {player_id} not found")
 
-    game_ids = get_player_games(player_id)
+    game_ids = [game_id for game_id in get_player_games(player_id)
+                if isinstance(game_id, str) and game_exists(game_id)]
     return {"player_id": player_id, "game_ids": game_ids, "count": len(game_ids)}
 
 

@@ -7,7 +7,8 @@ stored files say, and a row must not outlive the thing it points to:
 
 - deleting a game takes it out of the index, whoever deletes it, so that the
   lists made from the index (a team's games, a player's games) stop naming
-  it and its roster is no longer on the server.
+  it and its roster is no longer on the server;
+- those two lists name only games that are stored, whatever the index says.
 
 Run: pytest breakside_server/test_index_after_delete.py
 """
@@ -363,3 +364,60 @@ class TestTakingAGameOutOfTheIndex:
 
         assert finished.is_set()
         assert rows_naming(stored_index(world["root"]), GAME_A1) == []
+
+
+# =============================================================================
+# The two lists made from the index
+# =============================================================================
+
+class TestListsMadeFromTheIndex:
+    """The index is a cache, and a row can be in it for a game that is not
+    stored: a folder removed by hand, an older copy of the index put back, a
+    server stopped in the middle of a delete. The lists do not pass such a
+    row on."""
+
+    @pytest.fixture
+    def stale(self, world):
+        """Game A1's folder gone and its rows still in the index."""
+        import shutil
+        shutil.rmtree(world["root"] / "games" / GAME_A1)
+        assert len(rows_naming(stored_index(world["root"]), GAME_A1)) == 5
+        return world
+
+    @pytest.mark.parametrize("user", [COACH_A, VIEWER_A, ADMIN],
+                             ids=["coach", "viewer", "administrator"])
+    def test_a_teams_list_names_only_games_that_are_stored(self, client, stale, user):
+        act_as(user)
+
+        listed = client.get(f"/api/teams/{TEAM_A}/games").json()
+
+        assert listed == {"team_id": TEAM_A, "game_ids": [GAME_A2], "count": 1}
+
+    @pytest.mark.parametrize("user", [COACH_A, VIEWER_A, ADMIN],
+                             ids=["coach", "viewer", "administrator"])
+    def test_a_players_list_names_only_games_that_are_stored(self, client, stale, user):
+        act_as(user)
+
+        assert client.get(f"/api/players/{ALICE}/games").json() == {
+            "player_id": ALICE, "game_ids": [GAME_A2], "count": 1}
+        assert client.get(f"/api/players/{BOB}/games").json() == {
+            "player_id": BOB, "game_ids": [], "count": 0}
+
+    def test_the_game_itself_is_gone_for_everyone(self, client, stale):
+        for user in (COACH_A, VIEWER_A, ADMIN):
+            act_as(user)
+            assert client.get(f"/api/games/{GAME_A1}").status_code == 404
+            assert client.get(f"/api/games/{GAME_A1}/versions").status_code == 404
+            assert client.delete(f"/api/games/{GAME_A1}").status_code == 404
+
+    def test_the_active_game_of_a_team_is_never_one_that_is_not_stored(self, client, stale):
+        act_as(COACH_A)
+        response = client.get(f"/api/teams/{TEAM_A}/active-game")
+        assert response.status_code == 404 or response.json()["game_id"] != GAME_A1
+
+    def test_reading_a_list_changes_nothing(self, client, stale):
+        before = tree(stale["root"])
+        act_as(COACH_A)
+        client.get(f"/api/teams/{TEAM_A}/games")
+        client.get(f"/api/players/{ALICE}/games")
+        assert tree(stale["root"]) == before
