@@ -61,6 +61,7 @@ try:  # Both import modes — see routers/_shared.py.
         delete_membership,
         get_team_memberships,
         get_user_memberships,
+        remove_user_from_membership_index,
     )
     from storage.share_storage import is_share_valid, list_all_shares
     from storage.team_storage import get_team, list_teams, team_exists
@@ -81,6 +82,7 @@ except ImportError:  # pragma: no cover - exercised by the package import mode
         delete_membership,
         get_team_memberships,
         get_user_memberships,
+        remove_user_from_membership_index,
     )
     from breakside_server.storage.share_storage import is_share_valid, list_all_shares
     from breakside_server.storage.team_storage import get_team, list_teams, team_exists
@@ -403,6 +405,9 @@ def _loose_player_ids(user_id: str) -> List[str]:
 #     invites/*.json       createdBy, revokedBy, usedBy[].userId
 #     memberships/*.json   userId, invitedBy   <- userId records are deleted
 #                                                 outright; invitedBy is scrubbed
+#     memberships/_index.json   a key of byUser   <- goes once the memberships
+#                                                 have (the one index file
+#                                                 that is keyed by user)
 # Controller state (roles, coach pings) is in-memory only and dies with the
 # process, so there is nothing to scrub there.
 
@@ -982,6 +987,10 @@ def _delete_local_data(user_id: str, plan: Dict[str, Any]) -> Dict[str, Any]:
     for membership in get_user_memberships(user_id):
         if delete_membership(membership["id"]):
             erased["memberships"] += 1
+    # ...and what the index of memberships still files under the account
+    # with no membership behind it. Nothing above comes across such an entry,
+    # and the account's ID is its key there.
+    remove_user_from_membership_index(user_id)
 
     # Step 5 — player records only this account could reach. Each is erased
     # unless a roster lists the player by now; what another team's documents

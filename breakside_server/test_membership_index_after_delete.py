@@ -1,5 +1,5 @@
 """
-The index of memberships after a team is erased or deleted.
+The index of memberships after a team or an account is deleted.
 
 Each membership is a file of its own, and ``memberships/_index.json`` files
 it twice, under its team and under its user. The index is a cache of those
@@ -11,7 +11,8 @@ the server's back, an index written back from an older copy), and:
   to the team's ID, also once a team is made again under that ID;
 - erasing a team, or deleting one, leaves no entry under the team's ID,
   whether or not there is a membership behind it, so the index stops naming
-  the team.
+  the team;
+- deleting an account leaves no entry under the account's ID.
 
 ``test_index_after_delete.py`` is the same for the index of games.
 
@@ -520,3 +521,129 @@ class TestTakingATeamOutOfTheMembershipIndex:
 
         assert done.is_set()
         assert where_filed(membership_index(world["root"]), entry) == []
+
+# =============================================================================
+# Deleting an account
+# =============================================================================
+
+def allow_the_sign_in_identity_to_be_deleted(monkeypatch):
+    """Deleting an account starts at the sign-in service; no test calls it."""
+    import account_deletion
+
+    async def _deleted(user_id):
+        return None
+
+    monkeypatch.setattr(account_deletion, "delete_supabase_auth_user", _deleted)
+
+
+class TestDeletingAnAccount:
+    def test_it_leaves_no_entry_under_the_accounts_id(self, client, world, monkeypatch):
+        from storage import membership_storage
+        membership_storage.create_membership(TEAM_C, FORMER["id"], "viewer")
+        entry = entry_without_a_membership(TEAM_A, FORMER)
+        allow_the_sign_in_identity_to_be_deleted(monkeypatch)
+        act_as(FORMER)
+
+        response = client.request("DELETE", "/api/auth/me")
+
+        assert response.status_code == 200, response.text
+        assert response.json()["erased"]["memberships"] == 1
+        index = membership_index(world["root"])
+        assert FORMER["id"] not in index["byUser"]
+        assert where_filed(index, entry) == []
+
+    def test_nothing_on_the_server_names_the_account_afterwards(self, client, world, monkeypatch):
+        entry_without_a_membership(TEAM_A, FORMER)
+        entry_without_a_membership(TEAM_D, FORMER)
+        allow_the_sign_in_identity_to_be_deleted(monkeypatch)
+        act_as(FORMER)
+
+        assert client.request("DELETE", "/api/auth/me").status_code == 200
+
+        assert files_naming(world["root"], FORMER["id"]) == []
+
+    def test_the_entries_of_other_accounts_stay_as_they_are(self, client, world, monkeypatch):
+        """Also one with no membership behind it: it is filed under another
+        account."""
+        entry = entry_without_a_membership(TEAM_A, FORMER)
+        someone_elses = entry_without_a_membership(TEAM_A, NEWCOMER)
+        before = membership_index(world["root"])
+        allow_the_sign_in_identity_to_be_deleted(monkeypatch)
+        act_as(FORMER)
+
+        assert client.request("DELETE", "/api/auth/me").status_code == 200
+
+        after = membership_index(world["root"])
+        assert after["byUser"] == {
+            user: entries for user, entries in before["byUser"].items() if user != FORMER["id"]}
+        assert after["byUser"][NEWCOMER["id"]] == [someone_elses]
+        assert after["byTeam"] == {
+            **before["byTeam"],
+            TEAM_A: [e for e in before["byTeam"][TEAM_A] if e != entry],
+        }
+
+    def test_a_preview_changes_nothing(self, client, world):
+        entry_without_a_membership(TEAM_A, FORMER)
+        before = tree(world["root"])
+        act_as(FORMER)
+
+        assert client.get("/api/auth/me/delete-preview").status_code == 200
+
+        assert tree(world["root"]) == before
+
+
+class TestTakingAnAccountOutOfTheMembershipIndex:
+    def test_it_drops_what_has_no_membership_behind_it(self, world):
+        from storage import membership_storage
+        stored = membership_storage.create_membership(TEAM_C, FORMER["id"], "viewer")["id"]
+        entry = entry_without_a_membership(TEAM_A, FORMER)
+        before = membership_index(world["root"])
+
+        dropped = membership_storage.remove_user_from_membership_index(FORMER["id"])
+
+        assert dropped == 1
+        after = membership_index(world["root"])
+        assert after["byUser"] == {**before["byUser"], FORMER["id"]: [stored]}
+        assert after["byTeam"] == {
+            **before["byTeam"],
+            TEAM_A: [e for e in before["byTeam"][TEAM_A] if e != entry],
+        }
+
+    def test_an_account_with_nothing_else_filed_has_no_key_left(self, world):
+        from storage import membership_storage
+        entry_without_a_membership(TEAM_A, FORMER)
+        entry_without_a_membership(TEAM_D, FORMER)
+
+        assert membership_storage.remove_user_from_membership_index(FORMER["id"]) == 2
+
+        index = membership_index(world["root"])
+        assert FORMER["id"] not in index["byUser"]
+        assert TEAM_D not in index["byTeam"]
+        assert len(index["byTeam"][TEAM_A]) == 2
+
+    def test_a_membership_that_is_stored_keeps_its_entry(self, world):
+        from storage import membership_storage
+        before = tree(world["root"])
+
+        assert membership_storage.remove_user_from_membership_index(VIEWER_A["id"]) == 0
+
+        assert tree(world["root"]) == before
+        assert sorted(membership_storage.get_user_teams(VIEWER_A["id"])) == [TEAM_A, TEAM_C]
+
+    def test_with_nothing_to_drop_it_writes_nothing(self, world, monkeypatch):
+        from storage import membership_storage
+
+        def no_write(index):
+            raise AssertionError("the index was written")
+
+        monkeypatch.setattr(membership_storage._index, "save", no_write)
+
+        assert membership_storage.remove_user_from_membership_index(COACH_A["id"]) == 0
+        assert membership_storage.remove_user_from_membership_index(NEWCOMER["id"]) == 0
+
+    def test_with_no_index_file_it_makes_none(self, isolated_data):
+        from storage import membership_storage
+
+        assert membership_storage.remove_user_from_membership_index(COACH_A["id"]) == 0
+
+        assert tree(isolated_data) == {}

@@ -90,6 +90,7 @@ from .membership_storage import (
     get_team_coaches,
     get_team_viewers,
     remove_team_from_membership_index,
+    remove_user_from_membership_index,
     rebuild_membership_index,
 )
 
@@ -339,6 +340,7 @@ __all__ = [
     "get_team_coaches",
     "get_team_viewers",
     "remove_team_from_membership_index",
+    "remove_user_from_membership_index",
     "rebuild_membership_index",
     # Share storage
     "share_exists",

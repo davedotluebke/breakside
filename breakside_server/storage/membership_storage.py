@@ -296,7 +296,7 @@ def _key_in_file(membership_id: Any, field: str) -> Any:
 
 def _remove_key_from_index(bucket: str, key: str) -> int:
     """Take out of the index what it still files under ``key`` once the
-    memberships there have been deleted. See below."""
+    memberships there have been deleted. See the two functions below."""
     field, other = _FILED_BY[bucket]
     with _index.lock():
         index = _index.load()
@@ -365,6 +365,19 @@ def remove_team_from_membership_index(team_id: str) -> int:
     there is nothing to take. Returns how many entries left the team's list.
     """
     return _remove_key_from_index("byTeam", team_id)
+
+
+def remove_user_from_membership_index(user_id: str) -> int:
+    """Take out of the index what it still files under ``user_id``, once the
+    account's memberships have been deleted: the same as
+    ``remove_team_from_membership_index``, from the other side. An account
+    with nothing left filed under it has no key, so the index stops naming
+    the account.
+
+    Called when an account is deleted. Returns how many entries left the
+    account's list.
+    """
+    return _remove_key_from_index("byUser", user_id)
 
 
 def rebuild_membership_index() -> Dict[str, Any]:
