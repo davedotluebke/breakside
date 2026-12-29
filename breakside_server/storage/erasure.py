@@ -2199,6 +2199,9 @@ def delete_team_and_members(team_id: str) -> Dict[str, int]:
     if team_storage.team_exists(team_id):
         team_storage.delete_team(team_id)
     index_storage.remove_team_from_index(team_id, [])
+    # The ID can be used again, and the next team under it starts with
+    # nothing filed there.
+    membership_storage.remove_team_from_membership_index(team_id)
     return {"memberships": len(memberships), "invites": len(invites)}
 
 
@@ -2498,7 +2501,11 @@ def erase_team(team_id: str, *, dry_run: bool = False,
         for membership_id in sorted(late["memberships"]):
             membership_storage.delete_membership(membership_id)
 
+    # The two indexes, last: neither names the team afterwards. The index of
+    # memberships can file an entry under the team with no membership behind
+    # it, which the deletes above did not come across.
     index_storage.remove_team_from_index(team_id, game_ids)
+    membership_storage.remove_team_from_membership_index(team_id)
 
     return {
         "teamId": team_id,

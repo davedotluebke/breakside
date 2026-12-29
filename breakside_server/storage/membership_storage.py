@@ -270,6 +270,103 @@ def get_team_viewers(team_id: str) -> List[str]:
     return [m["userId"] for m in memberships if m["role"] == "viewer"]
 
 
+# The index files every membership twice: under its team by ``teamId`` and
+# under its user by ``userId``. For each of the two maps, the field of a
+# membership that is its key there, and the other map.
+_FILED_BY = {"byTeam": ("teamId", "byUser"), "byUser": ("userId", "byTeam")}
+
+_NO_FILE = object()
+
+
+def _key_in_file(membership_id: Any, field: str) -> Any:
+    """What the membership's file gives for ``field``: ``_NO_FILE`` if there
+    is no file, and None if there is one that cannot be read as a membership
+    (so that nothing is concluded from it)."""
+    mem_file = _membership_file(membership_id)
+    if not mem_file.exists():
+        return _NO_FILE
+    try:
+        with open(mem_file, "r") as f:
+            membership = json.load(f)
+    except (ValueError, OSError):
+        return None
+    value = membership.get(field) if isinstance(membership, dict) else None
+    return value if isinstance(value, str) else None
+
+
+def _remove_key_from_index(bucket: str, key: str) -> int:
+    """Take out of the index what it still files under ``key`` once the
+    memberships there have been deleted. See below."""
+    field, other = _FILED_BY[bucket]
+    with _index.lock():
+        index = _index.load()
+        rows = index.get(bucket)
+        if not isinstance(rows, dict) or key not in rows:
+            return 0
+
+        listed = rows[key] if isinstance(rows[key], list) else []
+        kept: List[Any] = []
+        not_stored: List[Any] = []
+        for membership_id in listed:
+            filed_under = _key_in_file(membership_id, field)
+            if filed_under is _NO_FILE:
+                not_stored.append(membership_id)
+            elif filed_under is None or filed_under == key:
+                kept.append(membership_id)
+            # else: a stored membership of another team (or user), which
+            # stays where it belongs and only leaves this list.
+
+        if kept and len(kept) == len(listed):
+            return 0
+
+        if kept:
+            rows[key] = kept
+        else:
+            # Nothing is filed here any more (or nothing was): no key.
+            del rows[key]
+
+        # An entry with no membership behind it is in the other map as well,
+        # where nothing would find it either.
+        others = index.get(other)
+        if not_stored and isinstance(others, dict):
+            for other_key, entries in list(others.items()):
+                if not isinstance(entries, list):
+                    continue
+                remaining = [e for e in entries if e not in not_stored]
+                if len(remaining) == len(entries):
+                    continue
+                if remaining:
+                    others[other_key] = remaining
+                else:
+                    del others[other_key]
+
+        _index.save(index)
+        return len(listed) - len(kept)
+
+
+def remove_team_from_membership_index(team_id: str) -> int:
+    """Take out of the index what it still files under ``team_id``, once the
+    team's memberships have been deleted.
+
+    ``delete_membership`` takes a membership's own entry out, and has to find
+    the membership first. An entry with no membership behind it (its file is
+    gone) is found by nothing: every look-up goes from the entry to the file
+    and passes over an entry without one. So it gives nobody anything, and it
+    stays, and with it the team's ID as a key of the index. Here such an
+    entry leaves the team's list and its user's, and a team with nothing left
+    filed under it has no key: the index stops naming the team.
+
+    An entry whose membership is stored and is this team's stays. Deleting a
+    membership is the caller's business, and its entry dropped alone would
+    hide a membership that exists. One whose membership is stored and names
+    another team leaves this team's list only.
+
+    Called when a team is erased and when one is deleted. Writes nothing when
+    there is nothing to take. Returns how many entries left the team's list.
+    """
+    return _remove_key_from_index("byTeam", team_id)
+
+
 def rebuild_membership_index() -> Dict[str, Any]:
     """
     Rebuild the membership index from all membership files.

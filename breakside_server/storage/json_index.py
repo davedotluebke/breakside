@@ -62,6 +62,13 @@ class JsonIndex:
             yield index
             self.save(index)
 
+    def lock(self):
+        """The lock every writer of this index holds, for a caller that
+        loads, decides and saves by itself: :meth:`update` always saves, and
+        a change that finds nothing to do should write nothing. Not
+        re-entrant, so :meth:`update` is not to be called under it."""
+        return entity_lock(self._lock_key)
+
     def rebuild(self, entities_dir: Path, add_entry: Callable[[Dict[str, Any], dict], None]) -> Dict[str, Any]:
         """
         Rebuild the index from scratch by scanning ``entities_dir``.
