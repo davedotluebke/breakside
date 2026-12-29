@@ -16,13 +16,21 @@
  *                                    stays where it is; a password listed in
  *                                    `accept` gets a session instead
  *   POST /recover                    {}
+ *   POST /resend                     {}
+ *   POST /verify                     a session for a token hash listed in
+ *                                    `mailLinks`, sent as the kind it was
+ *                                    made for, the first time; 403
+ *                                    otp_expired for any other, and for the
+ *                                    same one again
  *   POST /logout                     204
  *   GET, PUT /user                   the sample user
  *   anything else                    404, so a call nobody expected shows up
  *
- * With `requireToken`, the first three behave like a project that has its
- * challenge switch on: a request without a `captcha_token` is refused with
- * 400 captcha_failed before anything else is looked at.
+ * With `requireToken`, sign-up, password sign-in, reset and resend behave
+ * like a project that has its challenge switch on: a request without a
+ * `captcha_token` is refused with 400 captcha_failed before anything else is
+ * looked at. /verify is not among them, as on the real service: the token of
+ * a mail link is what it checks.
  */
 import { Page, Route } from '@playwright/test';
 
@@ -39,8 +47,13 @@ export interface AuthCall {
 export interface AuthServiceOptions {
   /** Passwords the password grant accepts. Every other one is refused. */
   accept?: string[];
-  /** Refuse sign-in, sign-up and reset requests that carry no challenge token. */
+  /** Refuse sign-in, sign-up, reset and resend requests that carry no challenge token. */
   requireToken?: boolean;
+  /**
+   * The links from sign-in mails the service will finish: token hash → the
+   * kind it was made for ('signup', 'recovery', …). Each works once.
+   */
+  mailLinks?: Record<string, string>;
 }
 
 /** The challenge token a recorded call carried, or undefined. */
@@ -72,6 +85,17 @@ export function sampleUser(email: string) {
   };
 }
 
+function sessionFor(email: string) {
+  return {
+    access_token: 'stub-access-token',
+    token_type: 'bearer',
+    expires_in: 3600,
+    expires_at: Math.floor(Date.now() / 1000) + 3600,
+    refresh_token: 'stub-refresh-token',
+    user: sampleUser(email),
+  };
+}
+
 /** Refuse every request that would leave this machine. */
 export async function keepToThisMachine(page: Page) {
   await page.route(
@@ -83,6 +107,8 @@ export async function keepToThisMachine(page: Page) {
 /** Answer and record the page's calls to the sign-in service. */
 export async function stubAuthService(page: Page, options: AuthServiceOptions = {}): Promise<AuthCall[]> {
   const accept = options.accept || [];
+  const mailLinks = options.mailLinks || {};
+  const usedLinks = new Set<string>();
   const calls: AuthCall[] = [];
 
   await page.route(/\/auth\/v1\//, async (route) => {
@@ -99,7 +125,7 @@ export async function stubAuthService(page: Page, options: AuthServiceOptions = 
     calls.push(call);
 
     const challenged = call.method === 'POST'
-      && (call.path === '/signup' || call.path === '/recover'
+      && (call.path === '/signup' || call.path === '/recover' || call.path === '/resend'
         || (call.path === '/token' && call.query.includes('grant_type=password')));
     if (options.requireToken && challenged && !tokenOf(call)) {
       return json(route, 400, {
@@ -117,14 +143,7 @@ export async function stubAuthService(page: Page, options: AuthServiceOptions = 
     }
     if (call.method === 'POST' && call.path === '/token' && call.query.includes('grant_type=password')) {
       if (accept.includes(body?.password)) {
-        return json(route, 200, {
-          access_token: 'stub-access-token',
-          token_type: 'bearer',
-          expires_in: 3600,
-          expires_at: Math.floor(Date.now() / 1000) + 3600,
-          refresh_token: 'stub-refresh-token',
-          user: sampleUser(body?.email || 'someone@example.org'),
-        });
+        return json(route, 200, sessionFor(body?.email || 'someone@example.org'));
       }
       return json(route, 400, {
         code: 400,
@@ -133,6 +152,25 @@ export async function stubAuthService(page: Page, options: AuthServiceOptions = 
       });
     }
     if (call.method === 'POST' && call.path === '/recover') return json(route, 200, {});
+    // The real service answers a resend the same way whether or not the
+    // address has an account that is waiting for the mail.
+    if (call.method === 'POST' && call.path === '/resend') return json(route, 200, {});
+    if (call.method === 'POST' && call.path === '/verify') {
+      const refuse = (msg: string) => json(route, 400, { code: 400, error_code: 'validation_failed', msg });
+      if (!body?.type) return refuse('Verify requires a verification type');
+      if (!body.token_hash || body.token) return refuse('Verify requires either a token or a token hash');
+      // With a token hash the real service takes its kind and nothing else.
+      if (body.email || body.phone || body.redirect_to) return refuse('Only the token_hash and type should be provided');
+      if (mailLinks[body.token_hash] !== body.type || usedLinks.has(body.token_hash)) {
+        return json(route, 403, {
+          code: 403,
+          error_code: 'otp_expired',
+          msg: 'Email link is invalid or has expired',
+        });
+      }
+      usedLinks.add(body.token_hash);
+      return json(route, 200, sessionFor('sam@example.org'));
+    }
     if (call.method === 'POST' && call.path === '/logout') {
       return route.fulfill({ status: 204, headers: CORS });
     }
