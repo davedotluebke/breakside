@@ -46,6 +46,43 @@ def no_supabase_network(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_narration_provider_network(monkeypatch):
+    """No test reaches a speech or model provider.
+
+    A developer's shell may well export the real keys, and a narration route
+    whose provider call a test forgot to replace would then spend them. So
+    the two places a provider request goes out on (``narration._transport``
+    and ``narration_common._transport``) start every test as a transport
+    that refuses to open a connection. A test of what is sent to a provider
+    puts a fake one in its place.
+
+    The opt-in evaluations against the real providers
+    (``NARRATION_LIVE_TESTS=1``) are the one exception: they exist to make
+    those calls.
+    """
+    import os
+
+    import httpx
+
+    import narration
+    import narration_common
+
+    if os.getenv("NARRATION_LIVE_TESTS", "").lower() in ("1", "true", "yes"):
+        yield
+        return
+
+    class NoNetwork(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            raise RuntimeError(
+                "tests do not contact a narration provider: give this test a fake transport"
+            )
+
+    monkeypatch.setattr(narration, "_transport", NoNetwork())
+    monkeypatch.setattr(narration_common, "_transport", NoNetwork())
+    yield
+
+
+@pytest.fixture(autouse=True)
 def fresh_narration_budgets():
     """Every test starts with nothing counted against narration's budgets.
 

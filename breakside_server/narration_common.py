@@ -48,6 +48,12 @@ except ImportError:
     )
 
 
+# What a request to the model provider goes out on; None is httpx's own
+# transport. The test suite puts one here that refuses every request, and a
+# test of what is sent puts a fake provider (conftest.py).
+_transport: Optional[httpx.AsyncBaseTransport] = None
+
+
 def _anthropic_key() -> Optional[str]:
     return os.getenv("ANTHROPIC_API_KEY", "") or None
 
@@ -565,7 +571,7 @@ async def _call_claude_json(api_key: str, prompt: str, anchor_key: str) -> Dict[
     an error payload.
     """
     model = _lineup_model()
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, transport=_transport) as client:
         resp = await client.post(
             "https://api.anthropic.com/v1/messages",
             headers={

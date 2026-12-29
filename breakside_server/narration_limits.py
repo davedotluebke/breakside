@@ -14,7 +14,8 @@ environment override:
     they add up to;
   - the NUMBER of requests that reach a provider: a ``Budget`` counts them
     per user and minute, per user and day, and for all users together per
-    day, and a route asks it (``spend``) before it sends anything.
+    day, and a route asks it (``spend``) before it sends anything;
+  - the LIFETIME of a minted speech token (``speech_token_lifetime``).
 
 A request over a bound is refused, never cut to fit: a client that overruns
 one has a bug worth seeing, and a shortened roster or transcript would be
@@ -313,6 +314,31 @@ model_calls = Budget(
 )
 
 
+# Speech tokens: POST /api/narration/token.
+speech_tokens = Budget(
+    "speech tokens",
+    "NARRATION_SPEECH_TOKENS_PER_USER_PER_MINUTE",
+    "NARRATION_SPEECH_TOKENS_PER_USER_PER_DAY",
+    "NARRATION_SPEECH_TOKENS_PER_DAY",
+)
+
+
 def reset() -> None:
     """Forget every count of every budget (the test suite, between tests)."""
     model_calls.reset()
+    speech_tokens.reset()
+
+
+# =============================================================================
+# How long a speech token lasts
+# =============================================================================
+
+def speech_token_lifetime() -> Dict[str, object]:
+    """The ``expires_after`` of a minted speech token: the time, counted
+    from its creation, in which it can open a session at the provider.
+
+    The token is handed to a browser, so it is good for as long as the app
+    needs to open its one session and no longer. A session that has started
+    is not ended by its token running out.
+    """
+    return {"anchor": "created_at", "seconds": config.NARRATION_SPEECH_TOKEN_SECONDS}

@@ -22,6 +22,11 @@ Authorization differs between the two, because only one of them names a game:
     team at all (``require_any_recorder``). Both are strictly narrower than "any
     authenticated user": Supabase self-signup is open, so that was anyone.
 
+Both are also counted (narration_limits.py): /finalize against the budget
+for model calls it shares with /lineup and /squads, /token against the
+budget for speech tokens. A token is good for opening a session for half a
+minute (``speech_token_lifetime``), which is all the app needs it for.
+
 Request bodies are also bounded, since every one of these fields is
 forwarded to a metered third-party API on the operator's own key: each field
 of /finalize has a type from narration_limits.py that carries its bound, the
@@ -68,6 +73,13 @@ except ImportError:
 
 
 router = APIRouter(prefix="/api/narration", tags=["narration"])
+
+# What a request to a provider goes out on; None is httpx's own transport.
+# The test suite puts one here that refuses every request, and a test of
+# what is sent puts a fake provider (conftest.py, test_narration_token.py).
+_transport: Optional[httpx.AsyncBaseTransport] = None
+
+OPENAI_CLIENT_SECRETS_URL = "https://api.openai.com/v1/realtime/client_secrets"
 
 
 # =============================================================================
@@ -158,8 +170,21 @@ async def create_ephemeral_token(
     gpt-realtime session) is kept reachable via
     NARRATION_USE_LEGACY_SESSIONS=1 in case we need to roll back — that env
     flag is the only way to reach it; the request body cannot select it.
+
+    The token can open a session for ``NARRATION_SPEECH_TOKEN_SECONDS`` and
+    no longer. Minting is counted per user and for all users
+    (narration_limits.py): past a limit the answer is a 429 with a fixed
+    sentence and a Retry-After, and nothing is asked of the provider.
     """
     api_key = _openai_key()
+
+    # A recording ends in a model call. When the caller could not make one
+    # now (their own budget, or the day's ceiling for all users), say so
+    # before the microphone opens and not after they have spoken.
+    limits.require_room(limits.model_calls, user)
+    # Last, when nothing else can stop the request: count the token, or
+    # refuse it unminted (429).
+    limits.spend(limits.speech_tokens, user)
 
     use_legacy = os.getenv("NARRATION_USE_LEGACY_SESSIONS", "").strip() in ("1", "true", "yes")
     if use_legacy:
@@ -177,6 +202,8 @@ async def _mint_transcription_session_token(api_key: str, req: TokenRequest) -> 
     noise-reduction profile) once connected.
     """
     payload: Dict[str, Any] = {
+        # Beside "session", not inside it: how long the token can open one.
+        "expires_after": limits.speech_token_lifetime(),
         "session": {
             "type": "transcription",
             "audio": {
@@ -187,10 +214,10 @@ async def _mint_transcription_session_token(api_key: str, req: TokenRequest) -> 
         }
     }
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with httpx.AsyncClient(timeout=15.0, transport=_transport) as client:
         try:
             resp = await client.post(
-                "https://api.openai.com/v1/realtime/client_secrets",
+                OPENAI_CLIENT_SECRETS_URL,
                 headers={
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
@@ -240,6 +267,7 @@ async def _mint_legacy_session_token(api_key: str, req: TokenRequest) -> Dict[st
     `output_modalities` and nests everything under `session`.
     """
     payload: Dict[str, Any] = {
+        "expires_after": limits.speech_token_lifetime(),
         "session": {
             "type": "realtime",
             "model": req.model,
@@ -248,10 +276,10 @@ async def _mint_legacy_session_token(api_key: str, req: TokenRequest) -> Dict[st
         }
     }
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with httpx.AsyncClient(timeout=15.0, transport=_transport) as client:
         try:
             resp = await client.post(
-                "https://api.openai.com/v1/realtime/client_secrets",
+                OPENAI_CLIENT_SECRETS_URL,
                 headers={
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
@@ -596,7 +624,7 @@ async def _call_claude_finalize(api_key: str, prompt: str) -> List[Dict[str, Any
     """
     model = os.getenv("NARRATION_SLOW_MODEL", "claude-sonnet-4-5-20250929")
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, transport=_transport) as client:
         resp = await client.post(
             "https://api.anthropic.com/v1/messages",
             headers={

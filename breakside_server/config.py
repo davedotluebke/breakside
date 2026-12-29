@@ -255,6 +255,25 @@ NARRATION_MODEL_CALLS_PER_USER_PER_DAY = _int_setting(
 # speech-token route, so that nobody records what could not be worked out.
 # 0 closes narration's model side without touching a key.
 NARRATION_MODEL_CALLS_PER_DAY = _int_setting("NARRATION_MODEL_CALLS_PER_DAY", 3000)
+#
+# Speech tokens: POST /api/narration/token. A recording takes one before it
+# makes its model call, and a recording that is stopped at once, or hears
+# nothing, takes one and makes no model call: so these are no tighter than
+# the limits above, and a little wider. All users together again fail
+# closed, and 0 closes the speech side.
+NARRATION_SPEECH_TOKENS_PER_USER_PER_MINUTE = _int_setting(
+    "NARRATION_SPEECH_TOKENS_PER_USER_PER_MINUTE", 30)
+NARRATION_SPEECH_TOKENS_PER_USER_PER_DAY = _int_setting(
+    "NARRATION_SPEECH_TOKENS_PER_USER_PER_DAY", 2000)
+NARRATION_SPEECH_TOKENS_PER_DAY = _int_setting("NARRATION_SPEECH_TOKENS_PER_DAY", 4000)
+# How long a minted speech token can open a session at the provider, in
+# seconds, counted from when it was made. The app opens its session as soon
+# as it has the token and gives up on the connection after ten seconds, so
+# half a minute is ample. The provider takes 10 to 7200 and uses 600 when it
+# is told nothing; a session that has started runs on after its token has
+# run out.
+NARRATION_SPEECH_TOKEN_SECONDS = _int_setting(
+    "NARRATION_SPEECH_TOKEN_SECONDS", 30, minimum=10, maximum=7200)
 
 # =============================================================================
 # Team mailing lists (Comms Phase 0 — see TODO.Comms.md)
