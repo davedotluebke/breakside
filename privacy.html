@@ -319,12 +319,14 @@
                             Amazon's mail service, below, delivers it. When you create an account on a
                             team's invite page, or sign in with Google there, Supabase receives that
                             page's address as well, which contains the invite code; for a new account,
-                            the link in the confirming message begins with that address. Apart from
+                            the link in the confirming message contains that address. Apart from
                             that code, no team, player, or game data is ever stored with them.
                         </li>
                         <li>
                             <strong>Google</strong> — only if you choose "Sign in with Google", in
-                            which case Google handles that sign-in.
+                            which case Google handles that sign-in. If you choose it on a team's
+                            invite page, Google receives that page's address too, which contains the
+                            invite code.
                         </li>
                         <li>
                             <strong>Google Sheets</strong> — only if you choose Google Sheets in the
