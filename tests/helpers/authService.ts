@@ -24,6 +24,11 @@
  *                                    same one again
  *   POST /logout                     204
  *   GET, PUT /user                   the sample user
+ *   GET /authorize                   with `google`: straight back to the page
+ *                                    the request names, with a session in
+ *                                    the fragment, as the real service sends
+ *                                    a visitor back once Google has let them
+ *                                    in; without it, 404
  *   anything else                    404, so a call nobody expected shows up
  *
  * With `requireToken`, sign-up, password sign-in, reset and resend behave
@@ -54,6 +59,12 @@ export interface AuthServiceOptions {
    * kind it was made for ('signup', 'recovery', …). Each works once.
    */
   mailLinks?: Record<string, string>;
+  /**
+   * The address of the account a Google sign-in comes back as. The page
+   * leaves for the sign-in service (GET /authorize), which would hand the
+   * visitor to Google; the stand-in sends them straight back.
+   */
+  google?: string;
 }
 
 /** The challenge token a recorded call carried, or undefined. */
@@ -176,6 +187,20 @@ export async function stubAuthService(page: Page, options: AuthServiceOptions = 
     }
     if ((call.method === 'GET' || call.method === 'PUT') && call.path === '/user') {
       return json(route, 200, sampleUser('sam@example.org'));
+    }
+    if (call.method === 'GET' && call.path === '/authorize' && options.google) {
+      const session = sessionFor(options.google);
+      const fragment = new URLSearchParams({
+        access_token: session.access_token,
+        expires_at: String(session.expires_at),
+        expires_in: String(session.expires_in),
+        refresh_token: session.refresh_token,
+        token_type: session.token_type,
+      });
+      return route.fulfill({
+        status: 302,
+        headers: { location: `${url.searchParams.get('redirect_to')}#${fragment}` },
+      });
     }
     return json(route, 404, { code: 404, msg: `No stub for ${call.method} ${call.path}` });
   });

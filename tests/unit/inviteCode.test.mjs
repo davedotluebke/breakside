@@ -90,6 +90,88 @@ test('a path that is not a code does not fall back to the query', () => {
     assert.equal(invite.fromAddress('/join/abcd-1234', '?code=WXYZ9876'), null);
 });
 
+// ── the note for the way back from Google ──────────────────────────────
+
+/** A stand-in for localStorage. */
+function storageWith(entries = {}) {
+    const held = new Map(Object.entries(entries));
+    return {
+        getItem: key => (held.has(key) ? held.get(key) : null),
+        setItem: (key, value) => { held.set(key, String(value)); },
+        removeItem: (key) => { held.delete(key); },
+        has: key => held.has(key),
+    };
+}
+
+const NOTE = 'pendingInviteCode';
+const NOON = Date.parse('2026-06-01T12:00:00Z');
+const MINUTE = 60 * 1000;
+
+test('a note left for an invite finishes that invite, once', () => {
+    const storage = storageWith();
+    invite.keepForReturn(storage, 'ABCD1234', NOON);
+    assert.equal(invite.takeReturn(storage, 'ABCD1234', NOON + 2 * MINUTE), true);
+    assert.equal(storage.has(NOTE), false, 'the note is used up');
+    assert.equal(invite.takeReturn(storage, 'ABCD1234', NOON + 3 * MINUTE), false);
+});
+
+test('it finishes no other invite, and is used up by the look', () => {
+    const storage = storageWith();
+    invite.keepForReturn(storage, 'ABCD1234', NOON);
+    assert.equal(invite.takeReturn(storage, 'WXYZ9876', NOON + MINUTE), false);
+    assert.equal(storage.has(NOTE), false);
+    // Not kept for the right invite either, once another page has looked.
+    assert.equal(invite.takeReturn(storage, 'ABCD1234', NOON + MINUTE), false);
+});
+
+test('it is good for ten minutes, and not from before it was left', () => {
+    for (const [after, good] of [[0, true], [10 * MINUTE, true], [10 * MINUTE + 1, false], [24 * 60 * MINUTE, false], [-1, false]]) {
+        const storage = storageWith();
+        invite.keepForReturn(storage, 'ABCD1234', NOON);
+        assert.equal(invite.takeReturn(storage, 'ABCD1234', NOON + after), good, `${after} ms after`);
+        assert.equal(storage.has(NOTE), false);
+    }
+});
+
+test('a page opened for no invite uses the note up all the same', () => {
+    const storage = storageWith();
+    invite.keepForReturn(storage, 'ABCD1234', NOON);
+    assert.equal(invite.takeReturn(storage, null, NOON + MINUTE), false);
+    assert.equal(storage.has(NOTE), false);
+});
+
+test('a note in any other form counts for nothing, and is removed', () => {
+    for (const kept of [
+        'ABCD1234',                                   // as an older page kept it: the bare code
+        '12345678',
+        '"ABCD1234"',
+        '{"code":"ABCD1234"}',                        // no time
+        '{"code":"ABCD1234","at":"' + NOON + '"}',    // the time as text
+        '{"code":"ABCD-1234","at":' + NOON + '}',
+        '{"at":' + NOON + '}',
+        '[]', 'null', '{', '',
+    ]) {
+        const storage = storageWith({ [NOTE]: kept });
+        assert.equal(invite.takeReturn(storage, 'ABCD1234', NOON + MINUTE), false, kept);
+        assert.equal(storage.has(NOTE), false, kept);
+    }
+});
+
+test('a note for the code in small letters is a note for the code', () => {
+    const storage = storageWith({ [NOTE]: JSON.stringify({ code: 'abcd1234', at: NOON }) });
+    assert.equal(invite.takeReturn(storage, 'ABCD1234', NOON + MINUTE), true);
+});
+
+test('storage that cannot be used means no note, and no error', () => {
+    const broken = {
+        getItem() { throw new Error('storage is off'); },
+        setItem() { throw new Error('storage is off'); },
+        removeItem() { throw new Error('storage is off'); },
+    };
+    assert.doesNotThrow(() => invite.keepForReturn(broken, 'ABCD1234', NOON));
+    assert.equal(invite.takeReturn(broken, 'ABCD1234', NOON), false);
+});
+
 // ── the page uses it ───────────────────────────────────────────────────
 
 test('the invite page loads the script before its own, and reads its code through it', () => {
@@ -104,6 +186,21 @@ test('the invite page loads the script before its own, and reads its code throug
     // Nothing else in the page's script takes a code out of the address.
     assert.doesNotMatch(code, /\.get\(\s*['"]code['"]\s*\)/);
     assert.doesNotMatch(code, /\/join\\\//);
+});
+
+test('the invite page joins from three places only: the button, its own forms, the way back from Google', () => {
+    const code = scriptCode(read('landing/join.js'));
+    const calls = code.split('\n').filter(line => /redeemInvite\(\)/.test(line) && !/function redeemInvite/.test(line));
+    // Two forms (sign in, create account), and two places that finish the
+    // return from Google: as the page loads, or when its session arrives late.
+    assert.equal(calls.length, 4, calls.join('\n'));
+    assert.match(code, /joinTeamBtn\?\.addEventListener\('click', redeemInvite\)/);
+    // The two that follow a sign-in the page did not see happen are behind
+    // the note, and use it up.
+    const guarded = code.match(/if \((?:event === 'SIGNED_IN' && )?finishJoinOnReturn\) \{\s*finishJoinOnReturn = false;\s*redeemInvite\(\);/g) || [];
+    assert.equal(guarded.length, 2);
+    // The page reads and writes the note through the script, never by itself.
+    assert.doesNotMatch(code, /pendingInviteCode/);
 });
 
 test('the invite page puts the code into an API address encoded, every time', () => {
