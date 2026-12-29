@@ -3443,7 +3443,7 @@ env var away, and the abuse case is unchanged.
 
 ```
 auth/
-├── config.js         # Supabase URL and anon key; the sign-in check's site key
+├── config.js         # Supabase URL and public (publishable) API key; the sign-in check's site key
 ├── auth.js           # Supabase client, session management
 ├── captcha.js        # The sign-in check (§ Sign-in check)
 └── loginScreen.js    # Login/signup UI component
