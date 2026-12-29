@@ -565,6 +565,48 @@ def reindex_games(game_ids: Iterable[str]) -> bool:
         return changed
 
 
+def remove_game_from_index(game_id: str) -> bool:
+    """Take a deleted game out of the index: its ``gameRoster`` row, and its
+    place on its team's ``teamGames`` list and on each player's
+    ``playerGames`` list. A list left empty goes with it, as a rebuild would
+    write none. ``playerTeams`` is about rosters and is left as it is.
+
+    Called by ``game_storage.delete_game``, so that the lists made from
+    these buckets stop naming the game, and the row that says who played in
+    it does not stay on the server after the game is gone.
+
+    Idempotent. Returns True if the index changed.
+    """
+    with entity_lock(_INDEX_LOCK_KEY):
+        index = _load_index()
+        if index.get("lastRebuilt") is None:
+            # No index yet: the next reader builds it from the documents,
+            # and this game is no longer one of them.
+            return False
+
+        changed = False
+        game_roster = index.setdefault("gameRoster", {})
+        if game_id in game_roster:
+            del game_roster[game_id]
+            changed = True
+
+        for bucket in ("teamGames", "playerGames"):
+            rows = index.setdefault(bucket, {})
+            for key, games in list(rows.items()):
+                if not isinstance(games, list) or game_id not in games:
+                    continue
+                kept = [g for g in games if g != game_id]
+                if kept:
+                    rows[key] = kept
+                else:
+                    del rows[key]
+                changed = True
+
+        if changed:
+            _save_index(index)
+        return changed
+
+
 def remove_team_from_index(team_id: str, game_ids: List[str]) -> bool:
     """Drop an erased team and its games from every index bucket.
 

@@ -15,7 +15,7 @@ from . import tombstones
 from ._config import config
 from .file_utils import atomic_write_json
 from .game_conflict import play_token, resolve_divergence
-from .index_storage import update_index_for_game
+from .index_storage import remove_game_from_index, update_index_for_game
 
 logger = logging.getLogger(__name__)
 
@@ -808,11 +808,23 @@ def game_exists(game_id: str) -> bool:
 
 def delete_game(game_id: str) -> bool:
     """
-    Delete a game and all its versions.
-    
+    Delete a game and all its versions, and take it out of the index.
+
+    The index follows the files: once the game's current file is gone the
+    game is on no list of the index (``remove_game_from_index``), and that
+    holds when the folder could only be removed in part, and when there was
+    no folder and only rows. A game whose current file is still there after
+    a failed delete keeps its rows: it is still a game.
+
+    Under the save lock, as every other change to a game is. A save of this
+    game that is under way finishes first, and what it stored and indexed
+    goes with the game; one that begins afterwards stores the game anew and
+    indexes it. Without the lock a delete in the middle of a save could take
+    out the rows that the save was about to write, or leave them.
+
     Args:
         game_id: Unique game identifier
-        
+
     Returns:
         True if game was deleted, False if it didn't exist
     """
@@ -820,11 +832,16 @@ def delete_game(game_id: str) -> bool:
         game_dir = _safe_game_dir(game_id)
     except FileNotFoundError:
         return False
-    if not game_dir.exists():
-        return False
 
-    shutil.rmtree(game_dir)
-    return True
+    with _SAVE_LOCK:
+        existed = game_dir.exists()
+        try:
+            if existed:
+                shutil.rmtree(game_dir)
+        finally:
+            if not (game_dir / "current.json").exists():
+                remove_game_from_index(game_id)
+    return existed
 
 
 def list_all_games() -> List[Dict[str, Any]]:

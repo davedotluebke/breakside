@@ -59,6 +59,7 @@ from .index_storage import (
     update_index_for_game,
     update_index_for_team,
     replace_player_in_index,
+    remove_game_from_index,
     remove_team_from_index,
 )
 
@@ -285,6 +286,7 @@ __all__ = [
     "update_index_for_game",
     "update_index_for_team",
     "replace_player_in_index",
+    "remove_game_from_index",
     "remove_team_from_index",
     # Erasure (true deletion — see storage/erasure.py)
     "ErasureBlocked",
