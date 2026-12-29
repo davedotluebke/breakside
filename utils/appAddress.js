@@ -19,35 +19,69 @@
  *     another path: not if /boot.js never arrived, and not in the moment
  *     between asking the browser to leave and the browser leaving.
  *
+ * One kind of address is not the app's even at the root: a link from a
+ * sign-in mail (…#token_hash=<hash>&type=<kind>). It comes back to the page
+ * that asked for the mail, which for the app is this one, and it is finished
+ * on a page of its own, landing/confirm.html, where its reader presses a
+ * button first (landing/confirm.js says why). Both guards send such an
+ * address there, with the address it came to as ?next= and the fragment as
+ * it is; and because this one throws, no module of the app ever sees the
+ * token, and the app's own start-up cannot send the page somewhere else
+ * while the browser is on its way. ARCHITECTURE.md § Sign-in mail links.
+ *
  * No imports, on purpose: whatever this file imported would run before it.
  * tests/unit/appAddress.test.mjs keeps it first, import-free, and in step
- * with /boot.js.
+ * with /boot.js; tests/unit/mailLink.test.mjs holds the mail-link rule to
+ * /boot.js's and landing/mailLink.js's.
  */
+
+/** The page a link from a sign-in mail is finished on. */
+export const MAIL_LINK_PAGE = '/landing/confirm.html';
 
 /** Is this a path the app runs at? */
 export function isAppAddress(pathname) {
     return pathname === '/' || pathname === '/index.html';
 }
 
-/**
- * Where a page opened at another path belongs: the root, with its query and
- * its fragment. Always a path on this site: it begins with one slash, and
- * what follows that slash is '?', '#' or nothing.
- */
-export function appAddressFor(location) {
-    return '/' + (location.search || '') + (location.hash || '');
+/** Does this fragment carry a link from a sign-in mail? */
+export function carriesMailLink(hash) {
+    return /(?:^#|&)token_hash=/.test(hash || '');
 }
 
 /**
- * Send the page to the app's address if it is anywhere else.
+ * Where a page that is not at the app's address belongs. Always a path on
+ * this site, and one of three:
+ *
+ *   - a link from a sign-in mail: the page that finishes it, with the
+ *     address the link came to (encoded, as ?next=) and the fragment;
+ *   - this page answering in place of that one, which the static origin does
+ *     for a file it does not have: the root with nothing. Sending the link
+ *     on would only come back here, without end; left alone, it can still be
+ *     used on another try;
+ *   - anything else: the root, with the query and the fragment. It begins
+ *     with one slash, and what follows that slash is '?', '#' or nothing.
+ */
+export function appAddressFor(location) {
+    const search = location.search || '';
+    const hash = location.hash || '';
+    if (location.pathname === MAIL_LINK_PAGE) return '/';
+    if (carriesMailLink(hash)) {
+        return MAIL_LINK_PAGE + '?next=' + encodeURIComponent(location.pathname + search) + hash;
+    }
+    return '/' + search + hash;
+}
+
+/**
+ * Send the page where it belongs if that is not here: it is at another
+ * path, or it carries a link from a sign-in mail.
  * @returns {boolean} true if the page is leaving
  */
 export function leaveUnlessAtAppAddress(location) {
-    if (isAppAddress(location.pathname)) return false;
+    if (isAppAddress(location.pathname) && !carriesMailLink(location.hash)) return false;
     location.replace(appAddressFor(location));
     return true;
 }
 
 if (typeof window !== 'undefined' && window.location && leaveUnlessAtAppAddress(window.location)) {
-    throw new Error('Breakside runs only at the root of its site. Going there; nothing else was started.');
+    throw new Error('Breakside runs only at the root of its site, and a link from a sign-in mail is finished on its own page. Going where this address belongs; nothing else was started.');
 }

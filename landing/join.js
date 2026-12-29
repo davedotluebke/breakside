@@ -442,8 +442,10 @@ signupForm?.addEventListener('submit', async (e) => {
             email,
             password,
             options: {
-                // Redirect back to this join page after email confirmation
-                emailRedirectTo: window.location.href,
+                // The confirmation mail's link comes back to this join page,
+                // invite code and all. Without a fragment: the mail puts the
+                // link's own token there (docs/sign-in-mail-templates.md).
+                emailRedirectTo: window.location.origin + window.location.pathname + window.location.search,
                 captchaToken,
             }
         });
@@ -524,6 +526,13 @@ switchAccountBtn?.addEventListener('click', async () => {
 // =============================================================================
 
 async function initialize() {
+    // A link from a sign-in mail (…#token_hash=…&type=…) that came back to
+    // this page is finished on the confirm page, and mailLink.js, the first
+    // script of this page, has already asked the browser to go there. Start
+    // nothing in the moment before it does; the confirm page sends the
+    // visitor back here, signed in, with the invite still in the address.
+    if (window.BREAKSIDE_MAIL_LINK && window.BREAKSIDE_MAIL_LINK.leaving) return;
+
     // Get invite code from URL
     inviteCode = getInviteCodeFromURL();
     

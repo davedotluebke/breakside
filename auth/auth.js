@@ -692,8 +692,17 @@ async function signUp(email, password, name) {
     }
     
     try {
-        const options = {};
-        
+        const options = {
+            // Where the confirmation mail's link comes back to: this site's
+            // root, which is the app (see resetPassword below for why not a
+            // path under it). Said outright so that an account made on a
+            // staging or local copy is confirmed on that copy. Left out, the
+            // sign-in service goes by the request's Referer header where it
+            // has one, and by its own Site URL (production) where a browser
+            // sends none.
+            emailRedirectTo: `${window.location.origin}/`,
+        };
+
         // Include name in user metadata if provided
         if (name) {
             options.data = { full_name: name };

@@ -18,6 +18,8 @@
  *     reaches the sign-in service;
  *   - the landing, join, docs and privacy pages load with nothing refused;
  *   - short links still land where they should;
+ *   - a link from a sign-in mail is sent on to the confirm page and finished
+ *     there (tests/scenarios/38-mail-links.spec.ts is that page in full);
  *   - a page opened at any other path the site has no file for is sent to
  *     the app's own address, and nothing of the app runs before it gets
  *     there, with or without the start-up script;
@@ -596,6 +598,43 @@ test.describe('the site under its content security policy, enforced', () => {
     await expect.poll(() => page.evaluate(() => localStorage.getItem('breakside_api_url'))).toBe(BACKEND_URL);
 
     expect(refused).toEqual([]);
+  });
+
+  test('a link from a sign-in mail is sent on to the confirm page, and finished there', async ({ page, refused }) => {
+    await stubFonts(page);
+    const TOKEN = '3f9a1c0b7e2d4a6895c1f0e3b2a7d4c6918e5f0a3b7c2d1e4f6a8b90';
+    const calls = await stubAuthService(page, { mailLinks: { [TOKEN]: 'recovery' } });
+    const onConfirmPage = (url: URL) => url.pathname === '/landing/confirm.html' && url.search === '' && url.hash === '';
+
+    // The link comes back to the landing page, whose first script sends it on.
+    await page.goto(`/landing/?reset=true#token_hash=${TOKEN}&type=recovery`);
+    await page.waitForURL(onConfirmPage);
+    await expect(page.locator('#readyTitle')).toHaveText('Reset your password');
+    // The page came with the policy, and its stylesheets were applied.
+    expect((await page.request.get('/landing/confirm.html')).headers()['content-security-policy']).toBeTruthy();
+    expect(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--outside-fonts').trim())).toBe('loaded');
+    await expect(page.locator('#readyState')).toHaveCSS('text-align', 'center');
+
+    // The press reaches the sign-in service, and so does the new password.
+    await page.click('#confirmBtn');
+    await expect(page.locator('#passwordState')).toBeVisible();
+    await typeInto(page, '#newPassword', 'eight-88');
+    await typeInto(page, '#newPasswordConfirm', 'eight-88');
+    await page.click('#passwordBtn');
+    await expect(page.locator('#doneTitle')).toHaveText('Your new password is set');
+    expect(callsTo(calls, '/verify')).toHaveLength(1);
+    expect(calls.filter(call => call.method === 'PUT' && call.path === '/user')).toHaveLength(1);
+
+    // The same link at the app's own address: the start-up script sends it
+    // on before anything of the app runs. It was used above, and says so.
+    await page.goto(`/?api=${encodeURIComponent(BACKEND_URL)}#token_hash=${TOKEN}&type=recovery`);
+    await page.waitForURL(onConfirmPage);
+    await page.click('#confirmBtn');
+    await expect(page.locator('#spentState')).toBeVisible();
+    expect(await inlineHandler(page)).toBe('did not run');
+
+    await expect.poll(() => refused.some(v => v.directive === 'script-src-attr')).toBe(true);
+    expect(refused.filter(v => !['script-src-attr', 'console'].includes(v.directive))).toEqual([]);
   });
 
   test('a page opened at a path the site has no file for is sent to the app\'s own address', async ({ page, refused }) => {

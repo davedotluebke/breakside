@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex">
+    <title>Confirm - Breakside</title>
+
+    <!-- The page a link from a sign-in mail is finished on (see
+         landing/confirm.js). This script comes FIRST, before every other
+         one: it reads the link from the address and takes it off, so that
+         nothing loaded after it finds a token there. -->
+    <script src="/landing/mailLink.js"></script>
+
+    <!-- Favicons -->
+    <link rel="icon" type="image/x-icon" href="/images/favicon.ico">
+    <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32.png">
+    <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16.png">
+    <link rel="apple-touch-icon" sizes="192x192" href="/images/favicon-192x192.png">
+
+    <!-- Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+
+    <!-- Supabase JS Client — vendored, NOT a CDN (see vendor/supabase-js.min.js) -->
+    <script src="/vendor/supabase-js.min.js"></script>
+
+    <!-- Absolute paths, as on the join page. -->
+    <link rel="stylesheet" href="/landing/landing.css">
+    <link rel="stylesheet" href="/landing/confirm.css">
+</head>
+<body>
+    <!-- Navigation -->
+    <nav class="main-nav">
+        <div class="nav-content">
+            <a href="/" class="nav-logo">
+                <img src="/images/logo.wordmark.png" alt="Breakside" class="nav-logo-img">
+            </a>
+            <div class="nav-links">
+                <a href="/landing/" class="nav-link">Home</a>
+            </div>
+        </div>
+    </nav>
+
+    <main class="confirm-page">
+        <!-- Until confirm.js has looked at the link -->
+        <div id="loadingState" class="confirm-card">
+            <p class="confirm-lede">One moment...</p>
+            <noscript>
+                <p class="confirm-lede">This page needs JavaScript to finish the link from your mail.</p>
+            </noscript>
+        </div>
+
+        <!-- A link is here and waits for the press. The words are set by
+             confirm.js for the kind of link it is. -->
+        <div id="readyState" class="confirm-card hidden">
+            <h1 id="readyTitle">Finish your link</h1>
+            <p id="readyLede" class="confirm-lede">Press the button to finish.</p>
+            <button type="button" id="confirmBtn" class="btn btn-primary btn-full">Continue</button>
+            <p class="confirm-note">The link in your mail works once. It is used only when you press the button.</p>
+            <div id="readyMessage" class="auth-message hidden" role="alert"></div>
+        </div>
+
+        <!-- A reset link (or an invitation), once it is finished: the new password -->
+        <div id="passwordState" class="confirm-card hidden">
+            <h1 id="passwordTitle">Set a new password</h1>
+            <p id="passwordLede" class="confirm-lede">You're signed in through your reset link. Choose a new password to finish.</p>
+            <form id="passwordForm" class="auth-form" novalidate>
+                <div class="form-group">
+                    <label for="accountEmail">Account</label>
+                    <!-- Read-only, so a password manager pairs the new
+                         password with the right account. -->
+                    <input type="email" id="accountEmail" autocomplete="username" readonly tabindex="-1">
+                </div>
+                <div class="form-group">
+                    <label for="newPassword">New password</label>
+                    <input type="password" id="newPassword" required minlength="8" placeholder="At least 8 characters" autocomplete="new-password">
+                </div>
+                <div class="form-group">
+                    <label for="newPasswordConfirm">Confirm new password</label>
+                    <input type="password" id="newPasswordConfirm" required placeholder="Confirm your new password" autocomplete="new-password">
+                </div>
+                <label id="signOutOthersRow" class="confirm-check">
+                    <input type="checkbox" id="signOutOthers">
+                    <span>Sign out my other devices</span>
+                </label>
+                <button type="submit" id="passwordBtn" class="btn btn-primary btn-full">Save new password</button>
+            </form>
+            <div id="passwordMessage" class="auth-message hidden" role="alert"></div>
+        </div>
+
+        <!-- Finished, and nowhere to be sent on its own -->
+        <div id="doneState" class="confirm-card hidden">
+            <!-- The headings of the two endings take the focus from script
+                 (confirm.js), so that what happened is the next thing read. -->
+            <h1 id="doneTitle" tabindex="-1">Done</h1>
+            <p id="doneText" class="confirm-lede"></p>
+            <a id="doneLink" href="/" class="btn btn-primary btn-full">Open Breakside</a>
+        </div>
+
+        <!-- The sign-in service refused the link: used already, or run out -->
+        <div id="spentState" class="confirm-card hidden">
+            <h1 id="spentTitle" tabindex="-1">This link can't be used any more</h1>
+            <p class="confirm-lede">It has already been used, or it has run out. A link from a Breakside mail works once, and only for a limited time.</p>
+            <div id="spentSignedIn" class="confirm-signed-in hidden">
+                <p class="confirm-lede">You are signed in on this device as <strong id="spentEmail"></strong>.</p>
+                <a id="spentOpenLink" href="/" class="btn btn-primary btn-full">Open Breakside</a>
+            </div>
+            <form id="resendForm" class="auth-form hidden" novalidate>
+                <p id="resendLede" class="auth-info">Enter your email address and we will send a new link.</p>
+                <div class="form-group">
+                    <label for="resendEmail">Email</label>
+                    <input type="email" id="resendEmail" required placeholder="you@example.com" autocomplete="email">
+                </div>
+                <button type="submit" id="resendBtn" class="btn btn-secondary btn-full">Send a new link</button>
+            </form>
+            <p id="spentOther" class="confirm-note hidden">Ask for a new one the same way you asked for this one.</p>
+            <div id="spentMessage" class="auth-message hidden" role="status"></div>
+            <a href="/landing/" class="confirm-back">Go to the sign-in page</a>
+        </div>
+
+        <!-- Opened without a link, or with one that is not whole -->
+        <div id="nothingState" class="confirm-card hidden">
+            <h1>Nothing to finish here</h1>
+            <p class="confirm-lede">This page finishes a link from a Breakside mail. It was opened without one, or with one that is incomplete. Open the link in the mail again; if you copy the address, copy all of it.</p>
+            <a href="/landing/" class="btn btn-primary btn-full">Go to Breakside</a>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="footer">
+        <div class="footer-content">
+            <div class="footer-brand">
+                <img src="/images/logo.wordmark.dark.png" alt="Breakside" class="footer-logo">
+            </div>
+            <p class="footer-copy">&copy; 2024 Breakside. Open source under MIT License.</p>
+        </div>
+    </footer>
+
+    <script src="/landing/supabaseInit.js"></script>
+    <script src="/landing/captcha.js"></script>
+    <script src="/landing/confirm.js"></script>
+</body>
+</html>

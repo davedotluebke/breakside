@@ -26,6 +26,9 @@ const FILES = [
     'landing/join.js',
     'landing/join.html',
     'landing/index.html',
+    'landing/mailLink.js',
+    'landing/confirm.js',
+    'landing/confirm.html',
 ];
 
 function withoutComments(source) {
