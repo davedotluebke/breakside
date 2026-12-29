@@ -34,6 +34,7 @@ import { hydrateGame } from '../store/models.js';
 import { gameStatus } from '../store/gameInfo.js';
 import { applyTheme, isDark } from '../utils/theme.js';
 import { setGuestStatsLevel } from '../utils/statsAudience.js';
+import { newIdTable } from '../utils/idTable.js';
 import { showScreen } from '../screens/navigation.js';
 import { showGameSummaryForShare, refreshGameSummaryForShare } from './gameSummary.js';
 import { renderShareEvent } from './shareEventScreen.js';
@@ -57,11 +58,15 @@ let pollingInterval = null;
 let gameOnBadge = null;    // the game the status badge describes (caps move with the clock)
 // Player id → display name (nickname preferred), from the roster snapshot
 // of the game on screen.
-let playerIdToName = {};
+// Keyed by a player id from the shared game: a table without a prototype
+// (utils/idTable.js), so an id is found only if the roster holds it.
+let playerIdToName = newIdTable();
 
 // Event mode (the hash opened an event). `games` holds the hydrated games
 // fetched so far, keyed by id; `stamps` the version each was fetched at.
-let eventShare = null;   // { event, cards, games: {}, stamps: {} }
+// Both are keyed by a game id, which the address can supply (&game=<id>):
+// tables without a prototype, as above.
+let eventShare = null;   // { event, cards, games, stamps }
 let currentGameId = null; // the event's game on screen, or null = the event screen
 let eventLoadInFlight = false;
 let popstateWired = false;
@@ -72,6 +77,11 @@ const $ = id => document.getElementById(id);
  * The share hash when the current URL is a share link, else null.
  * /view/<hash> is the canonical form (what the Share dialog mints);
  * ?share=<hash> is accepted too.
+ *
+ * The theme asks the same question twice, before the first paint (/boot.js)
+ * and after it (isShareRoute() in utils/theme.js), each with a copy of this
+ * rule. tests/unit/boot.test.mjs runs the three side by side, address by
+ * address; a change here is a change in all three.
  */
 function matchShareRoute() {
     const m = location.pathname.match(/^\/view\/([A-Za-z0-9]+)\/?$/);
@@ -91,7 +101,7 @@ function startShareGuest(hash) {
 
     // Theme: utils/theme.js getPreference() knows it is on a share route and
     // ranks the guest's own footer toggle above the app setting, and the
-    // device above the app's dark default; index.html's pre-paint boot
+    // device above the app's dark default; the pre-paint copy in /boot.js
     // makes the same call. Nothing to apply here — only the footer to wire.
     wireGuestFooter();
 
@@ -117,8 +127,9 @@ function startShareGuest(hash) {
     });
 }
 
-// The guest's own theme pick; utils/theme.js reads the same key (and
-// index.html's pre-paint boot), so it wins on every later load too.
+// The guest's own theme pick; utils/theme.js reads the same key (and so does
+// the pre-paint copy in /boot.js), so it wins on every later load too.
+// tests/unit/boot.test.mjs holds the three to one key.
 const GUEST_THEME_KEY = 'breakside_share_theme';
 // The public-page notice is dismissed per browser session: a fresh visit
 // (new tab, next day) shows it again.
@@ -313,7 +324,7 @@ function handleShareDead(status) {
  */
 async function applyEventPayload(body) {
     if (!eventShare) {
-        eventShare = { event: body.event, cards: body.games || [], games: {}, stamps: {} };
+        eventShare = { event: body.event, cards: body.games || [], games: newIdTable(), stamps: newIdTable() };
         document.body.classList.add('share-event-guest');
         wirePopstate();
     } else {
@@ -494,7 +505,7 @@ function resolveEventName(id, name) {
 }
 
 function indexRosterNames(game) {
-    playerIdToName = {};
+    playerIdToName = newIdTable();
     ((game.rosterSnapshot && game.rosterSnapshot.players) || []).forEach(p => {
         playerIdToName[p.id] = p.nickname || p.name;
     });

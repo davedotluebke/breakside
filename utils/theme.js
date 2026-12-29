@@ -16,11 +16,13 @@
  * So `data-theme` on <html> is always a RESOLVED value: "light" or "dark",
  * never "auto". css/tokens.css therefore needs exactly two blocks.
  *
- * First paint: index.html carries a tiny inline copy of the read-and-apply
- * step in <head> (see "theme boot" there) so the attribute is set before the
- * first pixel. Without it the app paints white and then snaps to black — the
- * worst version of dark mode. This module re-applies on load (idempotent) and
- * then owns every later change.
+ * First paint: /boot.js, the classic script index.html loads from <head>,
+ * carries a small copy of the read-and-apply step so the attribute is set
+ * before the first pixel. Without it the app paints white and then snaps to
+ * black — the worst version of dark mode. It also swaps the images the page
+ * ships with (the splash wordmark) as they are parsed, using the same
+ * data-light-src bookkeeping as applyImages() below. This module re-applies
+ * on load (idempotent) and then owns every later change.
  *
  * Dark mode is a real power feature here, not just taste: --surface-page is
  * #000, and on the OLED phone that's propped on a sideline for two hours an
@@ -54,7 +56,8 @@ const darkQuery = typeof window.matchMedia === 'function'
  * the app is used outdoors on a phone for hours at a stretch, and true black
  * is the battery-cheapest thing to show on an OLED panel, so dark is the
  * better default even for a user whose device is set to light. Changing this
- * means changing the pre-paint copy in index.html too.
+ * means changing the pre-paint copy in /boot.js too (tests/unit/boot.test.mjs
+ * runs the two side by side and fails when they resolve differently).
  */
 function getPreference() {
     const share = isShareRoute();
@@ -71,17 +74,21 @@ function getPreference() {
         if (VALID.includes(v)) return v;
     } catch (e) { /* fall through to the default */ }
     // Unset: the app is dark for sideline battery life; a spectator on a
-    // share link just follows the device. index.html's pre-paint boot makes
-    // the same call.
+    // share link just follows the device. The pre-paint copy in /boot.js
+    // makes the same call.
     return share ? 'auto' : 'dark';
 }
 
-// Share links (/view/<hash>, booted as /?share=<hash> — see
-// teams/shareGuest.js matchShareRoute, which must agree with this).
+// Share links (/view/<hash>, booted as /?share=<hash>). The rule is
+// matchShareRoute()'s in teams/shareGuest.js, which decides whether the app
+// starts as a guest: the whole value of ?share= is a hash, or it is none.
+// The pre-paint copy in /boot.js is the third; tests/unit/boot.test.mjs runs
+// the three side by side.
 const GUEST_KEY = 'breakside_share_theme';
 function isShareRoute() {
-    return /^\/view\/[A-Za-z0-9]+\/?$/.test(location.pathname)
-        || /[?&]share=[A-Za-z0-9]+/.test(location.search);
+    if (/^\/view\/[A-Za-z0-9]+\/?$/.test(location.pathname)) return true;
+    const q = new URLSearchParams(location.search).get('share');
+    return !!q && /^[A-Za-z0-9]+$/.test(q);
 }
 
 /** The preference collapsed against the OS: always 'light' or 'dark'. */
@@ -193,9 +200,9 @@ document.addEventListener('visibilitychange', () => {
 });
 window.addEventListener('pageshow', resyncWithSystem);
 
-// Re-apply on module load. The inline boot script already set data-theme, but
-// it deliberately does not touch <img> (the splash/header images may not be
-// parsed yet) — this call picks those up.
+// Re-apply on module load. /boot.js already set data-theme and swapped the
+// two-tone images the page shipped with; this call brings the browser chrome
+// (meta theme-color) into line and picks up anything it did not reach.
 applyTheme();
 document.addEventListener('DOMContentLoaded', () => applyTheme());
 

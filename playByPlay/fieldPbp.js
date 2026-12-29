@@ -46,7 +46,7 @@ import {
 } from '../utils/possessionSets.js';
 import {
     currentGame, getLatestPoint, getPlayerFromName, isPointInProgress,
-    determineStartingPosition, showPlayerNumbers,
+    determineStartingPosition,
     buildPointPlayerLookup, playerStub,
 } from '../utils/helpers.js';
 import { undoEvent } from '../game/gameLogic.js';
@@ -61,9 +61,10 @@ import { classifyThrowGeometry, reclassifyThrow as reclassifyThrowGeometry } fro
 import {
     geom, W, refreshGeometry, toNorm, clampLoc, inAttackEZ,
     pct as renderPct, toField as renderToField,
-    fieldHTML as renderFieldHTML, createFadeTracker, chipHTML,
+    fieldHTML as renderFieldHTML, createFadeTracker, chipHTML, numberLeadHTML,
     stablePointKey as renderPointKey,
 } from './fieldRender.js';
+import { escapeHtml } from '../utils/escapeHtml.js';
 
 const fieldPbp = (function() {
 
@@ -390,8 +391,7 @@ const fieldPbp = (function() {
         if (!inPoint || !state.point) return '';
         const { labels, possession } = liveSetTarget(state);
         if (!labels.length) return '';
-        const caption = setControlLabel(possession)
-            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const caption = escapeHtml(setControlLabel(possession));
         return `<button class="fp-setbtn${possession && possession.set ? ' on' : ''}" data-setcycle="1" `
             + `title="Tap to cycle sets, long-press for the full list">${caption}</button>`;
     }
@@ -402,7 +402,7 @@ const fieldPbp = (function() {
 
     function modColBodyHTML(state) {
         if (S.pulling) {
-            const sub = S.puller ? S.puller.name : '—';
+            const sub = S.puller ? escapeHtml(S.puller.name) : '—';
             return `<div class="fp-modcol-label">This pull:</div><div class="fp-modcol-sub">${sub}</div>`
                 + PMODS.map(m => `<button class="fp-modbtn ${S.pullMods.includes(m.label) ? 'on' : ''}" data-pmod="${m.label}">${m.label}</button>`).join('');
         }
@@ -421,7 +421,9 @@ const fieldPbp = (function() {
         const le = (window.pbpPossession && state.point)
             ? window.pbpPossession.findLastEditableEvent(state.point) : null;
         if (le) {
-            const nm = p => (p && p.name === UNKNOWN_PLAYER) ? 'Unknown' : (p && p.name) || '';
+            // `sub` is markup (the placeholder above is italic), so a name is
+            // escaped as it goes in.
+            const nm = p => (p && p.name === UNKNOWN_PLAYER) ? 'Unknown' : escapeHtml((p && p.name) || '');
             if (le.type === 'Defense') {
                 label = 'Last D was a:';
                 const kind = le.Callahan_flag ? 'Callahan' : le.interception_flag ? 'interception'
@@ -442,12 +444,12 @@ const fieldPbp = (function() {
 
     function statusText(state, inPoint) {
         if (S.pulling) {
-            const who = S.puller ? `<b>${S.puller.name}</b> pulls — ` : '';
+            const who = S.puller ? `<b>${escapeHtml(S.puller.name)}</b> pulls — ` : '';
             return `${who}time the hang, then tap where it landed (or Brick)`;
         }
         if (!inPoint) return 'Between points — start a point to begin.';
         if (state.mode === 'defense') {
-            if (S.armed && S.dPlacing) return `Tap where <b>${S.armed.name}</b> made the ${S.dPlacing}`;
+            if (S.armed && S.dPlacing) return `Tap where <b>${escapeHtml(S.armed.name)}</b> made the ${S.dPlacing}`;
             if (S.dPlacing) return `<b>${cap(S.dPlacing)}</b> — tap the spot &amp; pick the defender`;
             return 'On defense — pick a D action';
         }
@@ -455,7 +457,7 @@ const fieldPbp = (function() {
         if (S.pending === 'throwaway') return 'Tap where the throwaway landed';
         if (S.armed) {
             const suffix = S.pending === 'drop' ? ' (drop)' : S.pending === 'score' ? ' (score)' : '';
-            return `Tap where <b>${S.armed.name}</b> caught it${suffix}`;
+            return `Tap where <b>${escapeHtml(S.armed.name)}</b> caught it${suffix}`;
         }
         if (S.pending === 'drop') return 'Tap the drop spot, then pick who dropped it';
         if (S.pending === 'catch') return '<b>Catches Pull</b> — tap who caught it (or drag them to the spot)';
@@ -465,9 +467,9 @@ const fieldPbp = (function() {
         if (holder && pickup) {
             // Holder known but not yet placed — prompt for the spot.
             const verb = (pickup && pickup.pullCatch_flag) ? 'caught it' : 'picked it up';
-            return `<b>${holder.name === UNKNOWN_PLAYER ? 'Unknown' : holder.name}</b> has the disc — tap where they ${verb}`;
+            return `<b>${holder.name === UNKNOWN_PLAYER ? 'Unknown' : escapeHtml(holder.name)}</b> has the disc — tap where they ${verb}`;
         }
-        if (holder) return `<b>${holder.name}</b> has the disc`;
+        if (holder) return `<b>${escapeHtml(holder.name)}</b> has the disc`;
         return awaitingPull(state.point)
             ? 'Who picks up the pull? Tap the player (or drag them to the spot)'
             : 'Who picked it up? Tap the player (or drag them to the spot)';
@@ -1095,15 +1097,14 @@ const fieldPbp = (function() {
         const ttl = title || (S.dPlacing === 'interception' ? 'Who intercepted?'
             : S.dPlacing ? `Who got the ${S.dPlacing}?`
             : S.pending === 'drop' ? 'Who dropped it?' : 'Who caught it?');
-        let html = `<div class="fp-picker-ttl">${ttl}</div>`;
+        let html = `<div class="fp-picker-ttl">${escapeHtml(ttl)}</div>`;
         // Entries may be ids or stale names — resolve to the canonical
         // current name (also what excludeName, a live player's .name, expects).
         const lookup = buildPointPlayerLookup(currentGame());
         names.forEach(entry => {
             const { name, obj } = lookup(entry);
             if (excludeName && name === excludeName) return;
-            const lead = (obj.number != null && showPlayerNumbers()) ? `<span class="fp-num">${obj.number}</span>` : '';
-            html += `<div class="fp-chip" data-pname="${name}">${lead}<span class="fp-nm">${name}</span></div>`;
+            html += `<div class="fp-chip" data-pname="${escapeHtml(name)}">${numberLeadHTML(obj)}<span class="fp-nm">${escapeHtml(name)}</span></div>`;
         });
         html += `<div class="fp-chip unknown" data-pname="${UNKNOWN_PLAYER}"><span class="fp-umark">?</span><span class="fp-nm">Unknown</span></div>`;
         m.innerHTML = html;

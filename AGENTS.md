@@ -50,6 +50,8 @@ API auto-routes to `http://localhost:8000` on localhost. `?testMode=true` (local
 ```
 Deploys the **working directory** of the checkout containing the script (not committed state) to S3 and invalidates CloudFront. **Always change the label between redeploys**: the client detects a redeploy by `deployStamp` inequality, and the stamp derives from the label, so a repeated label shows no "Update now" prompt. Only one feature can be on staging at a time. In a shallow clone (cloud sessions start with one), run `git fetch --unshallow origin` first: the stamp refuses otherwise, because the build number would be far too low. `?api=<url>` overrides the API endpoint (saved to localStorage), `?api=reset` clears it.
 
+If `ENFORCE_ON` in `scripts/cloudfront-csp-function.js` names the staging host, staging enforces the content security policy, and a branch cut before 2.34.0 does not work there: its inline start-up scripts and `onclick` attributes are refused, so the page comes up without its theme and with dead buttons, and the only clue is in the console. Rebase such a branch onto `main` before deploying it to staging. See ARCHITECTURE.md § Content security policy.
+
 ### Production deployment
 - **Frontend**: push to `main`. GitHub Actions syncs S3 and invalidates CloudFront. No restart.
 - **Staging is deployed only when asked.** A push to `main` never triggers a staging deploy on its own: another session may own staging for a feature in progress, and some changes (backend-only, or already checked) go to production without a staging pass. After every production deploy, say that staging is now behind (what it carries versus what just shipped) so the maintainer can ask for `./scripts/deploy-staging.sh "<label>"` if wanted.

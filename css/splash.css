@@ -51,17 +51,18 @@
 }
 
 /* Staging only: same visual distinction as the purple header pill, so a splash
-   screenshot can't be mistaken for production. */
+   screenshot can't be mistaken for production. The class is on <html>, set by
+   /boot.js before this stylesheet is applied. */
 #splashScreen .splash-staging-pill {
     display: none;
 }
 
-body.staging #splashScreen {
+html.staging #splashScreen {
     flex-direction: column;
     gap: 18px;
 }
 
-body.staging #splashScreen .splash-staging-pill {
+html.staging #splashScreen .splash-staging-pill {
     display: inline-flex;
     background: var(--brand-purple, #7b68ae);
     color: var(--white, #ffffff);

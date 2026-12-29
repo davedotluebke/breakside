@@ -18,6 +18,8 @@
  *   2. the stored localStorage value;
  *   3. the built-in default.
  */
+import { escapeHtml } from '../utils/escapeHtml.js';
+
 const advancedSettings = (function() {
     const STORAGE_KEY = 'breakside_advanced_settings';
 
@@ -104,9 +106,9 @@ const advancedSettings = (function() {
         'power.standbyTimer': true,
         'power.standbyIdleSec': 60,
         // --- Display ---
-        // auto | light | dark. Applied by utils/theme.js (and by an inline
-        // copy of its resolve step in index.html, so the first paint is already
-        // the right theme). Dark uses a true-black page background, which on an
+        // auto | light | dark. Applied by utils/theme.js (and by a copy of
+        // its resolve step in /boot.js, so the first paint is already the
+        // right theme). Dark uses a true-black page background, which on an
         // OLED phone is a real battery saving over a two-hour game.
         'display.theme': 'dark',
         'display.showPlayerNumbers': true,               // jersey numbers alongside names everywhere
@@ -552,14 +554,6 @@ const advancedSettings = (function() {
             ]
         }
     ];
-
-    function escapeHtml(s) {
-        return String(s == null ? '' : s)
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;');
-    }
 
     function renderField(field) {
         const current = get(field.key);

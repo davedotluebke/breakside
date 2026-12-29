@@ -16,6 +16,7 @@ import {
     buildPointMembership, buildPointPlayerLookup,
 } from '../utils/helpers.js';
 import { getEventPlayerStats } from '../utils/eventStats.js';
+import { newIdTable } from '../utils/idTable.js';
 import { DEFAULT_ROSTER_SORT, nextRosterSort, sortLineRoster } from '../utils/lineRosterSort.js';
 import { clearNextLineSelections, getRunningScores } from '../ui/activePlayersDisplay.js';
 import { setPanelSubtitle, setPanelTitle, isGameScreenVisible } from '../ui/panelSystem.js';
@@ -231,8 +232,8 @@ function handlePanelStatsToggle() {
         const otherGameIds = (currentEvent.gameIds || []).filter(id => id !== game.id);
         const otherGamesEvent = { ...currentEvent, gameIds: otherGameIds };
         getEventPlayerStats(otherGamesEvent)
-            .then(stats => { cachedPanelEventStats = stats || {}; updateSelectLineTable(); })
-            .catch(() => { cachedPanelEventStats = {}; });
+            .then(stats => { cachedPanelEventStats = stats || newIdTable(); updateSelectLineTable(); })
+            .catch(() => { cachedPanelEventStats = newIdTable(); });
     } else {
         cachedPanelEventStats = null;
     }

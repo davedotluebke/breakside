@@ -3,10 +3,17 @@
  * dialog (teams/accountPassword.js): field validation, "does this account
  * even have a password", and the Supabase error → sentence mapping.
  *
+ * Also holds every copy of the minimum length to the module's: the password
+ * inputs in the three pages, and the constant the landing pages' classic
+ * scripts use (they cannot import a module).
+ *
  * Run: node --test 'tests/unit/*.test.mjs'
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 
 import {
     MIN_PASSWORD_LENGTH,
@@ -20,15 +27,21 @@ import {
 // ── validatePasswordChange ──────────────────────────────────────────────
 
 test('accepts a well-formed change', () => {
-    assert.equal(validatePasswordChange({ current: 'old-one', next: 'new-one', confirm: 'new-one' }), null);
+    assert.equal(validatePasswordChange({ current: 'old-one', next: 'new-one-1', confirm: 'new-one-1' }), null);
 });
 
 test('change mode needs the current password first', () => {
-    assert.match(validatePasswordChange({ current: '', next: 'new-one', confirm: 'new-one' }), /current password/i);
+    assert.match(validatePasswordChange({ current: '', next: 'new-one-1', confirm: 'new-one-1' }), /current password/i);
 });
 
 test('recovery mode skips the current password', () => {
-    assert.equal(validatePasswordChange({ next: 'new-one', confirm: 'new-one', requireCurrent: false }), null);
+    assert.equal(validatePasswordChange({ next: 'new-one-1', confirm: 'new-one-1', requireCurrent: false }), null);
+});
+
+test('a new password needs eight characters', () => {
+    assert.equal(MIN_PASSWORD_LENGTH, 8);
+    assert.match(validatePasswordChange({ current: 'x', next: 'seven-7', confirm: 'seven-7' }), /at least 8 characters/);
+    assert.equal(validatePasswordChange({ current: 'x', next: 'eight-88', confirm: 'eight-88' }), null);
 });
 
 test('rejects an empty or short new password', () => {
@@ -39,14 +52,81 @@ test('rejects an empty or short new password', () => {
     assert.equal(validatePasswordChange({ current: 'x', next: exact, confirm: exact }), null);
 });
 
+test('the current password has no minimum', () => {
+    // An account made under an older rule keeps a shorter password until its
+    // owner changes it, and has to be able to type it here.
+    assert.equal(validatePasswordChange({ current: 'old-1', next: 'new-one-1', confirm: 'new-one-1' }), null);
+});
+
 test('rejects a mismatched confirmation', () => {
-    assert.match(validatePasswordChange({ current: 'x', next: 'new-one', confirm: 'new-two' }), /don't match/);
+    assert.match(validatePasswordChange({ current: 'x', next: 'new-one-1', confirm: 'new-two-2' }), /don't match/);
 });
 
 test('rejects reusing the current password (change mode only)', () => {
-    assert.match(validatePasswordChange({ current: 'same-1', next: 'same-1', confirm: 'same-1' }), /different/);
+    assert.match(validatePasswordChange({ current: 'same-one-1', next: 'same-one-1', confirm: 'same-one-1' }), /different/);
     // In recovery mode there is no current password to compare against.
-    assert.equal(validatePasswordChange({ current: 'same-1', next: 'same-1', confirm: 'same-1', requireCurrent: false }), null);
+    assert.equal(validatePasswordChange({ current: 'same-one-1', next: 'same-one-1', confirm: 'same-one-1', requireCurrent: false }), null);
+});
+
+// ── every copy of the minimum ───────────────────────────────────────────
+
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const read = (path) => readFileSync(join(repoRoot, path), 'utf8');
+
+/** Every <input type="password"> in a page: its id, minlength and placeholder. */
+function passwordInputs(path) {
+    const tags = read(path).match(/<input\b[^>]*\btype="password"[^>]*>/g) || [];
+    const attr = (tag, name) => (tag.match(new RegExp(`\\b${name}="([^"]*)"`)) || [])[1];
+    return tags.map(tag => ({
+        id: attr(tag, 'id'),
+        minlength: attr(tag, 'minlength'),
+        placeholder: attr(tag, 'placeholder'),
+    }));
+}
+
+// The inputs that take a NEW password, page by page. Every other password
+// input (sign-in, current password, the confirmation of a new one) carries
+// no minimum of its own.
+const NEW_PASSWORD_INPUTS = {
+    'index.html': ['signupPassword'],
+    'landing/index.html': ['signupPassword', 'newPassword', 'changeNewPassword'],
+    'landing/join.html': ['signupPassword'],
+};
+
+test('the password inputs in the pages carry the same minimum', () => {
+    for (const [path, ids] of Object.entries(NEW_PASSWORD_INPUTS)) {
+        const inputs = passwordInputs(path);
+        assert.ok(inputs.length >= ids.length, `${path}: found only ${inputs.length} password inputs`);
+        for (const id of ids) {
+            const input = inputs.find(i => i.id === id);
+            assert.ok(input, `${path}: no password input #${id}`);
+            assert.equal(input.minlength, String(MIN_PASSWORD_LENGTH), `${path} #${id} minlength`);
+            assert.equal(input.placeholder, `At least ${MIN_PASSWORD_LENGTH} characters`, `${path} #${id} placeholder`);
+        }
+        const others = inputs.filter(i => !ids.includes(i.id));
+        for (const input of others) {
+            assert.equal(input.minlength, undefined,
+                `${path} #${input.id} asks for an existing password or a confirmation and must not set a minimum`);
+        }
+    }
+});
+
+test('the landing pages\' copy of the minimum is the same number', () => {
+    const declared = read('landing/supabaseInit.js').match(/^const MIN_PASSWORD_LENGTH = (\d+);$/m);
+    assert.ok(declared, 'landing/supabaseInit.js no longer declares MIN_PASSWORD_LENGTH');
+    assert.equal(Number(declared[1]), MIN_PASSWORD_LENGTH);
+});
+
+test('no form script compares a password length with a number of its own', () => {
+    // Every check goes through the constant, so a change of the minimum is
+    // one edit per copy and this file notices a copy that was missed.
+    for (const path of ['auth/loginScreen.js', 'landing/landing.js', 'landing/join.js', 'teams/accountPassword.js']) {
+        const literal = read(path).match(/\b(?:\w*password\w*|next)\.length\s*<\s*\d+/gi) || [];
+        assert.deepEqual(literal, [], `${path} compares a password's length with a literal: ${literal.join(', ')}`);
+        if (path !== 'teams/accountPassword.js') {
+            assert.match(read(path), /\.length < MIN_PASSWORD_LENGTH/, `${path} no longer checks the minimum`);
+        }
+    }
 });
 
 // ── providers / identity ────────────────────────────────────────────────

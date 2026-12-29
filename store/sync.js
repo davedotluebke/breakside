@@ -23,7 +23,8 @@ import { mergePendingNextLine } from './pendingLineLogic.js';
 import { newerSquadDefinition, applySquadDefinition, squadDefinition } from './scrimmage.js';
 import { makeAuthFetch } from './authFetchLogic.js';
 import { log } from '../utils/logger.js';
-import { isAllowedApiBase } from '../utils/apiOrigin.js';
+import { resolveApiOverride } from '../utils/apiOrigin.js';
+import { newIdTable, toIdTable } from '../utils/idTable.js';
 import {
     purgePlayerFromQueue, purgeTeamFromQueue, dropFromEntityMap, purgeDeadLetter,
 } from './erasureCleanup.js';
@@ -34,48 +35,45 @@ import { playMark } from './playMark.js';
 // Configuration
 // =============================================================================
 
-// API_BASE_URL can be set via localStorage for multi-device testing
-// e.g., localStorage.setItem('breakside_api_url', 'http://192.168.1.100:8000')
-//
-// Both the ?api= parameter and the stored value are checked against
-// isAllowedApiBase() — this base URL is what authFetch attaches the Supabase
-// bearer token to, so an unvalidated override is a token-exfiltration primitive.
-// See utils/apiOrigin.js for the threat and the allowlist's shape.
+// The API base can be overridden for development with ?api=<url>, which is
+// saved (localStorage `breakside_api_url`) until ?api=reset. This base is
+// where authFetch sends every request, token attached, so the override is
+// never used as typed: utils/apiOrigin.js decides whether a value is honoured
+// on this page and reduces it to an origin. The saved value goes through the
+// same rules on every load, so one saved by an older version is reduced to
+// its origin, or dropped, here.
+const API_OVERRIDE_KEY = 'breakside_api_url';
+
 function getApiBaseUrl() {
-    // Check for ?api= URL parameter override
     const params = new URLSearchParams(window.location.search);
     const apiParam = params.get('api');
+    const saved = localStorage.getItem(API_OVERRIDE_KEY);
+
+    const override = resolveApiOverride({
+        param: apiParam,
+        saved,
+        pageHostname: window.location.hostname,
+    });
+
+    if (override.save !== saved) {
+        if (override.save) localStorage.setItem(API_OVERRIDE_KEY, override.save);
+        else localStorage.removeItem(API_OVERRIDE_KEY);
+    }
+    // console.warn rather than log(), so it shows without the ?debug=1 opt-in.
+    override.refused.forEach((value) => {
+        console.warn(`[sync] API override not honoured on this page: ${value}`);
+    });
+
     if (apiParam) {
-        if (apiParam === 'reset') {
-            localStorage.removeItem('breakside_api_url');
-            log('API override cleared');
-        } else if (isAllowedApiBase(apiParam)) {
-            localStorage.setItem('breakside_api_url', apiParam);
-            log(`API override set: ${apiParam}`);
-        } else {
-            // Refused, and deliberately NOT stored. console.warn rather than
-            // log() so it is visible without the ?debug=1 opt-in — if this
-            // fires, someone was handed a hostile link.
-            console.warn(`[sync] Ignoring disallowed ?api= override: ${apiParam}`);
-        }
-        // Clean the URL
+        log(override.origin ? `API override in force: ${override.origin}` : 'No API override in force');
+        // Take the parameter out of the address bar.
         params.delete('api');
         const clean = params.toString();
         const newUrl = window.location.pathname + (clean ? '?' + clean : '') + window.location.hash;
         window.history.replaceState({}, '', newUrl);
     }
 
-    // Check localStorage override (for testing). Re-validated on every read,
-    // not just at write time: a browser poisoned before this guard existed
-    // would otherwise keep honoring the hostile value forever. Dropping it
-    // here is what remediates an already-affected user on their next load.
-    const storedUrl = localStorage.getItem('breakside_api_url');
-    if (storedUrl) {
-        if (isAllowedApiBase(storedUrl)) return storedUrl;
-        localStorage.removeItem('breakside_api_url');
-        console.warn(`[sync] Dropped disallowed stored API override: ${storedUrl}`);
-    }
-
+    if (override.origin) return override.origin;
 
     // Check if config is available (auth/config.js)
     if (BREAKSIDE_AUTH?.API_BASE_URL) {
@@ -986,13 +984,32 @@ function purgeDeadLetterFor(target) {
 // Local Storage for Offline Entities
 // =============================================================================
 
-function loadLocalPlayers() {
+// The three offline tables are keyed by a player, team or game id, and an id
+// is whatever a document says it is. Each is a table without a prototype
+// (utils/idTable.js), so `localGames[id]` finds only what was stored under
+// that id, and a write through it changes only that entry.
+/**
+ * A team icon address for a log line: its first characters, or how it is
+ * wrong. The value is whatever a team document holds, so nothing here
+ * assumes a string.
+ */
+function iconForLog(iconUrl) {
+    if (!iconUrl) return null;
+    if (typeof iconUrl !== 'string') return `(not a string: ${typeof iconUrl})`;
+    return `${iconUrl.substring(0, 50)}... (${iconUrl.length} chars)`;
+}
+
+function loadEntityTable(storageKey) {
     try {
-        const stored = localStorage.getItem(LOCAL_PLAYERS_KEY);
-        return stored ? JSON.parse(stored) : {};
+        const stored = localStorage.getItem(storageKey);
+        return toIdTable(stored ? JSON.parse(stored) : null);
     } catch (e) {
-        return {};
+        return newIdTable();
     }
+}
+
+function loadLocalPlayers() {
+    return loadEntityTable(LOCAL_PLAYERS_KEY);
 }
 
 function saveLocalPlayers() {
@@ -1000,12 +1017,7 @@ function saveLocalPlayers() {
 }
 
 function loadLocalTeams() {
-    try {
-        const stored = localStorage.getItem(LOCAL_TEAMS_KEY);
-        return stored ? JSON.parse(stored) : {};
-    } catch (e) {
-        return {};
-    }
+    return loadEntityTable(LOCAL_TEAMS_KEY);
 }
 
 function saveLocalTeams() {
@@ -1013,12 +1025,7 @@ function saveLocalTeams() {
 }
 
 function loadLocalGames() {
-    try {
-        const stored = localStorage.getItem(LOCAL_GAMES_KEY);
-        return stored ? JSON.parse(stored) : {};
-    } catch (e) {
-        return {};
-    }
+    return loadEntityTable(LOCAL_GAMES_KEY);
 }
 
 function saveLocalGames() {
@@ -1262,7 +1269,7 @@ async function syncTeamToCloud(team) {
         id: teamData.id,
         name: teamData.name,
         teamSymbol: teamData.teamSymbol,
-        iconUrl: teamData.iconUrl ? `${teamData.iconUrl.substring(0, 50)}... (${teamData.iconUrl.length} chars)` : null
+        iconUrl: iconForLog(teamData.iconUrl)
     });
     
     // Queue for sync
@@ -2140,7 +2147,7 @@ async function syncUserTeams() {
                 // Team doesn't exist locally - create it
                 log(`📥 Downloading team: ${serverTeam.name} (${serverTeam.id})`, {
                     teamSymbol: serverTeam.teamSymbol,
-                    iconUrl: serverTeam.iconUrl ? `${serverTeam.iconUrl.substring(0, 50)}...` : null
+                    iconUrl: iconForLog(serverTeam.iconUrl)
                 });
                 
                 // Create a new Team object
@@ -2181,7 +2188,7 @@ async function syncUserTeams() {
                 // Debug: Log what we received from server
                 log(`📥 Server team data for ${serverTeam.name}:`, {
                     teamSymbol: serverTeam.teamSymbol,
-                    iconUrl: serverTeam.iconUrl ? `${serverTeam.iconUrl.substring(0, 50)}...` : null,
+                    iconUrl: iconForLog(serverTeam.iconUrl),
                     serverUpdated: serverTeam.updatedAt,
                     localUpdated: localTeam.updatedAt
                 });
@@ -2678,9 +2685,9 @@ function clearSyncData() {
     
     // Clear in-memory caches
     syncQueue = [];
-    localPlayers = {};
-    localTeams = {};
-    localGames = {};
+    localPlayers = newIdTable();
+    localTeams = newIdTable();
+    localGames = newIdTable();
     
     // Clear from localStorage. The dead-letter list is part of this: each
     // quarantined entry is a full team/player/game payload — precisely the

@@ -1,6 +1,6 @@
 # Running the test suites
 
-Status: current as of 2026-09-05.
+Status: current as of 2026-09-05; the two sections on sign-in specs and on specs that serve the site their own way were added 2026-12-27.
 
 ## Backend
 
@@ -54,6 +54,23 @@ BREAKSIDE_THEME=dark npx playwright test --config sweep/sweep.config.ts theme-sw
 ```
 
 With no name, the config runs every sweep in the directory, so name the ones you want. Output goes to `tests/sweep/shots/` (gitignored). `sticky-sweep` is the only one that asserts. It fails on any change in a pinned region at a whole-number DPR, or on a table it was meant to test that didn't scroll. Run it after touching table, border or sticky CSS; background in ARCHITECTURE.md § CSS Styling Gotchas. The others are for review by eye: see ARCHITECTURE.md § Verifying a change and [small-phone-layout.md](small-phone-layout.md).
+
+### Specs that drive the sign-in forms
+
+Added 2026-12-27. The suite has no account and must not reach the real sign-in service, so the specs that submit sign-in, sign-up, reset and change-password forms (`33-password-minimum`, `34-sign-in-check`) use two helpers:
+
+- `tests/helpers/authService.ts`. `keepToThisMachine(page)` aborts every request to a host other than localhost; call it first. `stubAuthService(page, { accept, requireToken })` stands in for the Supabase Auth endpoints, records each call (`callsTo(calls, '/signup')`, `tokenOf(call)`), and answers the way the real service does: a sign-up gets a user and no session, a password grant is refused unless the password is listed in `accept`, and with `requireToken` a request without a challenge token gets the service's own refusal.
+- `tests/helpers/authPages.ts`. How to reach each form without signing in: the app's sign-in screen (the app shows it when a sign-in link comes back with an error), the landing page once its start-up has settled, and the join page for an invite that exists only in the test.
+
+Two techniques from `34-sign-in-check` are worth reusing. To test a build-time setting in both states, rewrite the served file on the way to the page (`page.route('**/auth/config.js', ...)` with the fetched source and one line replaced), so the spec does not depend on the committed value. To get a signed-in app that is not in test mode, put a session for the stand-in service into `localStorage` under supabase-js's own key before the page loads (`openAppSignedIn`); the test backend runs with auth off and accepts any bearer token.
+
+### Specs that serve the site their own way
+
+Added 2026-12-27. `35-content-security-policy` does not use the suite's static server: it starts one of its own that sends the content security policy, enforced, on every file, and answers a path it has no file for the way the live origin does (the app's page, status 404, no policy). Three things learned there:
+
+- **A page that is on its way elsewhere does not answer `page.evaluate`.** Once a page has asked to navigate (`location.replace`) and the answer is being held back, Playwright's `evaluate` waits for the new page instead of running in the old one, and the test times out. To look at such a page, have it report on itself: an init script that gathers what the test wants and hands it to a function exposed with `page.exposeFunction`. Hold the navigation at the server, not with `page.route`.
+- **A request to an outside host with no stand-in should fail the test, not leave the machine.** That spec's `unanswered` fixture registers a catch-all first (stand-ins registered later are asked first) and asserts it caught nothing. `page.route` does not see a service worker's own requests, so a spec that serves a page as a public host blocks workers (`test.use({ serviceWorkers: 'block' })`); `32-api-override` does the same.
+- **Bind a test server to this machine.** `server.listen(0)` listens on every interface, and such a server offers the whole working tree to the local network while it runs. Listen on `127.0.0.1` and `::1` (the first a browser tries for `localhost`).
 
 ### Boots that never reach the first screen (connection resets)
 

@@ -41,6 +41,7 @@ import { showControllerToast } from '../game/controllerState.js';
 import { selectCloudTeam, populateCloudTeamsAndGames } from './teamList.js';
 import { addPlayerToRoster, showEditPlayerDialog } from './rosterManagement.js';
 import { log } from '../utils/logger.js';
+import { escapeAttr } from '../utils/escapeHtml.js';
 
 // The open dialog's working state; null when no dialog is open.
 //   mode        'new' | 'edit'
@@ -333,10 +334,6 @@ function closeDialog() {
  */
 function announceDialog(open) {
     document.dispatchEvent(new CustomEvent('breakside:scrimmage-dialog', { detail: { open } }));
-}
-
-function escapeAttr(s) {
-    return String(s ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 }
 
 // ── squad narration seam ────────────────────────────────────────────────

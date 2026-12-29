@@ -22,16 +22,18 @@
 
     // Same hostname → API mapping as landing/join.js (the static origins
     // have no /api/*; the API lives at api.breakside.pro).
-    // ?api= is allowlisted (landing/apiOrigin.js, loaded before this script).
-    // Besides the token-exfiltration risk it carries elsewhere, API_BASE is
-    // interpolated into a card's href below, where — unlike the game fields —
-    // it was not escaped, so an unchecked value was also an HTML-injection
-    // sink on the landing page.
+    // The ?api= override is never used as typed: landing/apiOrigin.js
+    // (loaded before this script) decides whether a value is honoured on
+    // this page and reduces it to an origin. If that script is missing, no
+    // override is honoured.
     var API_BASE = (function () {
         var apiParam = new URLSearchParams(window.location.search).get('api');
         if (apiParam && apiParam !== 'reset') {
-            if (window.BREAKSIDE_IS_ALLOWED_API_BASE(apiParam)) return apiParam;
-            console.warn('[publicGames] Ignoring disallowed ?api= override: ' + apiParam);
+            var origin = typeof window.BREAKSIDE_API_OVERRIDE_ORIGIN === 'function'
+                ? window.BREAKSIDE_API_OVERRIDE_ORIGIN(apiParam, window.location.hostname)
+                : null;
+            if (origin) return origin;
+            console.warn('[publicGames] API override not honoured on this page: ' + apiParam);
         }
 
         var host = window.location.hostname;

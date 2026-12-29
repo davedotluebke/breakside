@@ -31,14 +31,9 @@ import { buildEventWorkbook, buildGameWorkbook } from '../utils/exportWorkbook.j
 import { openExportDialog } from '../ui/exportDialog.js';
 import { gameLogText } from './gameSummary.js';
 import { groupCardsByPhase, cardStatus, statusLabel } from '../utils/eventShare.js';
+import { escapeHtml as esc, safeNumber } from '../utils/escapeHtml.js';
 
 const $ = id => document.getElementById(id);
-
-function esc(s) {
-    const div = document.createElement('div');
-    div.textContent = s == null ? '' : String(s);
-    return div.innerHTML;
-}
 
 // The last data rendered, so the Stats menu and the scope menu can redraw
 // without the guest module re-handing it over.
@@ -121,8 +116,9 @@ function renderGames(data, handlers) {
         <ul class="share-event-games-list">
             ${group.games.map(card => {
                 const status = cardStatus(card);
-                const us = card.scores?.team ?? 0;
-                const them = card.scores?.opponent ?? 0;
+                // Scores are written as numbers; anything else shows as 0.
+                const us = safeNumber(card.scores?.team);
+                const them = safeNumber(card.scores?.opponent);
                 return `
             <li>
                 <button type="button" class="share-event-game" data-game-id="${esc(card.id)}" title="Open this game">

@@ -1,10 +1,20 @@
 /*
  * Pins the service worker's fetch strategy, in particular the NAVIGATION
  * fallback: any in-scope navigation whose network attempt fails must be
- * answered by the precached app shell (/index.html, then /), never by "no
- * cached response found". That is the error an installed PWA showed when a
- * share link (/view/<hash> — a path that exists only as an S3 404 fallback)
- * was opened from Messages on a slow cold start (2026-09-02).
+ * answered from what the worker holds, never by "no cached response found".
+ * That is the error an installed PWA showed when a share link (/view/<hash> —
+ * a path that exists only as an S3 404 fallback) was opened from Messages on
+ * a slow cold start (2026-09-02).
+ *
+ * What answers, best first: the address as asked for; the same page without
+ * its query; for a directory, its index file; and last the precached app
+ * shell (/index.html, then /). The order matters: the shell runs at one
+ * address only and sends a page opened anywhere else to /, and the app at /
+ * sends a visitor who is not signed in to /landing/. If /landing/ were
+ * answered with the shell while the landing page is held under its file
+ * name, an installed app with no network and nobody signed in would go
+ * round and round (tests/scenarios/35-content-security-policy.spec.ts runs
+ * that in a browser).
  *
  * The worker is evaluated from its real source (no copy) inside a vm context
  * with stubbed `self` / `caches` / `fetch`, so this exercises the shipped
@@ -52,9 +62,12 @@ function loadWorker({ fetch, cached = {}, RequestCtor = FakeRequest }) {
     const handlers = {};
     const puts = [];
     const cacheApi = {
+        // As a real cache matches: the whole address, query included,
+        // fragment left out.
         match: async key => {
-            const url = typeof key === 'string' ? new URL(key, ORIGIN + '/').href : key.url;
-            return cached[url];
+            const url = new URL(typeof key === 'string' ? key : key.url, ORIGIN + '/');
+            url.hash = '';
+            return cached[url.href];
         },
         put: async (req, res) => { puts.push(req.url); },
         add: async () => {},
@@ -130,6 +143,86 @@ test('a cached copy of the exact navigation URL still wins over the shell', asyn
     assert.equal(await dispatch(nav(ORIGIN + '/app/')), exact);
 });
 
+// ── What the worker holds comes before the shell ────────────────────────
+
+const landing = new FakeResponse('<!doctype html>landing page');
+const joinPage = new FakeResponse('<!doctype html>join page');
+const offline = async () => { throw new TypeError('Load failed'); };
+
+test('a directory the network cannot serve gets the index file held for it', async () => {
+    // The precache lists files: it holds /landing/index.html, and not
+    // /landing/, the address every link and redirect uses.
+    const { dispatch } = loadWorker({
+        fetch: offline,
+        cached: { [ORIGIN + '/index.html']: shell, [ORIGIN + '/']: shell, [ORIGIN + '/landing/index.html']: landing },
+    });
+    assert.equal(await dispatch(nav(ORIGIN + '/landing/')), landing);
+    // With the mark the app puts on its hop there (utils/landingHop.js), and
+    // with a query.
+    assert.equal(await dispatch(nav(ORIGIN + '/landing/#from-app')), landing);
+    assert.equal(await dispatch(nav(ORIGIN + '/landing/?utm=x')), landing);
+    assert.equal(await dispatch(nav(ORIGIN + '/landing/?utm=x#from-app')), landing);
+});
+
+test('the same when the network is only too slow', async () => {
+    const { dispatch } = loadWorker({
+        fetch: () => new Promise(() => {}),   // never settles
+        cached: { [ORIGIN + '/index.html']: shell, [ORIGIN + '/landing/index.html']: landing },
+    });
+    assert.equal(await dispatch(nav(ORIGIN + '/landing/')), landing);
+});
+
+test('a page asked for with a query gets the copy held under its bare path', async () => {
+    const { dispatch } = loadWorker({
+        fetch: offline,
+        cached: { [ORIGIN + '/index.html']: shell, [ORIGIN + '/landing/join.html']: joinPage },
+    });
+    assert.equal(await dispatch(nav(ORIGIN + '/landing/join.html?code=ABCD1234')), joinPage);
+    assert.equal(await dispatch(nav(ORIGIN + '/landing/join.html')), joinPage);
+});
+
+test('a copy of the exact address wins over the bare path and over the index file', async () => {
+    const exactDirectory = new FakeResponse('the directory address, as once loaded');
+    const exactQuery = new FakeResponse('the join page with this very query, as once loaded');
+    const { dispatch } = loadWorker({
+        fetch: offline,
+        cached: {
+            [ORIGIN + '/index.html']: shell,
+            [ORIGIN + '/landing/']: exactDirectory,
+            [ORIGIN + '/landing/index.html']: landing,
+            [ORIGIN + '/landing/join.html']: joinPage,
+            [ORIGIN + '/landing/join.html?code=ABCD1234']: exactQuery,
+        },
+    });
+    assert.equal(await dispatch(nav(ORIGIN + '/landing/')), exactDirectory);
+    assert.equal(await dispatch(nav(ORIGIN + '/landing/join.html?code=ABCD1234')), exactQuery);
+    assert.equal(await dispatch(nav(ORIGIN + '/landing/join.html?code=WXYZ5678')), joinPage);
+});
+
+test('what the worker holds no page for still gets the shell', async () => {
+    const { dispatch } = loadWorker({
+        fetch: offline,
+        cached: { [ORIGIN + '/index.html']: shell, [ORIGIN + '/landing/index.html']: landing },
+    });
+    for (const path of [
+        '/view/a8f3e2b1c9d4', '/view/a8f3e2b1c9d4?api=http://localhost:8005', '/join/ABCD1234',
+        '/no-such-directory/', '/no-such-directory/?x=1', '/landing', '/landing/nothing.html?x=1',
+        '/', '/?share=a8f3e2b1c9d4', '/index.html?share=a8f3e2b1c9d4', '/#from-app',
+    ]) {
+        assert.equal(await dispatch(nav(ORIGIN + path)), shell, path);
+    }
+});
+
+test('only a navigation is answered this way: a file asked for with a query gets its own copy or nothing', async () => {
+    const css = new FakeResponse('css');
+    const { dispatch } = loadWorker({
+        fetch: offline,
+        cached: { [ORIGIN + '/index.html']: shell, [ORIGIN + '/css/base.css']: css, [ORIGIN + '/landing/index.html']: landing },
+    });
+    await assert.rejects(dispatch(new FakeRequest(ORIGIN + '/css/base.css?v=2')));
+    await assert.rejects(dispatch(new FakeRequest(ORIGIN + '/landing/')));
+});
+
 test('with nothing precached at all, a failed navigation rejects (nothing to serve)', async () => {
     const { dispatch } = loadWorker({ fetch: async () => { throw new Error('offline'); } });
     await assert.rejects(dispatch(nav(ORIGIN + '/view/a8f3e2b1c9d4')));
@@ -181,4 +274,41 @@ test('API requests and non-GET requests are left to the browser', async () => {
     assert.equal(await dispatch(new FakeRequest(ORIGIN + '/api/share/abc')), undefined);
     assert.equal(await dispatch(new FakeRequest('https://api.breakside.pro/api/games')), undefined);
     assert.equal(await dispatch(new FakeRequest(ORIGIN + '/', { method: 'POST', mode: 'navigate' })), undefined);
+});
+
+// A request the worker re-issues with fetch() is checked against the WORKER's
+// content security policy as a connection (connect-src), whatever the page
+// wanted it for. So a page's outside stylesheet, font, script or API call must
+// never pass through here: under an enforced policy it would be refused unless
+// its host were on the list of hosts script may send data to. See
+// ARCHITECTURE.md § Content security policy;
+// tests/scenarios/35-content-security-policy.spec.ts shows the same thing in a
+// real browser.
+test('another origin\'s request is left to the browser, whatever it is for', async () => {
+    const { dispatch, puts } = loadWorker({ fetch: async () => { throw new Error('should not be called'); } });
+    for (const url of [
+        'https://fonts.googleapis.com/css2?family=Space+Grotesk',          // a landing page's stylesheet
+        'https://fonts.gstatic.com/s/spacegrotesk/v16/font.woff2',         // and its font
+        'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit',   // the sign-in check
+        'https://accounts.google.com/gsi/client',                          // Google's sign-in, for the Sheets export
+        'https://sheets.googleapis.com/v4/spreadsheets/abc',
+        'https://mfuziqztsfqaqnnxjcrr.supabase.co/auth/v1/user',
+        'http://localhost:8000/health',
+        'https://staging.breakside.pro/main.js',                           // a sibling site is another origin too
+        'http://www.breakside.pro/main.js',                                // and so is another scheme
+    ]) {
+        assert.equal(await dispatch(new FakeRequest(url)), undefined, url);
+        assert.equal(await dispatch(new FakeRequest(url, { mode: 'no-cors' })), undefined, url);
+    }
+    assert.deepEqual(puts, []);
+});
+
+test('this origin\'s own files are still answered here, and cached when they load', async () => {
+    const js = new FakeResponse('js');
+    const seen = [];
+    const { dispatch, puts } = loadWorker({ fetch: async req => { seen.push([req.url, req.cache]); return js; } });
+    assert.equal(await dispatch(new FakeRequest(ORIGIN + '/boot.js')), js);
+    // Fetched past the browser's HTTP cache, so a redeploy shows at once.
+    assert.deepEqual(seen, [[ORIGIN + '/boot.js', 'reload']]);
+    assert.deepEqual(puts, [ORIGIN + '/boot.js']);
 });

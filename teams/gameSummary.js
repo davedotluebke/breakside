@@ -37,6 +37,7 @@ import { summaryRosterPlayers } from '../utils/gameRoster.js';
 import { openExportDialog } from '../ui/exportDialog.js';
 import { showScreen } from '../screens/navigation.js';
 import { showShareGameDialog } from '../game/shareGame.js';
+import { newIdTable } from '../utils/idTable.js';
 import { gameInfoParts } from '../store/gameInfo.js';
 
 // Track where we came from so back button navigates correctly
@@ -239,7 +240,7 @@ function renderGameSummaryStatsTable(game) {
     );
 
     const playerStats = typeof getGamePlayerStats === 'function'
-        ? getGamePlayerStats(game) : {};
+        ? getGamePlayerStats(game) : newIdTable();
     const hasStats = Object.keys(playerStats).length > 0;
     const level = activeStatsLevel();
     const statsColumns = screenStatsColumns(level);

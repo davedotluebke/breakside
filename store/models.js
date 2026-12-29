@@ -978,17 +978,40 @@ const EVENT_PLAYER_REFS = [['thrower', 'throwerId'], ['receiver', 'receiverId'],
     ['hockeyAssist', 'hockeyAssistId']];
 
 /**
+ * Copy the fields of a serialized event onto a model event. A field is
+ * whatever the document names it, so a name that is not a field's is left
+ * out: one spelled like a method of the event (summarize, constructor,
+ * toString, ...) or "__proto__". The event keeps its class and its methods
+ * whatever the document holds. `type` is the constructor's business.
+ * @param {Event} event - a freshly constructed model event
+ * @param {object} raw - its serialized form
+ * @returns {Event} the same event
+ */
+function assignEventFields(event, raw) {
+    for (const key of Object.keys(raw)) {
+        if (key === 'type' || key === '__proto__' || typeof event[key] === 'function') continue;
+        event[key] = raw[key];
+    }
+    return event;
+}
+
+/**
  * Build a model event from its serialized form. Player refs become
  * `{ name, id }` objects (never roster Players); `resolveName(id, name)`
- * may supply a display name when the JSON carries only an id. Unknown
- * types come back as a plain Event with a generic summarize().
+ * may supply a display name when the JSON carries only an id. A type that
+ * names no event class comes back as a plain Event of that type with a
+ * generic summarize(); a type that is missing, empty or not a string, as a
+ * plain Event of type "Unknown".
  * The input is not mutated.
  */
 function hydrateEvent(raw, resolveName) {
     if (!raw || typeof raw !== 'object') return null;
-    const Cls = EVENT_CLASSES[raw.type];
-    const ev = Cls ? new Cls({}) : new Event(String(raw.type || 'Unknown'));
-    Object.keys(raw).forEach(k => { if (k !== 'type') ev[k] = raw[k]; });
+    // A type is a string or it is none: a lookup by anything else would
+    // turn it into text first (an array of one name reads as that name).
+    const type = typeof raw.type === 'string' ? raw.type : '';
+    const Cls = Object.prototype.hasOwnProperty.call(EVENT_CLASSES, type) ? EVENT_CLASSES[type] : null;
+    const ev = Cls ? new Cls({}) : new Event(type || 'Unknown');
+    assignEventFields(ev, raw);
     if (ev.dump_flag) ev.reset_flag = true;      // legacy alias, as deserializeEvent
     delete ev.dump_flag;
     EVENT_PLAYER_REFS.forEach(([field, idField]) => {
@@ -1028,6 +1051,6 @@ export {
     createRosterSnapshot, eventSnapshotPlayers, mergeRosterSnapshot, captureCurrentMode,
     generateShortId, generatePlayerId, generateTeamId, generateEventId,
     isTestName, isTestTeam, isTestGame,
-    hydrateEvent, hydrateGame,
+    hydrateEvent, hydrateGame, assignEventFields,
 };
 

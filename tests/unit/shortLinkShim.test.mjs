@@ -1,10 +1,13 @@
 /*
- * Pins the inline <head> short-link shim in index.html — the client half of
- * BOTH short links:
+ * Pins the short-link shim, the first thing boot.js does when index.html
+ * loads it — the client half of BOTH short links, and since 2026-12 the
+ * bounce of every other path that is not the app's own:
  *
  *   /join/<code>  → /landing/join.html?code=<code>        (added 2026-07-22, 32a51ed)
- *   /view/<hash>  → left alone: the app opens it as a guest session
+ *   /view/<hash>  → /?share=<hash>: the app opens it as a guest session
  *                   (teams/shareGuest.js; until 2026-09 → /viewer/?share=)
+ *   anything else but / and /index.html → /, query and fragment kept
+ *                   (the app runs at one address: utils/appAddress.js)
  *
  * Why a test at all: on www/staging neither path exists as a route. The S3
  * website config's ErrorDocument serves the PWA's index.html instead, and
@@ -14,49 +17,26 @@
  * silently rots. The server-side halves are pinned separately
  * (test_invite_redeem.py::TestJoinShortLink, test_shares.py::TestViewShortLink).
  *
- * The shim source is EXTRACTED FROM index.html rather than duplicated here,
- * so this test exercises the shipped code, not a copy of it.
+ * boot.js is RUN AS SHIPPED against a stand-in page (./bootPage.mjs) rather
+ * than duplicated here, so this test exercises the shipped code, not a copy
+ * of it. Until 2026-12 the shim was an inline script in index.html; it moved
+ * to a file so the page can run under a content security policy with no
+ * inline script, which is also why index.html must name that file by its
+ * absolute path (boot.test.mjs pins that): under /view/ or /join/ a relative
+ * one would never load, and the shim with it.
  *
  * Run: node --test 'tests/unit/*.test.mjs'
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
-
-const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const html = readFileSync(join(repoRoot, 'index.html'), 'utf8');
-
-/** Pull the shim IIFE out of index.html's <head>. */
-function extractShim() {
-    const match = html.match(/\(function \(\) \{\s*\n\s*var m = location\.pathname[\s\S]*?\n\s*\}\)\(\);/);
-    assert.ok(
-        match,
-        'Could not find the short-link shim in index.html. If it was intentionally '
-        + 'reworded or moved, update this extractor — do not delete the test: it is '
-        + 'the only coverage for /join and /view redirects on the static origins.'
-    );
-    return match[0];
-}
-
-const SHIM_SOURCE = extractShim();
+import { runBoot } from './bootPage.mjs';
 
 /**
- * Run the real shim against a URL, returning the location it redirected to
+ * Run the real boot script at a URL, returning the location it redirected to
  * (or null when it left the page alone so the app boots normally).
  */
 function resolve(href) {
-    const url = new URL(href);
-    let replacedWith = null;
-    const location = {
-        pathname: url.pathname,
-        hostname: url.hostname,
-        search: url.search,
-        replace: (to) => { replacedWith = to; },
-    };
-    new Function('location', 'URLSearchParams', SHIM_SOURCE)(location, URLSearchParams);
-    return replacedWith;
+    return runBoot({ href }).replacedWith;
 }
 
 // ── /view/<hash>?game=<id> — an event share pointing into one game ──────
@@ -114,25 +94,59 @@ test('share link redirect keeps the rest of the query (a dev ?api= override)', (
     assert.equal(q.get('api'), 'http://localhost:8005');
 });
 
-// ── everything else must boot the app untouched ─────────────────────────
+// ── the app's own address boots the app untouched ───────────────────────
 
-test('non-short-link paths are left alone', () => {
-    for (const path of ['/', '/app/', '/index.html', '/view/', '/join/', '/viewer/']) {
+test('the app\'s own address is left alone', () => {
+    for (const path of ['/', '/index.html', '/?testMode=true', '/index.html?share=a8f3e2b1c9d4#top']) {
         assert.equal(resolve(`https://www.breakside.pro${path}`), null,
             `${path} should not redirect`);
     }
 });
 
-test('malformed codes/hashes do not redirect', () => {
-    // Non-alphanumerics and extra segments fall through to the app rather
-    // than building a bogus destination URL.
+// ── every other path goes to the root (the app runs at one address) ─────
+
+test('a path that is neither the app\'s nor a short link goes to the root', () => {
+    // The static origin answers each of these with the app's page. Before
+    // 2026-12 the app then booted where it stood (and at a path with more
+    // than one segment, such as /app/, broke: its relative assets resolved
+    // under that path). See utils/appAddress.js for why it must not.
+    for (const path of ['/app/', '/view/', '/join/', '/viewer/', '/x', '/no/such/page.html', '/INDEX.HTML', '//']) {
+        assert.equal(resolve(`https://www.breakside.pro${path}`), '/', `${path}`);
+    }
+});
+
+test('malformed codes and hashes go to the root, never to a made-up destination', () => {
     for (const path of [
         '/view/bad$hash', '/join/bad$code',
         '/view/abc/extra', '/join/abc/extra',
         '/view/viewer.js', '/join/join.js',
     ]) {
-        assert.equal(resolve(`https://www.breakside.pro${path}`), null,
-            `${path} should not redirect`);
+        assert.equal(resolve(`https://www.breakside.pro${path}`), '/', `${path}`);
+    }
+});
+
+test('the bounce to the root keeps the query and the fragment', () => {
+    assert.equal(resolve('https://www.breakside.pro/x?share=a8f3e2b1c9d4&game=abc'),
+        '/?share=a8f3e2b1c9d4&game=abc');
+    // An old password-reset link, from when they pointed at /app/.
+    assert.equal(resolve('https://www.breakside.pro/app/#access_token=abc&type=recovery'),
+        '/#access_token=abc&type=recovery');
+    assert.equal(resolve('http://localhost:3019/zz?testMode=true&api=http://localhost:8005#x'),
+        '/?testMode=true&api=http://localhost:8005#x');
+});
+
+test('the bounce can only ever name a path on the same site', () => {
+    // One slash, then the query or the fragment: never "//host", whatever
+    // the path was.
+    for (const href of [
+        'https://www.breakside.pro//example.org/',
+        'https://www.breakside.pro//example.org/?x=1',
+        'https://www.breakside.pro/%2F%2Fexample.org',
+        'https://www.breakside.pro/x?//example.org',
+        'https://www.breakside.pro/x#//example.org',
+    ]) {
+        const to = resolve(href);
+        assert.ok(/^\/(\?|#|$)/.test(to), `${href} -> ${to}`);
     }
 });
 

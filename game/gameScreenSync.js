@@ -40,7 +40,7 @@ import { mountReplayView } from '../playByPlay/replayView.js';
 import { wireLongPress } from '../ui/longPress.js';
 import { advancedSettings } from '../settings/advancedSettings.js';
 import { currentGame as currentGameFn, getPlayerFromName } from '../utils/helpers.js';
-import { renderGameLogEntriesHTML, escapeHtml } from '../utils/gameLogRenderer.js';
+import { renderGameLogEntriesHTML } from '../utils/gameLogRenderer.js';
 import {
     initGameScreen, gameScreenInitialized, updateHeaderTeamIdentities,
 } from './gameScreenPanels.js';
@@ -128,6 +128,16 @@ function updateGameLogTitleScore() {
     }
 }
 
+// What updateGameLogEvents() last wrote into the log: the element, the
+// markup, and the first and the last of the nodes that markup became. "Has
+// the log changed?" is asked of those and never of the element's innerHTML.
+// Markup read back is not the string that was written (a quote in a name is
+// written as an entity and read back as the character), and it does not stay
+// as it was either: the replay view marks the line it is at and the ones
+// after it, on the lines themselves.
+const NOTHING_WRITTEN = { element: null, html: null, first: null, last: null };
+let lastLogWrite = NOTHING_WRITTEN;
+
 /**
  * Update the Game Log panel event list
  * Uses summarizeGame() to get the game summary text
@@ -152,6 +162,7 @@ function updateGameLogEvents() {
                 <span>Game events will appear here</span>
             </div>
         `;
+        lastLogWrite = NOTHING_WRITTEN;
         return;
     }
     
@@ -160,15 +171,28 @@ function updateGameLogEvents() {
     const html = renderGameLogEntriesHTML(entries, getTeamName());
     wireLogUndoToHere(eventsEl);
 
-    // Only update DOM and auto-scroll if content actually changed
-    if (eventsEl.innerHTML !== html) {
+    // Only update DOM and auto-scroll if content actually changed: the same
+    // lines as last time, and the nodes they became still standing where
+    // they were put (nothing else has rewritten the element since).
+    const unchanged = lastLogWrite.element === eventsEl
+        && lastLogWrite.html === html
+        && lastLogWrite.first !== null
+        && eventsEl.firstChild === lastLogWrite.first
+        && eventsEl.lastChild === lastLogWrite.last;
+    if (!unchanged) {
         eventsEl.innerHTML = html;
+        lastLogWrite = { element: eventsEl, html, first: eventsEl.firstChild, last: eventsEl.lastChild };
         // Auto-scroll to bottom only when new content arrives
         eventsEl.scrollTop = eventsEl.scrollHeight;
         ensureReplayView();
         if (replayView) replayView.onLogUpdated();
     } else {
         ensureReplayView();
+        // The lines stand, but the plays behind them may be new objects (a
+        // sync brought the same game back) or may have moved (a place, a
+        // time): the replay reads the game again and leaves the log where
+        // the reader has it.
+        if (replayView) replayView.onGameUpdated();
     }
 }
 
@@ -1280,5 +1304,5 @@ window.stopGameStateRefresh = stopGameStateRefresh;
 window.noteGameStateRefreshed = noteGameStateRefreshed;
 // Dropped shims (zero external references found): updateGameScreenRoleButtons,
 // updateGameLogPanel, updateGameLogStatus. window.escapeHtml dropped with the
-// G6 renderer merge: escapeHtml now lives in utils/gameLogRenderer.js, which
-// every former window-consumer can import downward.
+// G6 renderer merge: escapeHtml is a leaf module of its own
+// (utils/escapeHtml.js), which every former window-consumer imports.

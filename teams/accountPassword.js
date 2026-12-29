@@ -30,7 +30,8 @@ import {
     validatePasswordChange, userHasPasswordIdentity, describeProviders,
     describePasswordError, MIN_PASSWORD_LENGTH,
 } from '../auth/passwordRules.js';
-import { escapeHtml } from '../utils/gameLogRenderer.js';
+import { escapeHtml } from '../utils/escapeHtml.js';
+import { registerAction } from '../utils/actions.js';
 import { log } from '../utils/logger.js';
 
 let mode = 'change';   // 'change' | 'recovery'
@@ -62,7 +63,7 @@ function buildAccountPasswordHTML() {
         const via = describeProviders(user) || 'another provider';
         return `<span class="account-section-note">Signed in with ${escapeHtml(via)} — no Breakside password to change</span>`;
     }
-    return '<button class="account-link" onclick="showChangePasswordDialog()">Change password…</button>';
+    return '<button class="account-link" data-app-action="change-password">Change password…</button>';
 }
 
 // -----------------------------------------------------------------------
@@ -158,6 +159,11 @@ function showChangePasswordDialog(options = {}) {
 
     dialog.style.display = 'flex';
     el(recovery ? 'changePasswordNew' : 'changePasswordCurrent').focus();
+
+    // The current-password check and the reset link are requests the sign-in
+    // check covers (auth/captcha.js); get it ready. A reset link's own form
+    // makes neither. Nothing happens without a site key.
+    if (!recovery) auth()?.prepareSignInCheck?.();
 }
 
 function closeChangePasswordDialog() {
@@ -303,5 +309,6 @@ window.addEventListener('click', (event) => {
 
 // --- ES-module exports ---
 export { buildAccountPasswordHTML, showChangePasswordDialog };
-// window survivor: referenced by generated-HTML onclick (Teams screen account row)
-window.showChangePasswordDialog = showChangePasswordDialog;
+
+// The "Change password…" button of the Teams screen's account row (data-app-action).
+registerAction('change-password', () => showChangePasswordDialog());

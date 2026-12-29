@@ -12,7 +12,7 @@
  * closing over one — cloud sync replaces point/possession objects underneath.
  */
 import { nextSetValue } from '../utils/possessionSets.js';
-import { escapeHtml } from '../utils/gameLogRenderer.js';
+import { escapeHtml } from '../utils/escapeHtml.js';
 
 const LONG_PRESS_MS = 450;
 

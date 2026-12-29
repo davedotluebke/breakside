@@ -6,6 +6,7 @@
 import { exitGameScreen } from '../game/gameScreenSync.js';
 import { showSelectTeamScreen } from '../teams/teamList.js';
 import { log } from '../utils/logger.js';
+import { MIN_PASSWORD_LENGTH } from './passwordRules.js';
 
 // Track current mode: 'login' | 'signup' | 'reset'
 let authMode = 'login';
@@ -208,9 +209,11 @@ async function handleSignup(e) {
         return;
     }
     
-    // Validate password strength
-    if (password.length < 6) {
-        showAuthError('Password must be at least 6 characters');
+    // The same minimum as every other form that sets a password
+    // (auth/passwordRules.js). The input's own minlength stops a typed value
+    // first; this covers a value the browser's check does not see.
+    if (password.length < MIN_PASSWORD_LENGTH) {
+        showAuthError(`Password must be at least ${MIN_PASSWORD_LENGTH} characters`);
         return;
     }
     
@@ -222,7 +225,7 @@ async function handleSignup(e) {
         if (error) {
             showAuthError(error.message || 'Failed to create account');
         } else if (user) {
-            showAuthSuccess('Account created! Check your email for a message from "Supabase Auth" and click the link to activate your account.');
+            showAuthSuccess('Account created! Check your email for a message from "Breakside" and click the link to activate your account.');
             // Clear the form
             document.getElementById('signupForm').reset();
         }
@@ -254,7 +257,9 @@ async function handlePasswordReset(e) {
         if (error) {
             showAuthError(error.message || 'Failed to send reset email');
         } else {
-            showAuthSuccess('Password reset email sent! Check your inbox.');
+            // The sign-in service answers the same way whether or not the
+            // address has an account, so this cannot say that a mail went out.
+            showAuthSuccess('If this email is associated with a Breakside account, a password reset email has been sent.');
         }
     } catch (err) {
         showAuthError('An unexpected error occurred');
@@ -325,6 +330,11 @@ function showAuthScreen() {
     
     // Reset to login mode
     switchAuthMode('login');
+
+    // Someone is about to sign in: get the sign-in check ready, so the first
+    // submit only waits for the challenge itself. Nothing happens without a
+    // site key (auth/captcha.js).
+    window.breakside?.auth?.prepareSignInCheck?.();
 }
 
 /**

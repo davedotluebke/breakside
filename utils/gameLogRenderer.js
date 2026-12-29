@@ -21,9 +21,10 @@
  * above, so a public share link never re-phrases an event either (the
  * separate viewer app that once did was retired 2026-09).
  *
- * This module is a pure leaf (no imports, no DOM) so node:test can exercise it
- * directly: tests/unit/gameLogRenderer.test.mjs.
+ * No DOM, and one import (the shared escaper, itself a leaf), so node:test
+ * can exercise it directly: tests/unit/gameLogRenderer.test.mjs.
  */
+import { escapeHtml } from './escapeHtml.js';
 
 /**
  * @typedef {object} GameLogEntry
@@ -352,23 +353,8 @@ function renderGameLogEntriesHTML(entries, teamName) {
     return html;
 }
 
-/**
- * Escape HTML entities to prevent XSS. String-based (no DOM) so this module
- * stays node-testable; escapes the same entities the old DOM-based
- * div.textContent/innerHTML round-trip did for element-content contexts.
- * @param {string} text - Text to escape
- * @returns {string}
- */
-function escapeHtml(text) {
-    if (text == null) return '';
-    return String(text)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
-}
-
 // --- ES-module exports ---
 export {
     buildGameLogEntries, buildGameLogText, classifyGameLogLine,
-    renderGameLogHTML, renderGameLogEntriesHTML, escapeHtml,
+    renderGameLogHTML, renderGameLogEntriesHTML,
 };

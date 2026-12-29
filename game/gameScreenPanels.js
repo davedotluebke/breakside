@@ -22,7 +22,7 @@
 import { currentTeam } from '../store/storage.js';
 import { isScrimmageGame } from '../store/scrimmage.js';
 import { currentGame } from '../utils/helpers.js';
-import { escapeHtml } from '../utils/gameLogRenderer.js';
+import { safeIconUrl } from '../utils/escapeHtml.js';
 import { createPanelTitleBar } from '../ui/panelSystem.js';
 import { isLineCoach, showControllerToast } from './controllerState.js';
 import { wireGameScreenEvents } from './gameScreenEvents.js';
@@ -159,72 +159,103 @@ function createHeaderContent() {
 // Track whether to show icon or symbol for our team (tap to toggle)
 let showTeamIcon = true;
 
+// The identity slots are built as elements, never as markup: a team name, a
+// symbol, an opponent or a squad name is whatever a coach typed (or a synced
+// document carried), and it is shown as text.
+
+/** A value as text: anything that is not a string (or a number) counts as absent. */
+function identityText(value) {
+    if (typeof value === 'string') return value;
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+    return '';
+}
+
+function identitySpan(className, text, title) {
+    const span = document.createElement('span');
+    span.className = className;
+    span.textContent = text;
+    if (title) span.title = title;
+    return span;
+}
+
+/** The team's icon. `onError` runs if the picture cannot be drawn. */
+function identityIcon(src, alt, onError) {
+    const img = document.createElement('img');
+    img.className = 'team-identity-icon-large';
+    img.alt = alt;
+    img.addEventListener('error', () => onError(img), { once: true });
+    img.src = src;
+    return img;
+}
+
 /**
  * Get the team identity display for the header
  * Shows EITHER icon OR symbol (tappable to toggle between them)
  * Fallback priority: icon > symbol > short name > "Us"
  * @param {Object} team - Team object (may have name, teamSymbol, iconUrl)
  * @param {string} fallback - Fallback text ("Us" or "Them")
- * @returns {Object} { html: string, canToggle: boolean }
+ * @returns {Object} { node: HTMLElement, canToggle: boolean }
  */
 function getTeamIdentityDisplay(team, fallback) {
+    const fallbackNode = () => identitySpan('team-identity-text team-identity-fallback', fallback);
     if (!team) {
-        return { html: `<span class="team-identity-text team-identity-fallback">${fallback}</span>`, canToggle: false };
+        return { node: fallbackNode(), canToggle: false };
     }
-    
-    const hasIcon = !!team.iconUrl;
-    const hasSymbol = !!team.teamSymbol;
-    const hasShortName = team.name && team.name.length <= MAX_TEAM_NAME_LENGTH;
-    
+
+    const name = identityText(team.name);
+    const symbol = identityText(team.teamSymbol);
+    // An icon is drawn only from the inline form it is stored in.
+    const iconUrl = safeIconUrl(team.iconUrl);
+    const hasIcon = !!iconUrl;
+    const hasSymbol = !!symbol;
+    const hasShortName = !!name && name.length <= MAX_TEAM_NAME_LENGTH;
+
     // If we have both icon and symbol, show based on toggle state
     if (hasIcon && hasSymbol) {
         if (showTeamIcon) {
+            // An icon that fails to draw gives way to the symbol.
             return {
-                html: `<img src="${team.iconUrl}" alt="${team.name}" class="team-identity-icon-large" onerror="this.parentElement.click()">`,
-                canToggle: true
-            };
-        } else {
-            return {
-                html: `<span class="team-identity-symbol-large">${team.teamSymbol}</span>`,
+                node: identityIcon(iconUrl, name, img => img.parentElement?.click()),
                 canToggle: true
             };
         }
+        return { node: identitySpan('team-identity-symbol-large', symbol), canToggle: true };
     }
-    
+
     // Only icon available
     if (hasIcon) {
-        return { 
-            html: `<img src="${team.iconUrl}" alt="${team.name}" class="team-identity-icon-large" onerror="this.style.display='none'">`,
-            canToggle: false 
+        return {
+            node: identityIcon(iconUrl, name, img => { img.style.display = 'none'; }),
+            canToggle: false
         };
     }
-    
+
     // Only symbol available
     if (hasSymbol) {
-        return { html: `<span class="team-identity-symbol-large">${team.teamSymbol}</span>`, canToggle: false };
+        return { node: identitySpan('team-identity-symbol-large', symbol), canToggle: false };
     }
-    
+
     // Short team name
     if (hasShortName) {
-        return { html: `<span class="team-identity-text">${team.name}</span>`, canToggle: false };
+        return { node: identitySpan('team-identity-text', name), canToggle: false };
     }
-    
-    // Fallback
-    return { html: `<span class="team-identity-text team-identity-fallback">${fallback}</span>`, canToggle: false };
+
+    return { node: fallbackNode(), canToggle: false };
 }
 
 /**
  * Get opponent identity display for the header
  * Opponent doesn't have icon, so: (1) Name if ≤6 chars (large), (2) "Them" (small fallback)
  * @param {string} opponentName - Opponent name from game
- * @returns {Object} { html: string }
+ * @returns {Object} { node: HTMLElement }
  */
 function getOpponentIdentityDisplay(opponentName) {
-    if (opponentName && opponentName.length <= MAX_TEAM_NAME_LENGTH) {
+    const name = identityText(opponentName);
+    if (name && name.length <= MAX_TEAM_NAME_LENGTH) {
         // Use large symbol style for short opponent names to match team symbol size
-        return { html: `<span class="team-identity-symbol-large">${opponentName}</span>` };
+        return { node: identitySpan('team-identity-symbol-large', name) };
     }
-    return { html: `<span class="team-identity-text team-identity-fallback">Them</span>` };
+    return { node: identitySpan('team-identity-text team-identity-fallback', 'Them') };
 }
 
 /**
@@ -234,14 +265,14 @@ function getOpponentIdentityDisplay(opponentName) {
  * symbol slot, otherwise in the small text style (clipped by CSS) rather
  * than falling back to a label. Names are the coach's, up to 20 characters.
  * @param {string} squadName
- * @returns {Object} { html: string }
+ * @returns {Object} { node: HTMLElement }
  */
 function getSquadIdentityDisplay(squadName) {
-    const name = escapeHtml(squadName || '');
-    if (name && squadName.length <= MAX_TEAM_NAME_LENGTH) {
-        return { html: `<span class="team-identity-symbol-large">${name}</span>` };
+    const name = identityText(squadName);
+    if (name && name.length <= MAX_TEAM_NAME_LENGTH) {
+        return { node: identitySpan('team-identity-symbol-large', name) };
     }
-    return { html: `<span class="team-identity-text team-identity-squad" title="${name}">${name || 'Squad'}</span>` };
+    return { node: identitySpan('team-identity-text team-identity-squad', name || 'Squad', name) };
 }
 
 /**
@@ -787,7 +818,7 @@ function updateHeaderTeamIdentities() {
     const usDisplay = scrimmage
         ? { ...getSquadIdentityDisplay(game.team), canToggle: false }
         : getTeamIdentityDisplay(team, 'Us');
-    usContainer.innerHTML = usDisplay.html;
+    usContainer.replaceChildren(usDisplay.node);
     usContainer.classList.toggle('can-toggle', usDisplay.canToggle);
 
     // Add click handler for toggling if we can toggle
@@ -804,7 +835,7 @@ function updateHeaderTeamIdentities() {
     const themDisplay = scrimmage
         ? getSquadIdentityDisplay(opponentName)
         : getOpponentIdentityDisplay(opponentName);
-    themContainer.innerHTML = themDisplay.html;
+    themContainer.replaceChildren(themDisplay.node);
 }
 
 // =============================================================================

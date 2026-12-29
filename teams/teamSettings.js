@@ -13,6 +13,8 @@ import { updateTeamRosterDisplay } from './rosterManagement.js';
 import { showSelectTeamScreen } from './teamList.js';
 import { log } from '../utils/logger.js';
 import { encodeQr, qrSvg } from '../utils/qrCode.js';
+import { escapeHtml, escapeAttr, safeIconUrl } from '../utils/escapeHtml.js';
+import { newIdTable, toIdTable } from '../utils/idTable.js';
 
 // =============================================================================
 // State
@@ -45,6 +47,18 @@ let _settingsReturnScreen = 'teamRosterScreen';
 
 // Member / invite row icons per role (store/roles.js has the labels).
 const ROLE_ICONS = { coach: '🎯', statkeeper: '📊', viewer: '👁️' };
+
+// A member's or an invite's role comes from the server. Only one of the
+// known roles picks an icon or a class; anything else shows as a viewer.
+function knownRole(role) {
+    return Object.prototype.hasOwnProperty.call(ROLE_ICONS, role) ? role : 'viewer';
+}
+function roleIconFor(role) {
+    return ROLE_ICONS[knownRole(role)];
+}
+function roleClassFor(role) {
+    return `role-${knownRole(role)}`;
+}
 
 function showTeamSettingsScreen(returnScreen) {
     if (!currentTeam) {
@@ -278,8 +292,8 @@ async function loadTeamMembers() {
 
 function renderMemberItem(member) {
     const displayName = member.displayName || member.email?.split('@')[0] || 'Unknown';
-    const roleIcon = ROLE_ICONS[member.role] || '👁️';
-    const roleClass = `role-${member.role || 'viewer'}`;
+    const roleIcon = roleIconFor(member.role);
+    const roleClass = roleClassFor(member.role);
     
     // Get current user ID to prevent self-removal UI issues
     const currentUserId = window.breakside?.auth?.getCurrentUser?.()?.id;
@@ -290,14 +304,14 @@ function renderMemberItem(member) {
             <div class="member-info">
                 <span class="member-icon">${roleIcon}</span>
                 <div class="member-details">
-                    <span class="member-name">${escapeHtmlAttr(displayName)}${isSelf ? ' (you)' : ''}</span>
-                    <span class="member-email">${escapeHtmlAttr(member.email || '')}</span>
+                    <span class="member-name">${escapeHtml(displayName)}${isSelf ? ' (you)' : ''}</span>
+                    <span class="member-email">${escapeHtml(member.email || '')}</span>
                 </div>
-                <span class="member-role ${roleClass}">${escapeHtmlAttr(roleLabel(member.role))}</span>
+                <span class="member-role ${roleClass}">${escapeHtml(roleLabel(member.role))}</span>
             </div>
             <button class="remove-member-btn icon-button"
-                    data-user-id="${escapeHtmlAttr(member.userId || '')}"
-                    data-name="${escapeHtmlAttr(displayName)}"
+                    data-user-id="${escapeAttr(member.userId || '')}"
+                    data-name="${escapeAttr(displayName)}"
                     title="Remove member">
                 <i class="fas fa-times"></i>
             </button>
@@ -408,8 +422,8 @@ async function loadTeamInvites() {
 }
 
 function renderInviteItem(invite) {
-    const roleIcon = ROLE_ICONS[invite.role] || '👁️';
-    const roleClass = `role-${invite.role || 'viewer'}`;
+    const roleIcon = roleIconFor(invite.role);
+    const roleClass = roleClassFor(invite.role);
     const expiresDate = invite.expiresAt ? formatDate(invite.expiresAt) : 'Never';
     
     return `
@@ -417,18 +431,18 @@ function renderInviteItem(invite) {
             <div class="invite-info">
                 <span class="invite-role-icon">${roleIcon}</span>
                 <div class="invite-details">
-                    <span class="invite-code">${escapeHtmlAttr(invite.code || '')}</span>
-                    <span class="invite-meta">${escapeHtmlAttr(roleLabel(invite.role))} • expires ${escapeHtmlAttr(expiresDate)}</span>
+                    <span class="invite-code">${escapeHtml(invite.code || '')}</span>
+                    <span class="invite-meta">${escapeHtml(roleLabel(invite.role))} • expires ${escapeHtml(expiresDate)}</span>
                 </div>
             </div>
             <div class="invite-actions">
                 <button class="copy-invite-code-btn icon-button"
-                        data-code="${escapeHtmlAttr(invite.code || '')}"
+                        data-code="${escapeAttr(invite.code || '')}"
                         title="Copy code">
                     <i class="fas fa-copy"></i>
                 </button>
                 <button class="revoke-invite-btn icon-button"
-                        data-invite-id="${escapeHtmlAttr(invite.id || '')}"
+                        data-invite-id="${escapeAttr(invite.id || '')}"
                         title="Revoke invite">
                     <i class="fas fa-times"></i>
                 </button>
@@ -741,6 +755,19 @@ function dataUrlByteSize(dataUrl) {
 }
 
 /**
+ * The icon cache as stored: one entry per team id. A table without a
+ * prototype (utils/idTable.js), because a team id is whatever the server
+ * says it is.
+ */
+function readIconCache() {
+    try {
+        return toIdTable(JSON.parse(localStorage.getItem(ICON_CACHE_KEY) || '{}'));
+    } catch (e) {
+        return newIdTable();
+    }
+}
+
+/**
  * Persist the icon cache. Returns true on success, false if the write failed
  * (e.g. localStorage quota exceeded) — callers decide how to surface that.
  */
@@ -941,8 +968,9 @@ function loadTeamIdentity() {
     }
     
     // Show icon preview if we have a cached icon
-    if (currentTeam.iconUrl && iconPreviewContainer && iconPreview) {
-        iconPreview.src = currentTeam.iconUrl;
+    const storedIcon = safeIconUrl(currentTeam.iconUrl);
+    if (storedIcon && iconPreviewContainer && iconPreview) {
+        iconPreview.src = storedIcon;
         iconPreviewContainer.style.display = 'flex';
         if (iconStatus) {
             iconStatus.textContent = 'Icon cached locally';
@@ -961,25 +989,15 @@ function loadTeamIdentity() {
  * Get the original URL for a cached icon
  */
 function getOriginalIconUrl(teamId) {
-    try {
-        const cache = JSON.parse(localStorage.getItem(ICON_CACHE_KEY) || '{}');
-        return cache[teamId]?.originalUrl || null;
-    } catch (e) {
-        return null;
-    }
+    return readIconCache()[teamId]?.originalUrl || null;
 }
 
 /**
  * Save the original URL when caching an icon
  */
 function saveOriginalIconUrl(teamId, url) {
-    let cache;
-    try {
-        cache = JSON.parse(localStorage.getItem(ICON_CACHE_KEY) || '{}');
-    } catch (e) {
-        cache = {};
-    }
-    if (!cache[teamId]) cache[teamId] = {};
+    const cache = readIconCache();
+    if (!cache[teamId] || typeof cache[teamId] !== 'object') cache[teamId] = {};
     cache[teamId].originalUrl = url;
     cache[teamId].cachedAt = Date.now();
 
@@ -1054,21 +1072,24 @@ async function fetchAndCacheIcon() {
         }
         
         const data = await response.json();
-        
-        if (data.dataUrl) {
+
+        // The server hands the picture back inline; that is the only form an
+        // icon is kept or drawn in (utils/escapeHtml.js safeIconUrl).
+        const dataUrl = safeIconUrl(data.dataUrl);
+        if (dataUrl) {
             // Enforce a per-image byte cap so one oversized icon can't blow the
             // localStorage quota for the whole teams blob.
-            const bytes = dataUrlByteSize(data.dataUrl);
+            const bytes = dataUrlByteSize(dataUrl);
             if (bytes > MAX_ICON_BYTES) {
                 throw new Error(`Image too large to cache (${Math.round(bytes / 1024)}KB; max ${Math.round(MAX_ICON_BYTES / 1024)}KB)`);
             }
 
             // Save to team and update preview
-            currentTeam.iconUrl = data.dataUrl;
+            currentTeam.iconUrl = dataUrl;
             const saved = saveOriginalIconUrl(currentTeam.id, url);
 
             if (iconPreview) {
-                iconPreview.src = data.dataUrl;
+                iconPreview.src = dataUrl;
             }
             if (iconPreviewContainer) {
                 iconPreviewContainer.style.display = 'flex';
@@ -1107,14 +1128,10 @@ function clearTeamIcon() {
     currentTeam.iconUrl = null;
     
     // Clear the cached original URL
-    try {
-        const cache = JSON.parse(localStorage.getItem(ICON_CACHE_KEY) || '{}');
-        if (cache[currentTeam.id]) {
-            delete cache[currentTeam.id];
-            localStorage.setItem(ICON_CACHE_KEY, JSON.stringify(cache));
-        }
-    } catch (e) {
-        // Ignore
+    const cache = readIconCache();
+    if (cache[currentTeam.id]) {
+        delete cache[currentTeam.id];
+        persistIconCache(cache);
     }
     
     if (iconPreviewContainer) {
@@ -1161,7 +1178,8 @@ function saveTeamIdentity() {
         log('🔄 Syncing team identity to cloud:', {
             id: currentTeam.id,
             teamSymbol: currentTeam.teamSymbol,
-            iconUrl: currentTeam.iconUrl ? `${currentTeam.iconUrl.substring(0, 50)}...` : null
+            iconUrl: typeof currentTeam.iconUrl === 'string' && currentTeam.iconUrl
+                ? `${currentTeam.iconUrl.substring(0, 50)}...` : null
         });
         syncTeamToCloud(currentTeam);
     } else {
@@ -1244,16 +1262,6 @@ function initializeTeamIdentityHandlers() {
 // =============================================================================
 // Utility Functions
 // =============================================================================
-
-function escapeHtmlAttr(str) {
-    if (str === null || str === undefined || str === '') return '';
-    // textContent→innerHTML escapes &, <, > but NOT quotes, so values
-    // interpolated into double-quoted attributes (data-code, data-user-id…)
-    // could still break out. Escape quotes too for attribute safety.
-    const div = document.createElement('div');
-    div.textContent = String(str);
-    return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-}
 
 function formatDate(isoString) {
     if (!isoString) return 'Never';

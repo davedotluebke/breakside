@@ -49,6 +49,7 @@
         <a href="#others">Who else sees it</a>
         <a href="#shares">Share links</a>
         <a href="#narration">Voice narration</a>
+        <a href="#mail">Team email lists</a>
         <a href="#never">What Breakside doesn't do</a>
         <a href="#retention">How long it's kept</a>
         <a href="#deletion">Deleting things</a>
@@ -65,7 +66,7 @@
                 see it, and what you can do about it. It should take about two minutes to read.
             </p>
             <p>
-                <strong>Last updated: 3 Dec 2026.</strong> Breakside is beta software and
+                <strong>Last updated: 29 Dec 2026.</strong> Breakside is beta software and
                 changes often; this page describes it as of that date.
             </p>
         </div>
@@ -99,7 +100,7 @@
                         </li>
                         <li>
                             <strong>Optional share links are public.</strong> Anyone with the link
-                            can watch the game, with no sign-in.
+                            can follow the game, or the whole event, with no sign-in.
                         </li>
                         <li>
                             <strong>Deleting really deletes, and there is no undo.</strong> A coach can
@@ -125,15 +126,17 @@
                         optionally a <strong>nickname</strong>, a <strong>jersey number</strong>, a
                         <strong>gender-matching preference</strong> (used for gender-ratio rules), a
                         position (handler/cutter/hybrid), and a default line (offense/defense). 
-                        That's the whole record.
+                        That's the whole record, apart from three things Breakside adds by itself:
+                        an internal ID (below), when the record was made and last changed, and which
+                        account added it.
                     </p>
                     <p>
                         It does <em>not</em> collect a date of birth, address, phone number, photo,
                         or any medical information about a player. If a coach turns on the team's
-                        <strong>email lists</strong>, they may enter an email address for a player
-                        and for the player's parents or guardians so that list mail reaches them.
-                        Those addresses are visible only to the team's coaches, are never shown to
-                        other members, and are deleted when the player is erased.
+                        <strong>email lists</strong>, the team also keeps contacts for them: names
+                        and email addresses of players, of their parents or guardians, and of
+                        others the coach adds. What those lists hold, and who sees it, is under
+                        <a href="#mail">Team email lists</a>.
                     </p>
                     <div class="docs-note">
                         Internal player IDs are built from the player's name — for example
@@ -212,12 +215,12 @@
                         <li>your <strong>email address</strong> and an account ID</li>
                         <li>
                             a <strong>display name</strong> — taken from your Google profile if you
-                            sign in with Google, otherwise the part of your email before the
-                            <code>@</code>, and editable
+                            sign in with Google, or from the name you type when you create an
+                            account; otherwise the part of your email before the <code>@</code>
                         </li>
                         <li>
-                            which <strong>teams</strong> you belong to, your role on each (coach or
-                            viewer), who invited you, and when you joined
+                            which <strong>teams</strong> you belong to, your role on each (coach,
+                            stat keeper or viewer), who invited you, and when you joined
                         </li>
                         <li>
                             <strong>invite codes</strong> you create or redeem, including a record of
@@ -252,11 +255,31 @@
                         teams, rosters, and games. This lets you track a game on a field with
                         no signal.
                     </p>
+                    <p>
+                        The app's own <strong>Sign Out</strong> button removes that local copy
+                        from the device. If part of it had not reached the server yet, a backup
+                        of it stays in your browser's storage for up to a day, so that an
+                        accidental sign-out need not lose an unsynced game. The app has no button
+                        that brings the backup back: if you need it, <a href="#contact">write to
+                        us</a> before the day is up, and let nobody else sign in on that device
+                        in the meantime. The backup is discarded the next time the app is opened
+                        once it is a day old, or as soon as a different account signs in on the
+                        device.
+                    </p>
+                    <p>
+                        Only that button does this. Signing out from the home page or from an
+                        invite page, or a session that ends without you signing out, leaves the
+                        local copy on the device. A few things stay after any sign-out, because
+                        they belong to the device and not to the account: your settings, the web
+                        address each team's icon was fetched from and when (kept under the team's
+                        internal ID, which contains the team's name), a feedback message you had
+                        started to type, and saved narration clips if you turned those on (see
+                        <a href="#narration">Voice narration</a>).
+                    </p>
                     <div class="docs-note">
-                        When you sign out, that local copy is moved into a backup entry in your
-                        browser's storage rather than erased, so an accidental sign-out can't lose an
-                        unsynced game. It stays there until the next sign-out overwrites it. Clearing
-                        the site's data in your browser settings removes it.
+                        <strong>On a device you share</strong>, sign out with the app's Sign Out
+                        button. Clearing the site's data in the browser's settings removes
+                        everything.
                     </div>
                 </div>
             </article>
@@ -268,6 +291,12 @@
                         Synced teams, players, and games are stored as plain JSON files on a server
                         run by the maintainer, hosted on Amazon Web Services in the United States. 
                         The app itself is served from AWS storage and CDN.
+                        The Breakside maintainer can read and change what is stored on the server, including
+                        email addresses and names (reminder: <a href="#naming">prefer first names or
+                        nicknames to full names</a>, especially for youth players). A Breakside
+                        administrator (i.e., an account given administrator privileges by the
+                        maintainer) can see and change information on any team as if they were coach of that
+                        team.
                     </p>
                 </div>
             </article>
@@ -284,8 +313,14 @@
                     <ul>
                         <li>
                             <strong>Supabase</strong> — sign-in. Receives your email address and
-                            password, or your Google sign-in. No team, player, or game data is ever
-                            stored with them.
+                            password, or your Google sign-in, and the name you give when you create
+                            an account. Supabase also writes the sign-in mail (the message sent to confirm
+                            a new account's email address, and the one sent to reset a password);
+                            Amazon's mail service, below, delivers it. When you create an account on a
+                            team's invite page, or sign in with Google there, Supabase receives that
+                            page's address as well, which contains the invite code; for a new account,
+                            the link in the confirming message begins with that address. Apart from
+                            that code, no team, player, or game data is ever stored with them.
                         </li>
                         <li>
                             <strong>Google</strong> — only if you choose "Sign in with Google", in
@@ -295,7 +330,9 @@
                             <strong>Google Sheets</strong> — only if you choose Google Sheets in the
                             Export dialog. Picking it loads Google's sign-in, and Google asks you to
                             approve access with a Google account of your choosing (it doesn't have to be
-                            the one you sign in to Breakside with). Your browser then sends the stats you
+                            the one you sign in to Breakside with). The dialog remembers your last
+                            choice on that device, so if it was Google Sheets, Google's sign-in loads
+                            as soon as you open the dialog again. Your browser then sends the stats you
                             chose to export, including the players' names, straight to Google, which
                             creates the sheet in that account's Google Drive. Breakside asks Google only
                             for permission to create files and to open the ones it created (the
@@ -317,17 +354,19 @@
                         <li>
                             <strong>Anthropic</strong> — only after you stop narrating. Receives the
                             transcript, the names, nicknames and jersey numbers of the relevant
-                            players, and the current score. This request is made by Breakside's
-                            server, not by your browser.  In some configurations this processing may
-                            also happen on OpenAI. 
+                            players, and the current score. When you narrate a line or the squads
+                            for a scrimmage, each player's gender-matching group goes along too.
+                            This request is made by Breakside's server, not by your browser.  In
+                            some configurations this processing may also happen on OpenAI. 
                         </li>
                         <li>
                             <strong>Amazon Web Services</strong> — hosting. Handles every request to
-                            the site and holds the stored data. If your team turns on email lists, AWS's email service (SES) also receives mail sent to the team's list addresses and delivers the relayed copies; received messages are kept for 30 days for review and then deleted. Messages sent with Give Feedback also go out through SES.
+                            the site and holds the stored data. If your team turns on email lists, AWS's email service (SES) also receives mail sent to the team's list addresses and delivers the relayed copies; the received copy of each message is deleted after 30 days, and what else is kept about a team's mail is listed under <a href="#mail">Team email lists</a>. Messages sent with Give Feedback also go out through SES. So does sign-in mail (the message sent to confirm a new account's email address, and the one sent to reset a password): Supabase writes it and hands it to SES, so Amazon receives the address it is sent to and the message.
                         </li>
                         <li>
                             <strong>Google Fonts</strong> — the home page (where you sign in), the
-                            team invite page, the docs and this page load fonts from Google, which means Google
+                            team invite page, the page that a link in a sign-in mail brings you to, the docs
+                            and this page load fonts from Google, which means Google
                             sees the visitor's IP address and browser on each of those page loads.
                             The app itself, including the public game viewer, serves its own fonts
                             and icons and sends Google nothing for them.
@@ -356,12 +395,18 @@
                         live. The link looks like
                         <code>https://www.breakside.pro/view/&lt;code&gt;</code>. The code is
                         unguessable, but the page behind it is <strong>public</strong>: there is no
-                        password and no sign-in. Anyone who has been forwarded the link to can open 
+                        password and no sign-in. Anyone the link has been forwarded to can open
                         it, and it would be readable by anyone who found it posted somewhere public.
                     </p>
                     <p>
-                        Links expire — the coach picks 1 day, 1 week, 1 month or 6 months, and the
-                        default is a week — and a coach can revoke a link at any time from the app.
+                        A coach can also create a link for a whole <strong>event</strong>, such as
+                        a tournament. It is public in the same way: one link that lists the
+                        event's games, opens each of them, and adds up the stats across them.
+                    </p>
+                    <p>
+                        Links expire — the coach picks 1 day, 1 week, 1 month or 6 months; the
+                        default is a week for a game and a month for an event — and a coach can
+                        revoke a link at any time from the app.
                     </p>
                 </div>
             </article>
@@ -370,10 +415,27 @@
                 <div>
                     <h3>What a share link shows</h3>
                     <p>
-                        Team and opponent names, the score, when the game started and ended, who was
-                        on the field for each point, and the play-by-play with the names of the
-                        players involved in each play. Players who appeared in the game are listed
-                        by name and nickname. Jersey numbers may be added in the future. 
+                        Team and opponent names, the score, when the game started and ended, and
+                        any game details the coach filled in for spectators (the score the game is
+                        played to, time caps, the scheduled start, the field). Who was on the
+                        field for each point, and the play-by-play with the names of the players
+                        involved in each play and the time it happened. Where a coach tracked
+                        plays on the field diagram, the link also shows <strong>where on the field
+                        each throw started and ended</strong>, next to those names: that is what
+                        the viewer's replay draws. Where a team tracks sets, the name of the set
+                        each possession was played in (the team's own labels, such as a zone or a
+                        stack) shows too. Timeouts and injury stoppages show as such. The link
+                        does not say who was hurt, but the players listed for that point are the
+                        ones on the field after the substitution, so someone comparing them with
+                        the plays before it may be able to tell who came off. Players who
+                        appeared in the game are listed by name and nickname. Jersey numbers may
+                        be added in the future.
+                    </p>
+                    <p>
+                        The data behind the page also carries each listed player's internal ID,
+                        which contains the name that player was first entered under (see
+                        <a href="#naming">Naming players</a>): renaming a player does not take
+                        the earlier name out of a link.
                     </p>
                     <p>
                         The page also shows the game's stats table and score chart, and anyone
@@ -382,10 +444,16 @@
                         you send it to.
                     </p>
                     <p>
-                        It deliberately leaves out: the gender-preference marker, field position
-                        coordinates, players who never took the field in that game, lines a
-                        coach has queued but not yet called, coaches' names, and the free-text
-                        descriptions attached to events.
+                        An event link shows the event's name, the names of its phases (pool
+                        play, bracket and so on) and whether the event is open or closed, and its
+                        list of games, with the phase, the two teams, the score and the times of
+                        each; and then each game exactly as a game link does.
+                    </p>
+                    <p>
+                        It deliberately leaves out: the gender-matching marker, jersey numbers,
+                        players who never took the field in that game, lines a coach has queued
+                        but not yet called, coaches' names, and the free-text descriptions
+                        attached to events.
                     </p>
                 </div>
             </article>
@@ -417,7 +485,9 @@
                             when you stop, Breakside's server sends the transcript, the relevant
                             players' names, nicknames and jersey numbers, and the current score to 
                             either <strong>OpenAI</strong> or <strong>Anthropic</strong>, which 
-                            works out which game events you described.
+                            works out which game events you described. When you narrate a line or
+                            the squads for a scrimmage, each player's gender-matching group is
+                            sent too, so that "two more women" can be worked out.
                         </li>
                     </ul>
                     <p>
@@ -428,17 +498,288 @@
                     <p>
                         There is one optional exception, off by default: <strong>Keep narration
                         clips on this device</strong> in Advanced Settings saves a copy of each
-                        narration's audio, transcript and result in your own browser's storage,
-                        so you can export it (for example to send us a clip that was misheard).
-                        Those clips never leave your device unless you export them yourself,
-                        are trimmed automatically after 30 days, and can be deleted at any
-                        time from the same screen. Turning the setting on shows this again.
+                        narration in your own browser's storage, so you can export it (for example
+                        to send us a clip that was misheard). A clip holds the audio, the
+                        transcript and the result, and with them the roster at that moment
+                        (names, nicknames and jersey numbers), who was on the field, which game
+                        it was and the score. A clip of a narrated line or of the squads for a
+                        scrimmage also holds what was sent to work it out and the answer that
+                        came back: each player's gender-matching group and, for squads, who was
+                        marked as not there that day and whom the coach had already placed. An
+                        export contains all of that. Those clips never leave your device unless
+                        you export them yourself, are removed once they are 30 days old (when
+                        the app is next opened on that device, or the next clip is saved), and
+                        can be deleted at any time from the same screen. Turning the setting on
+                        shows this again.
+                    </p>
+                    <p>
+                        The setting and the clips belong to the device, not to your account:
+                        signing out does not remove them, and whoever uses the app on that
+                        device next can open them and would be recorded under the same setting.
+                        On a device you share, delete the clips and turn the setting off before
+                        you hand it on.
                     </p>
                     <div class="docs-note">
                         A microphone on a sideline might pick up whoever is nearby: your players, the
                         other team, spectators, parents. Please don't use narration anywhere you'd be
                         uncomfortable recording, and tell people if you use it regularly.
                     </div>
+                </div>
+            </article>
+        </section>
+
+        <section class="docs-section" id="mail">
+            <div class="docs-section-head">
+                <h2>Team email lists</h2>
+                <p>Only for a team whose coach turns them on</p>
+            </div>
+
+            <article class="docs-entry no-clip">
+                <div>
+                    <h3>Who is on a list</h3>
+                    <p>
+                        A coach can turn on <strong>email lists</strong> for a team: addresses
+                        that pass a message on to a group (everyone, the parents, the coaches
+                        and so on) or to one player's family. For that the team keeps
+                        <strong>contacts</strong>, which come about in these ways:
+                    </p>
+                    <ul>
+                        <li>
+                            <strong>Turning the lists on</strong> gives every player on the roster
+                            a contact and a list address of their own, made from the player's
+                            name. Mail to that address is passed on to the player's parents or
+                            guardians, to the team's coaches, and to the player if an email
+                            address has been entered for them. A player who joins the roster
+                            later gets one when a coach adds it.
+                        </li>
+                        <li>
+                            <strong>A coach enters</strong> an email address for a player, and
+                            the names and addresses of a player's parents or guardians, of a team
+                            manager, or of anyone else. A coach can also add the sender of a
+                            message that was held.
+                        </li>
+                        <li>
+                            <strong>The list for one tournament or trip</strong> can also hold
+                            pickup players and their parents, who are on that list and no other.
+                            When such a list is made for a tournament in the app, or a coach
+                            copies the tournament's roster onto it, the pickup players on that
+                            roster are copied onto the list by name.
+                        </li>
+                    </ul>
+                    <p>
+                        A contact holds a name, its email addresses, what kind of contact it is,
+                        which players it belongs to, for a player the name of the list address,
+                        whether it is active, paused or a former member, which lists it is left
+                        off, when it was made and last changed, and any marks for mail that
+                        failed (below); it can also carry a short note. Among a team's
+                        members, only its coaches can see the contacts.
+                    </p>
+                    <p>
+                        Writing to a list is another matter. A message sent to a list goes on to
+                        everyone on that list under the sender's name, and the sender's email
+                        address goes with it: always in the message's technical details, and as
+                        an address that replies go to when the sender does not get that
+                        list's mail, or when the list is set to reply to the author (unless
+                        the sender's own message names another address for replies).
+                    </p>
+                    <p>
+                        Leaving the roster does not take anyone off the lists. A player who is
+                        taken off the roster without being erased stays on them, and so do that
+                        player's parents. A coach can take the parents off or pause them. The
+                        player's own contact and list address have no row on the coaches'
+                        screen once the player is off the roster, so the app gives a coach no
+                        way to change, pause or remove them: they stay, with any email address
+                        entered for the player, until the team is erased, or the player is
+                        erased by someone who coaches this team. They stay as well when the
+                        player's record goes along with a deleted account (see
+                        <a href="#deletion">Deleting things</a>). The app offers Erase only for
+                        a player who is on a roster; for a player who is on none any more,
+                        <a href="#contact">write to us</a>.
+                    </p>
+                </div>
+            </article>
+
+            <article class="docs-entry no-clip">
+                <div>
+                    <h3>What a message leaves behind</h3>
+                    <ul>
+                        <li>
+                            <strong>The message.</strong> The received copy of each message is
+                            deleted after 30 days.
+                        </li>
+                        <li>
+                            <strong>A held message.</strong> A message is held for a coach to look
+                            at, and not passed on, when for instance its sender is neither a
+                            coach nor an active contact of the team, the list's settings do not
+                            let that sender write to it, or it fails the checks that it comes
+                            from the sender it names.
+                            The team's coaches are usually told by email, in a notice that gives
+                            the sender's name and address, the subject and the opening of the
+                            message (about 300 characters). A held message is removed once it is
+                            14 days old, at the first of these to come: a coach opens the team's
+                            email lists, another message is held for the team, one of the
+                            team's players is erased, or the server is restarted.
+                        </li>
+                        <li>
+                            <strong>The activity log.</strong> For each of the team's list
+                            addresses a message was sent to, the team's activity log keeps a
+                            line: the sender's address and name, what kind of contact the sender
+                            is, the subject, the list, when, what happened to the message, to how
+                            many addresses it went (for a player's address, how many of those
+                            copies were the player's, the parents' and the coaches'), and the
+                            message's technical marks (its ids, how it reached the server, and
+                            the results of the spam and sender checks). The log is kept until
+                            the team is erased.
+                        </li>
+                        <li>
+                            <strong>Delivery records.</strong> Which addresses each relayed
+                            message went to, a coach's among them, for which of the team's lists,
+                            and what became of it at each, is recorded too. A record of that kind
+                            is deleted once it is three to
+                            four months old, the next time a message goes out through the team's
+                            lists; a team that sends nothing more keeps what it has.
+                        </li>
+                    </ul>
+                </div>
+            </article>
+
+            <article class="docs-entry no-clip">
+                <div>
+                    <h3>When mail to an address fails</h3>
+                    <p>
+                        When a message cannot be delivered to an address, or the person who
+                        received it reports it as unwanted, the address is marked wherever it
+                        stands in a contact list, in every team that has it and not only the
+                        team whose message it was. The mark holds when, what kind of failure or
+                        report it was, up to 200 characters of the reason the receiving mail
+                        service gave, and, where that is known, which message it was. Each of
+                        those teams' logs keeps a line for it as well, naming the address.
+                        A sign-in mail to the address (the message sent to confirm a new
+                        account's email address, or the one sent to reset a password) that
+                        cannot be delivered, or that is reported as unwanted, can leave the
+                        same mark and a line of the same kind, though no team sent it; neither
+                        then names a message.
+                    </p>
+                    <p>
+                        While a mark records a permanent failure or a report, list mail does not
+                        go to that address by way of that contact. A mark belongs to the entry
+                        it was put on, so the address can still get list mail another way. A
+                        team's coaches get its list mail as members of the team, and that way
+                        looks at no marks, so an address that is also a coach's goes on
+                        receiving it. And the same address entered again afterwards (as another
+                        kind of contact, on the list for a tournament or trip, or in the same
+                        contact after it had been taken out) starts without a mark.
+                    </p>
+                    <p>
+                        A mark stays until a coach clears it, the address or its contact is
+                        removed, or a later failure or report for the same address takes its
+                        place, whatever kind either is: a temporary failure recorded later
+                        takes the place of a permanent one or of a report, and list mail goes
+                        to the address again. A coach's address is taken from the team's
+                        members and not from a contact list, so it gets a mark and a line of
+                        this kind only where a coach has also entered it as a contact, for
+                        instance as a parent.
+                    </p>
+                </div>
+            </article>
+
+            <article class="docs-entry no-clip">
+                <div>
+                    <h3>What erasing reaches</h3>
+                    <p>
+                        <strong>Erasing a player</strong> deletes the player's contact and list
+                        address, and the contact of a parent who was listed only for that
+                        player. It removes the log lines for mail sent to the player's list
+                        address and for mail from, or failures at, the player's or that parent's
+                        email addresses, removes a held message to that list address or from
+                        those email addresses, and takes those email addresses, and the
+                        player's list address, out of the delivery records (the record of a
+                        message that went to that list address and no other list is deleted
+                        whole). It goes by the addresses as they stand when the player is
+                        erased.
+                    </p>
+                    <p>
+                        It also looks through what people typed: in the activity log, the
+                        subject of each line and the name its sender wrote under; and for each
+                        contact who stays, the contact's name, its note, and the subject kept
+                        with a mark for mail that failed. Where one of these spells out the
+                        player's name or nickname, and that is two words or more, it is
+                        replaced with <strong>Removed Player</strong>.
+                    </p>
+                    <p>
+                        All of this is done in the lists of the teams that the person erasing
+                        the player coaches, and the search of what people typed only in those
+                        of these teams whose own records hold the player's ID (in a roster, a
+                        game, a tournament's roster or the email lists, for instance). What
+                        another team's lists hold about the player stays as it is: see
+                        <a href="#deletion">Deleting things</a>.
+                    </p>
+                    <p>
+                        So some traces of an erased player can stay behind, among them:
+                    </p>
+                    <ul>
+                        <li>
+                            a log line, held message or delivery record written under an earlier
+                            name of the player's list address or of the team's lists, or naming
+                            an email address that has since been replaced. A log line stays
+                            until the team is erased;
+                        </li>
+                        <li>
+                            the player's list address, which is made from the player's name, in
+                            the log line of another player whose list address got the same
+                            message, until that player or the team is erased;
+                        </li>
+                        <li>
+                            the player named in fewer words, or another way, in one of those
+                            typed lines. A name or nickname that is a single word is left as it
+                            is, because one word can be an ordinary word or somebody else's
+                            name; Breakside counts the places that hold one and tells you before
+                            you confirm. A first name on its own, or another spelling, is not
+                            found at all. A coach can change a contact's name in Email Lists; the
+                            app has no field for a contact's note, so for a note,
+                            <a href="#contact">write to us</a>. A subject or a sender's name in
+                            the activity log cannot be changed, and stays until the team is
+                            erased;
+                        </li>
+                        <li>
+                            a message that is being held. Nothing in it is changed. One that was
+                            sent to the player's list address, or came from the player's or that
+                            parent's email addresses, is removed (above); any other stays until
+                            a coach deals with it or it is 14 days old. Breakside tells you
+                            before you confirm how many there are and, where the player's name
+                            or nickname is two words or more, how many of them spell it out in
+                            the subject; a single word is not looked for in a held message;
+                        </li>
+                        <li>
+                            mail that arrives afterwards. A message sent to the erased player's
+                            list address is not passed on, but it is held like any other held
+                            message, and its log line names that address. That lasts only while
+                            no other player has the address. It is free again once the player
+                            is erased: a coach can give it to another player, and a later player
+                            with the same first name is given it when a coach adds addresses for
+                            new players. Mail sent to it is then passed on as that player's
+                            mail.
+                        </li>
+                    </ul>
+                    <p>
+                        <strong>Pickup players and their parents</strong> have no player record,
+                        and the app has no button that erases one. Their contacts stay until a
+                        coach removes them or that tournament's or trip's list, or the team is
+                        erased, and the log lines for their mail stay until the team is erased.
+                        Erasing a player from the roster touches them in two ways only. Where
+                        an email address is also the erased player's, or that of a parent
+                        listed only for the erased player, what erasing that player removes
+                        (above) goes by the address, whichever list the mail was on. And the
+                        search of what people typed (above) takes in the contacts on these
+                        lists. To have a pickup player erased,
+                        <a href="#contact">write to us</a>.
+                    </p>
+                    <p>
+                        <strong>Erasing the team</strong> deletes its contacts, its lists, its
+                        activity log, its held messages and its delivery records. What deleting
+                        your own account leaves with a team's lists is under
+                        <a href="#deletion">Deleting things</a>.
+                    </p>
                 </div>
             </article>
         </section>
@@ -480,8 +821,9 @@
             <article class="docs-entry no-clip">
                 <div>
                     <p>
-                        <strong>There is no automatic expiry in Breakside.</strong> Data is kept until
-                        someone deletes it (see <a href="#deletion">Deleting things</a>).
+                        <strong>Teams, players and games do not expire.</strong> They are kept
+                        until someone deletes them (see <a href="#deletion">Deleting things</a>).
+                        A few other things go by themselves, and are listed below with the rest.
                     </p>
                     <ul>
                         <li>
@@ -495,7 +837,16 @@
                         </li>
                         <li>
                             <strong>Players, teams, and games</strong> are kept until someone erases
-                            them.
+                            them. Taking a player off a roster erases nothing: the record stays,
+                            and the team's file on the server keeps the player's internal ID,
+                            which is built from the name, in a list of the players its roster
+                            used to hold (the latest 500). The app does not show that list; the
+                            server uses it to let a coach of the team put such a player back on
+                            the roster. An ID leaves it when the player is put back, when the
+                            player is erased by someone who coaches the team, or when the team
+                            is erased. A record that is erased along with an account is the
+                            exception: the ID then stays in the list of every team that carries
+                            on (see <a href="#deletion">Deleting things</a>).
                         </li>
                         <li>
                             <strong>Your account record</strong> (email, display name, memberships) is
@@ -505,11 +856,39 @@
                         <li>
                             <strong>Invite records</strong> are kept after an invite is revoked, so
                             there is a record of who joined a team as coach, and when. Erasing the 
-                            team deletes them.
+                            team deletes them, and so does deleting the account that made them.
                         </li>
                         <li>
                             <strong>Who currently holds a coaching role in a live game</strong> is
                             held in memory only and disappears when the server restarts.
+                        </li>
+                        <li>
+                            <strong>Mail sent to a team's email lists.</strong> The received copy
+                            of each message is deleted after 30 days. A message held for a coach to
+                            look at is removed once it is 14 days old, at the first of these to
+                            come: a coach opens the team's email lists, another message is held
+                            for the team, one of the team's players is erased, or the server is
+                            restarted. The record of where each relayed message was
+                            delivered is deleted once it is three to four months old, the next
+                            time a message goes out through the team's lists. The team's activity
+                            log is kept until the team is erased. What each of these holds, what
+                            is kept about an address that mail could not be delivered to, and
+                            what an erasure reaches, is under
+                            <a href="#mail">Team email lists</a>.
+                        </li>
+                        <li>
+                            <strong>What is remembered of a deletion.</strong> A note of each
+                            erased player and team, which holds no name, is kept and does not
+                            expire. A mark for a deleted account stops counting after eight days.
+                            Both are described under <a href="#deletion">Deleting things</a>.
+                        </li>
+                        <li>
+                            <strong>What goes by itself:</strong> a share link stops working on the
+                            date its coach chose; saved narration clips are removed once they are
+                            30 days old, and the backup made by signing out with unsynced work once
+                            it is a day old, in both cases when the app is next opened on that
+                            device; and the server's backup copy keeps something that was erased
+                            for at most 30 days.
                         </li>
                     </ul>
                 </div>
@@ -530,13 +909,25 @@
                         record</strong> — name, nickname, number, gender-matching, etc. — takes them 
                         off the roster and out of any saved lines, and then goes back through every 
                         game the team has already played, including the older snapshots of those games, 
-                        and replaces their name everywhere it appears.
+                        and replaces their name everywhere it appears. One case is left as it is:
+                        where a teammate who stays goes by the same name, a lineup or saved line
+                        that holds only the name keeps it, and a substitution note keeps a first
+                        name the two share, because there the name is the teammate's as much.
+                        A game that was stored without its own copy of the roster is different:
+                        there such a name is replaced for both, and Breakside warns you before
+                        you confirm.
                     </p>
                     <p>
                         The games themselves survive, because other people's stats depend on them: the
                         score, the points, and the play-by-play are all still there. What changes is
                         that the plays which used to carry that player's name now read
                         <strong>Removed Player</strong> instead. The play stays; the person doesn't.
+                    </p>
+                    <p>
+                        Where the team uses email lists, erasing the player also deletes the
+                        player's contact and list address. Some of the team's mail records can
+                        still name the player afterwards; which ones is under
+                        <a href="#mail">Team email lists</a>.
                     </p>
                 </div>
             </article>
@@ -555,7 +946,9 @@
                         Players who are also on another team keep their record there. Players who were
                         on <em>only</em> the deleted team would be left with no team at all, so Breakside
                         counts them and asks you what you'd like to do rather than quietly erasing
-                        people.
+                        people. If you keep them, their records stay on the server, on no team,
+                        and the app has no button that erases a player who is on no roster: to
+                        have one erased later, <a href="#contact">write to us</a>.
                     </p>
                 </div>
             </article>
@@ -573,8 +966,68 @@
                         Teams you share with other coaches carry on without you. If you are the
                         <strong>only</strong> coach of a team that other people are still on,
                         Breakside won't delete your account until you hand coaching to someone
-                        else &mdash; it tells you which teams those are. A team where you are the
-                        only member is erased along with the account, once you confirm.
+                        else &mdash; it tells you which teams those are. A team that you coach and
+                        where you are the only member is erased along with the account, once you
+                        confirm, and so are its players who are on no other team's roster. Player
+                        records that you created and that are on no team's roster by then are
+                        erased as well.
+                    </p>
+                    <p>
+                        Two more things about a team that carries on. Share links you made for
+                        it keep working until they expire or one of its coaches revokes them,
+                        while invite codes you made for it are deleted. And a game of that team,
+                        or an older snapshot of it, can keep your display name as the person
+                        who had last marked a lineup as ready.
+                    </p>
+                    <p>
+                        Where a team that carries on uses email lists, deleting your account does
+                        not take your address out of what those lists hold. Staying with that
+                        team are: the lines of its activity log for messages you sent to its
+                        lists, which hold your address and name, for a test message you asked
+                        for, which holds the name on your account (your email address where
+                        the account has none), and for a failure or report recorded at your
+                        address; a message of yours that is being held, until a coach deals with
+                        it or it is removed; the record of mail delivered to your address
+                        through those lists, until that record is deleted; and your address in
+                        the team's contacts, if a coach entered it there, for as long as that
+                        entry is kept. List mail can keep reaching you through such an entry.
+                        See <a href="#mail">Team email lists</a>.
+                    </p>
+                </div>
+            </article>
+
+            <article class="docs-entry no-clip">
+                <div>
+                    <h3>A player on more than one team</h3>
+                    <p>
+                        An erasure rewrites the records of the teams that the person asking for
+                        it coaches, and no other team's.
+                    </p>
+                    <p>
+                        A player who is on the roster of more than one team can be erased only
+                        by someone who coaches every one of those teams. Anyone else is refused,
+                        and nothing is changed. Taking the player off your own roster still
+                        works.
+                    </p>
+                    <p>
+                        A team can also name a player who is not on its roster: in a game the
+                        player took part in, on the roster for a tournament, on its email
+                        lists, or in the list the server keeps of players its roster used to
+                        hold. Where you do not coach that team, those records are its own and
+                        stay as they are, whether you erase the player or the player is erased
+                        along with a team. Breakside tells you before you confirm if there are
+                        any; where the player goes along with a team, it looks for them in
+                        games, tournament rosters and email lists only.
+                    </p>
+                    <p>
+                        When you delete your account, such records stay as well, for every team
+                        that carries on, one you coached included. Before you confirm, Breakside
+                        tells you about them only for the player records of yours that are on no
+                        roster, and for those it looks in games, tournament rosters and email
+                        lists only; it says nothing about the players of a team that is erased
+                        with the account.
+                        To have a name taken out of such records,
+                        <a href="#contact">write to us</a>.
                     </p>
                 </div>
             </article>
@@ -598,6 +1051,34 @@
                         <strong>30 days</strong> &mdash; the copy is kept that long only so a mistaken
                         erasure can be reversed by the maintainer if you ask promptly, and after that
                         no copy exists anywhere Breakside can reach.
+                    </p>
+                    <p>
+                        One thing is kept on purpose. A phone that has not synced since an
+                        erasure still holds the old roster and games, and would send them back.
+                        So that the server can keep an erased player out of what such a phone
+                        sends, it keeps a note of each erasure: a one-way fingerprint (a salted
+                        hash) of the player's internal ID and of the names the player went by
+                        in each team the erasure reached, fingerprints of those teams, the
+                        stand-in ID that took the player's place, when it was done, and which
+                        account asked for it. For an erased team the note holds a fingerprint
+                        of the team's ID, when it was done, and which account asked. No account
+                        is noted for an erasure that came with the deletion of an account, and
+                        an older note holds less: no fingerprints of teams and no account. The
+                        note holds no name and cannot be read as a list of people, though someone
+                        who had the file and already had a name in mind could test whether
+                        that name is in it. It does not expire. The account that asked is
+                        taken out of it when that account is deleted.
+                    </p>
+                    <p>
+                        Deleting an account leaves a mark as well: a one-way fingerprint of the
+                        account's ID with the date it stops counting, and nothing else about the
+                        account, so that a sign-in still open on some phone or computer is
+                        refused. The mark stops counting after eight days and is taken out of
+                        the file the next time an account is deleted after that. While a
+                        deletion is under way the server also keeps the account's ID itself in
+                        a file, with the time it began, normally for a few seconds; if the
+                        deletion fails part-way, the ID stays there until the deletion is
+                        finished.
                     </p>
                 </div>
             </article>
@@ -636,6 +1117,10 @@
                             or the coach can't be reached;
                         </li>
                         <li>the data is on a team you aren't a coach of;</li>
+                        <li>
+                            the player is on teams with different coaches, was taken off a
+                            roster without being erased, or is a pickup player;
+                        </li>
                         <li>
                             something still looks wrong after an erasure — a name showing up somewhere
                             you didn't expect.
@@ -690,8 +1175,9 @@
                     <p>
                         <strong>If you're a parent</strong> and you'd rather your child's name not be
                         in Breakside, ask their coach: they can erase the player themselves, which
-                        takes the name off the roster and out of the games already recorded. If that
-                        isn't possible — the season is over, the coach has moved on —
+                        takes the name off the roster and out of the games that coach's teams have
+                        recorded. If that isn't possible — the season is over, the coach has moved
+                        on, or your child is on teams with different coaches —
                         <a href="#contact">contact us</a> directly and we'll take the name out. You
                         don't need an account either way.
                     </p>
@@ -718,11 +1204,17 @@
                     <p>
                         For bugs and feature requests, use <strong>Give Feedback</strong> in the
                         app's menu, or email the address above. Give Feedback emails your message to
-                        that same inbox, along with your name and account email (so we can reply)
-                        and a few details that help track a problem down: the app version, your
-                        browser and device, the screen you were on, the current team and game, and
-                        how many changes are waiting to sync. The dialog shows the exact list before
-                        you send. Breakside's server doesn't keep a copy of the message.
+                        that same inbox, along with your name, your account email (so we can
+                        reply) and account ID, and details that help track a problem down: the
+                        app version and the site
+                        it came from, whether it runs as an installed app, your browser and
+                        device, the size of the screen, whether you were online, the screen you
+                        were on, the current team and your role on it, the current game and its
+                        score, how many changes are waiting to sync, and your local time and time
+                        zone. Open <em>Included with your message</em> in the dialog to see the
+                        exact list before you send. What you type is kept on your device as a
+                        draft until it is sent. Breakside's server doesn't keep a copy of the
+                        message.
                     </p>
                     <p>
                         Developers can also use the

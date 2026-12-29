@@ -46,6 +46,9 @@ import { showGameSummaryFromList } from './gameSummary.js';
 import { downloadJSON } from '../game/gameLogic.js';
 import { showShareEventDialog } from '../game/shareGame.js';
 import { log } from '../utils/logger.js';
+import { escapeHtml, escapeAttr, safeIconUrl } from '../utils/escapeHtml.js';
+import { registerAction } from '../utils/actions.js';
+import { newIdTable, toIdTable, groupById } from '../utils/idTable.js';
 
 function showSelectTeamScreen(firsttime = false) {
     log('showSelectTeamScreen called (cloud-only mode)');
@@ -108,10 +111,10 @@ function showSelectTeamScreen(firsttime = false) {
     const joinSection = document.createElement('div');
     joinSection.className = 'teams-actions';
     joinSection.innerHTML = `
-        <button class="teams-action-btn teams-action-join" onclick="openJoinTeamModal()">
+        <button class="teams-action-btn teams-action-join" data-app-action="open-join-team">
             <i class="fas fa-sign-in-alt"></i> Join a team
         </button>
-        <button class="teams-action-btn teams-action-create" onclick="openCreateTeamModal()">
+        <button class="teams-action-btn teams-action-create" data-app-action="open-create-team">
             <i class="fas fa-plus"></i> Create new team
         </button>
     `;
@@ -263,7 +266,9 @@ async function populateCloudTeamsAndGames() {
     try {
         let userTeams;
         let allGames = [];
-        let eventsByTeamId = {};
+        // Keyed by team id, which is whatever the server says it is: a table
+        // without a prototype (utils/idTable.js), like the ones below.
+        let eventsByTeamId = newIdTable();
         let servedFromLocal = false;
 
         try {
@@ -308,7 +313,8 @@ async function populateCloudTeamsAndGames() {
                 // Nothing cached either: the original error is the honest answer.
                 throw networkError;
             }
-            ({ userTeams, allGames, eventsByTeamId } = local);
+            ({ userTeams, allGames } = local);
+            eventsByTeamId = toIdTable(local.eventsByTeamId);
             servedFromLocal = true;
             log(`📴 Team list served from local storage (${userTeams.length} teams)`);
         }
@@ -348,14 +354,7 @@ function renderCloudTeamsList(data = _lastListData) {
     const { userTeams, allGames, eventsByTeamId, servedFromLocal } = data;
 
     // Group games by teamId
-    const gamesByTeamId = {};
-    allGames.forEach(game => {
-        const teamId = game.teamId || null;
-        if (!gamesByTeamId[teamId]) {
-            gamesByTeamId[teamId] = [];
-        }
-        gamesByTeamId[teamId].push(game);
-    });
+    const gamesByTeamId = groupById(allGames, game => game.teamId || null);
 
     // Sort games within each team by date (newest first)
     for (const teamId in gamesByTeamId) {
@@ -473,9 +472,11 @@ function buildTeamSection(team, role, { teamGames, teamEvents, pinned }) {
         topLeft.appendChild(activeIndicator);
     }
 
-    if (team.iconUrl) {
+    // An icon is drawn only from the inline form it is stored in.
+    const iconUrl = safeIconUrl(team.iconUrl);
+    if (iconUrl) {
         const teamIcon = document.createElement('img');
-        teamIcon.src = team.iconUrl;
+        teamIcon.src = iconUrl;
         teamIcon.className = 'team-header-icon';
         teamIcon.alt = team.name;
         topLeft.appendChild(teamIcon);
@@ -608,21 +609,19 @@ function buildTeamSection(team, role, { teamGames, teamEvents, pinned }) {
     }
     gamesContainer.style.display = _expandedTeams.has(team.id) ? 'block' : 'none';
 
-    // Index this team's events by id
-    const eventMap = {};
+    // Index this team's events by id, and group its games by the event each
+    // names. A game that names an event the team does not have is listed
+    // with the standalone games.
+    const eventMap = newIdTable();
     teamEvents.forEach(ev => { eventMap[ev.id] = ev; });
 
-    // Group games by eventId
     const eventGameIds = new Set();
-    const gamesByEventId = {};
-    realGames.forEach(game => {
-        const eid = game.eventId || null;
-        if (eid && eventMap[eid]) {
-            if (!gamesByEventId[eid]) gamesByEventId[eid] = [];
-            gamesByEventId[eid].push(game);
-            eventGameIds.add(game.game_id);
-        }
-    });
+    const gamesByEventId = groupById(
+        realGames.filter(game => game.eventId && eventMap[game.eventId]),
+        game => game.eventId);
+    for (const eid in gamesByEventId) {
+        gamesByEventId[eid].forEach(game => eventGameIds.add(game.game_id));
+    }
     const standaloneGames = realGames.filter(g => !eventGameIds.has(g.game_id));
 
     // Build the list: the Scrimmages group first, then events and standalone
@@ -1671,7 +1670,7 @@ function buildGroupCard({ key, cssClass = '', icon = '', active = false, closed 
 /** A header button for a group card: an icon and a label that CSS may hide. */
 function groupHeaderButton({ icon, label, labelClass = 'ev-btn-label', title, cssClass = '', onClick }) {
     const btn = document.createElement('button');
-    btn.innerHTML = `<i class="fas ${icon}"></i>` + (label ? `<span class="${labelClass}">${label}</span>` : '');
+    btn.innerHTML = `<i class="fas ${escapeAttr(icon)}"></i>` + (label ? `<span class="${escapeAttr(labelClass)}">${escapeHtml(label)}</span>` : '');
     btn.classList.add('icon-button', 'event-header-btn');
     if (cssClass) cssClass.split(' ').forEach(c => c && btn.classList.add(c));
     btn.title = title;
@@ -2171,7 +2170,7 @@ export {
 // store/sync.js, screens/navigation.js — all evaluate before this file and
 // cannot import from it without a cycle/reorder)
 window.showSelectTeamScreen = showSelectTeamScreen;
-// window survivor: referenced by generated-HTML onclick
-window.openJoinTeamModal = openJoinTeamModal;
-// window survivor: referenced by generated-HTML onclick
-window.openCreateTeamModal = openCreateTeamModal;
+
+// The two buttons of the actions row above the team list (data-app-action).
+registerAction('open-join-team', () => openJoinTeamModal());
+registerAction('open-create-team', () => openCreateTeamModal());

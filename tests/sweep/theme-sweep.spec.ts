@@ -63,8 +63,8 @@ async function tap(page: Page, selector: string, timeout = 2_000) {
 }
 
 test.beforeEach(async ({ page }) => {
-  // Stamp the preference before ANY page script runs, so index.html's inline
-  // theme boot reads it on the very first load.
+  // Stamp the preference before ANY page script runs, so the head script
+  // (/boot.js) reads it on the very first load.
   await page.addInitScript((theme) => {
     localStorage.setItem('breakside_advanced_settings',
       JSON.stringify({ 'display.theme': theme, 'hints.hideAll': true }));

@@ -136,10 +136,13 @@ function buildConnectionMatrix(conn) {
         .sort((a, b) => b.thrown - a.thrown || a.name.localeCompare(b.name));
     const receivers = conn.players.filter(p => p.attemptsCaught > 0)
         .sort((a, b) => b.caught - a.caught || a.name.localeCompare(b.name));
-    const cells = {};
+    // Keyed by player ids from the game document, so neither level has a
+    // prototype: an id is only ever a key (see newStatsMap in
+    // statAccumulator.js).
+    const cells = Object.create(null);
     let max = 0;
     conn.pairs.forEach(pair => {
-        (cells[pair.throwerId] ||= {})[pair.receiverId] = pair;
+        (cells[pair.throwerId] ||= Object.create(null))[pair.receiverId] = pair;
         if (pair.completions > max) max = pair.completions;
     });
     return { throwers, receivers, cells, max };

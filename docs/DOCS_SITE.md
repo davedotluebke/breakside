@@ -9,7 +9,8 @@ stays about the game).
 
 | Path | What |
 |------|------|
-| `docs.html` | The page. Copy lives here; clips are built from `data-clip` slugs by the inline script. |
+| `docs.html` | The page. Copy lives here; clips are built from `data-clip` slugs by `docs.js`. |
+| `docs.js` | The page's script: builds the clips and highlights the current section in the contents. A file because no page of the site carries inline script (ARCHITECTURE.md § Content security policy). |
 | `docs.css` | Page layout. Design tokens come from `landing/landing.css`, which the page also loads. |
 | `docs/clips/<theme>/*.mp4` + `.jpg` | The clips and their posters, produced by `scripts/record-demos.sh`. Every clip exists in `light/` and `dark/`. |
 | `tests/demo/*.spec.ts` | The choreography that produces them — see DEMO_VIDEOS.md. |

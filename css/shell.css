@@ -62,7 +62,7 @@ header .header-logo-container img {
     white-space: nowrap;
 }
 
-body.staging .header-staging-pill {
+html.staging .header-staging-pill {
     display: inline-flex;
     align-items: center;
 }

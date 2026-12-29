@@ -5,14 +5,15 @@
  * renderGameSummaryEventLog).
  *
  * Run: node --test tests/unit/*.test.mjs
- * (no deps — plain node:test against the ES modules; the renderer is a pure
- * leaf module with no DOM, so no shimming is needed)
+ * (no deps — plain node:test against the ES modules; the renderer has no
+ * DOM, so no shimming is needed. Its escaping is the shared escaper's,
+ * pinned in escapeHtml.test.mjs.)
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-    buildGameLogText, classifyGameLogLine, renderGameLogHTML, escapeHtml,
+    buildGameLogText, classifyGameLogLine, renderGameLogHTML, renderGameLogEntriesHTML,
 } from '../../utils/gameLogRenderer.js';
 import { Throw, Turnover, Other, Pull } from '../../store/models.js';
 
@@ -327,11 +328,18 @@ test('renderGameLogHTML wraps non-blank lines in classed divs and escapes HTML',
         + '<div class="game-log-line">A &lt;b&gt;bold&lt;/b&gt; &amp; risky play</div>');
 });
 
-test('escapeHtml escapes &, <, > (ampersand first) and maps null/undefined to empty', () => {
-    assert.equal(escapeHtml('a & b < c > d'), 'a &amp; b &lt; c &gt; d');
-    assert.equal(escapeHtml('&lt;'), '&amp;lt;');
-    assert.equal(escapeHtml(null), '');
-    assert.equal(escapeHtml(undefined), '');
+test('renderGameLogEntriesHTML: the Log tab\'s lines are escaped too, and keep their entry index', () => {
+    // The in-game Log tab and the share-link replay draw from entries, not
+    // from text; a name in a line is shown as typed there as well.
+    const html = renderGameLogEntriesHTML([
+        { text: 'Game Summary: Us vs. Them.' },
+        { text: '   ' },
+        { text: 'Alice <i> throws to Bob & "Charlie" O\'Dana' },
+    ], 'Us');
+    assert.equal(html,
+        '<div class="game-log-line game-log-header" data-entry="0">Game Summary: Us vs. Them.</div>'
+        + '<div class="game-log-line" data-entry="2">'
+        + 'Alice &lt;i&gt; throws to Bob &amp; &quot;Charlie&quot; O&#39;Dana</div>');
 });
 
 // ── golden integration test: real model events, real scenario ───────────

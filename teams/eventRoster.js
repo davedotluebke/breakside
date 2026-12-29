@@ -32,6 +32,7 @@ import { mountConnections } from '../ui/gameFlowChart.js';
 import { showScreen, returnToGameFromRoster } from '../screens/navigation.js';
 import { showControllerToast } from '../game/controllerState.js';
 import { log } from '../utils/logger.js';
+import { newIdTable } from '../utils/idTable.js';
 import { buildRosterRow } from './rosterRowHelpers.js';
 import {
     showEditPlayerDialog, closeEditPlayerDialog, validateJerseyNumber,
@@ -43,7 +44,9 @@ let eventRosterPlayerIds = new Set();
 let eventRosterPickups = [];
 // Per-event position/line overrides for team players: { [playerId]: {position, defaultLine} }.
 // Seeded from event.roster.overrides, persisted by saveEventRoster.
-let eventRosterOverrides = {};
+// Keyed by player id, as are the overrides saved with the event: tables
+// without a prototype (utils/idTable.js).
+let eventRosterOverrides = newIdTable();
 // The event's games, loaded from cloud once per screen visit. Every filter
 // (all / phase / single game) and the xlsx export are computed from this list,
 // so switching filters is instant and costs no extra fetches.
@@ -106,7 +109,7 @@ function showEventRosterUI(event, { returnTo = 'selectTeamScreen' } = {}) {
 
     // Clone existing per-event overrides (shallow-clone each entry).
     const savedOverrides = event.roster?.overrides || {};
-    eventRosterOverrides = {};
+    eventRosterOverrides = newIdTable();
     Object.keys(savedOverrides).forEach(id => { eventRosterOverrides[id] = { ...savedOverrides[id] }; });
 
     // Set header (will be updated with record after stats load)
@@ -233,7 +236,7 @@ async function renderEventRosterTable() {
     // Load the event's games from cloud once (games aren't in local state),
     // then derive every filtered view from that list without re-fetching.
     const event = currentEventRosterEvent;
-    let eventPlayerStats = {};
+    let eventPlayerStats = newIdTable();
     let record = null;
     let teamStats = null;
     let scopedGames = [];
@@ -550,7 +553,7 @@ function buildUpdatedEventFromState() {
     if (!currentEventRosterEvent) return null;
 
     // Persist only overrides for players still on the roster (drop stale ones).
-    const overrides = {};
+    const overrides = newIdTable();
     Object.keys(eventRosterOverrides).forEach(id => {
         const ov = eventRosterOverrides[id];
         if (eventRosterPlayerIds.has(id) && ov && (ov.position || ov.defaultLine)) {

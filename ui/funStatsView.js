@@ -13,12 +13,7 @@
 import { buildFunStats, funStatsEmpty } from '../utils/funStats.js';
 import { funOptionsEditable, getFunOptions, setFunOptions } from '../utils/statsAudience.js';
 import { Gender } from '../store/models.js';
-
-function esc(s) {
-    const div = document.createElement('div');
-    div.textContent = s == null ? '' : String(s);
-    return div.innerHTML;
-}
+import { escapeHtml as esc } from '../utils/escapeHtml.js';
 
 function genderClass(player) {
     if (player.gender === Gender.FMP) return ' player-fmp';

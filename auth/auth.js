@@ -19,10 +19,13 @@
  *   await signOut();
  */
 import { authFetch, getSyncStatus, getDeadLetterCount, DEAD_LETTER_KEY } from '../store/sync.js';
+import { BREAKSIDE_AUTH } from './config.js';
+import { createCaptcha, describeCaptchaError } from './captcha.js';
 import { makeSignOutBackup } from './signOutBackup.js';
 import { TEAM_LIST_PREFS_KEY } from '../store/teamListPrefs.js';
 import { SYNC_CONFLICTS_KEY } from '../store/syncConflicts.js';
 import { log } from '../utils/logger.js';
+import { leaveForLanding } from '../utils/landingHop.js';
 
 // =============================================================================
 // State
@@ -33,6 +36,29 @@ let currentSession = null;
 let currentUser = null;
 let authInitialized = false;
 let authStateListeners = [];
+
+// The sign-in check (./captcha.js): a challenge token for the requests below
+// that a Supabase project with "CAPTCHA protection" on asks one for. With no
+// site key in ./config.js it does nothing and getToken() answers undefined.
+// The key is read from the imported binding, not from window, so it is the
+// value that file declares whatever order the modules were evaluated in.
+const signInCheck = createCaptcha({
+    siteKey: BREAKSIDE_AUTH.TURNSTILE_SITE_KEY,
+    win: window,
+    doc: document,
+});
+
+/**
+ * An error from the sign-in service, with its message put in plain words when
+ * the request was refused over the sign-in check. Any other error is returned
+ * as it came. Whether this copy of the app has the check switched on decides
+ * the advice: a copy without a site key is out of date and needs reloading.
+ */
+function inPlainWords(error) {
+    const refused = describeCaptchaError(error, signInCheck.enabled);
+    if (!refused) return error;
+    return { name: error.name, status: error.status, code: 'captcha_failed', message: refused };
+}
 
 // =============================================================================
 // Initialization
@@ -542,7 +568,7 @@ function redirectToLogin() {
     sessionStorage.setItem('breakside_return_url', returnUrl);
     
     // Redirect to landing page
-    window.location.href = '/landing/';
+    leaveForLanding(window.location);
 }
 
 /**
@@ -609,13 +635,15 @@ async function signIn(email, password) {
     }
     
     try {
+        const captchaToken = await signInCheck.getToken();
         const { data, error } = await supabaseClient.auth.signInWithPassword({
             email,
             password,
+            options: { captchaToken },
         });
         
         if (error) {
-            return { user: null, error };
+            return { user: null, error: inPlainWords(error) };
         }
         
         currentSession = data.session;
@@ -670,6 +698,11 @@ async function signUp(email, password, name) {
         if (name) {
             options.data = { full_name: name };
         }
+
+        const captchaToken = await signInCheck.getToken();
+        if (captchaToken) {
+            options.captchaToken = captchaToken;
+        }
         
         const { data, error } = await supabaseClient.auth.signUp({
             email,
@@ -678,7 +711,7 @@ async function signUp(email, password, name) {
         });
         
         if (error) {
-            return { user: null, error };
+            return { user: null, error: inPlainWords(error) };
         }
         
         return { user: data.user, error: null };
@@ -700,7 +733,9 @@ async function resetPassword(email) {
     }
     
     try {
+        const captchaToken = await signInCheck.getToken();
         const { error } = await supabaseClient.auth.resetPasswordForEmail(email, {
+            captchaToken,
             // The app root, not /app/: that path exists only as S3's 404
             // fallback serving index.html, whose relative asset URLs then
             // resolve under /app/ and break. main.js recognises the recovery
@@ -711,7 +746,7 @@ async function resetPassword(email) {
             redirectTo: `${window.location.origin}/`,
         });
         
-        return { error };
+        return { error: error ? inPlainWords(error) : error };
         
     } catch (error) {
         console.error('Reset password error:', error);
@@ -743,12 +778,21 @@ async function verifyCurrentPassword(password) {
         'Content-Type': 'application/json',
     };
 
+    // This grant is a password sign-in like any other, so a project with the
+    // sign-in check on wants a token with it, in the place supabase-js puts
+    // one. Without a token the body is the two fields it always was.
+    const grant = { email, password };
+    const captchaToken = await signInCheck.getToken();
+    if (captchaToken) {
+        grant.gotrue_meta_security = { captcha_token: captchaToken };
+    }
+
     let response;
     try {
         response = await fetch(`${base}/token?grant_type=password`, {
             method: 'POST',
             headers,
-            body: JSON.stringify({ email, password }),
+            body: JSON.stringify(grant),
         });
     } catch (e) {
         return { ok: false, error: { name: 'AuthRetryableFetchError', status: 0, message: e.message } };
@@ -776,12 +820,12 @@ async function verifyCurrentPassword(password) {
     const code = body.error_code || (response.status === 400 ? 'invalid_credentials' : '');
     return {
         ok: false,
-        error: {
+        error: inPlainWords({
             code,
             status: response.status,
             message: body.msg || body.error_description || body.message
                 || `Password check failed (${response.status})`,
-        },
+        }),
     };
 }
 
@@ -906,6 +950,10 @@ const breaksideAuth = {
     verifyCurrentPassword,
     updatePassword,
     signInWithGoogle,
+    // Gets the sign-in check ready when a form that will need it comes up
+    // (auth/loginScreen.js, teams/accountPassword.js). Does nothing without
+    // a site key.
+    prepareSignInCheck: () => signInCheck.prepare(),
 
     // Utilities
     redirectToLogin,

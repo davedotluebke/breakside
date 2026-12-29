@@ -14,16 +14,18 @@
 // transient ?api= override for dev backends on other ports); anything else
 // (e.g. the api host itself) → same origin.
 //
-// The ?api= override is allowlisted (landing/apiOrigin.js, loaded before this
-// script). This page sends the user's Supabase bearer token to API_BASE on
-// load, so an unchecked override here leaks it before the user touches
-// anything — and `redirectTo: window.location.href` on the OAuth round trip
-// would carry the hostile parameter back afterwards.
+// This page sends a signed-in user's token to API_BASE as it loads, so the
+// ?api= override is never used as typed: landing/apiOrigin.js (loaded before
+// this script) decides whether a value is honoured on this page and reduces
+// it to an origin. If that script is missing, no override is honoured.
 const API_BASE = (() => {
     const apiParam = new URLSearchParams(window.location.search).get('api');
     if (apiParam && apiParam !== 'reset') {
-        if (window.BREAKSIDE_IS_ALLOWED_API_BASE(apiParam)) return apiParam;
-        console.warn(`[join] Ignoring disallowed ?api= override: ${apiParam}`);
+        const origin = typeof window.BREAKSIDE_API_OVERRIDE_ORIGIN === 'function'
+            ? window.BREAKSIDE_API_OVERRIDE_ORIGIN(apiParam, window.location.hostname)
+            : null;
+        if (origin) return origin;
+        console.warn(`[join] API override not honoured on this page: ${apiParam}`);
     }
 
     const host = window.location.hostname;
@@ -85,6 +87,37 @@ const googleSignInBtn = document.getElementById('googleSignInBtn');
 
 const successTeamName = document.getElementById('successTeamName');
 const successRole = document.getElementById('successRole');
+
+// =============================================================================
+// Sign-in check
+// =============================================================================
+
+// captcha.js, loaded before this script, gets a challenge token for the
+// requests a Supabase project with its challenge switch on asks one for:
+// here, a password sign-in and a sign-up. With no site key in
+// supabaseInit.js it does nothing. These are written so that a page where
+// captcha.js did not load behaves as if the check were off. The same helpers
+// are in landing.js; the two pages share no script of their own.
+
+// A token for the request about to be made, or undefined. Never rejects.
+function signInCheckToken() {
+    const check = window.BREAKSIDE_CAPTCHA;
+    return check && typeof check.getToken === 'function' ? check.getToken() : Promise.resolve(undefined);
+}
+
+// Get the check ready when a form that will need it comes up.
+function prepareSignInCheck() {
+    const check = window.BREAKSIDE_CAPTCHA;
+    if (check && typeof check.prepare === 'function') check.prepare();
+}
+
+// What to show for a failed request: plain words when the service refused it
+// over the check, otherwise its own message.
+function authErrorText(error, fallback) {
+    const check = window.BREAKSIDE_CAPTCHA;
+    const refused = check && typeof check.describeError === 'function' ? check.describeError(error) : null;
+    return refused || (error && error.message) || fallback;
+}
 
 // =============================================================================
 // Utility Functions
@@ -350,9 +383,11 @@ signinForm?.addEventListener('submit', async (e) => {
     submitBtn.disabled = true;
     
     try {
+        const captchaToken = await signInCheckToken();
         const { data, error } = await supabaseClient.auth.signInWithPassword({
             email,
             password,
+            options: { captchaToken },
         });
         
         if (error) throw error;
@@ -365,7 +400,7 @@ signinForm?.addEventListener('submit', async (e) => {
         
     } catch (error) {
         console.error('Sign in error:', error);
-        showAuthMessage(error.message || 'Failed to sign in');
+        showAuthMessage(authErrorText(error, 'Failed to sign in'));
         submitBtn.textContent = originalText;
         submitBtn.disabled = false;
     }
@@ -387,6 +422,14 @@ signupForm?.addEventListener('submit', async (e) => {
         showAuthMessage('Passwords do not match');
         return;
     }
+
+    // The input's own minlength stops a typed value first; this covers a
+    // value the browser's check does not see. MIN_PASSWORD_LENGTH comes from
+    // supabaseInit.js.
+    if (password.length < MIN_PASSWORD_LENGTH) {
+        showAuthMessage(`Your password needs at least ${MIN_PASSWORD_LENGTH} characters.`);
+        return;
+    }
     
     const submitBtn = signupForm.querySelector('button[type="submit"]');
     const originalText = submitBtn.textContent;
@@ -394,12 +437,14 @@ signupForm?.addEventListener('submit', async (e) => {
     submitBtn.disabled = true;
     
     try {
+        const captchaToken = await signInCheckToken();
         const { data, error } = await supabaseClient.auth.signUp({
             email,
             password,
             options: {
                 // Redirect back to this join page after email confirmation
                 emailRedirectTo: window.location.href,
+                captchaToken,
             }
         });
         
@@ -410,7 +455,7 @@ signupForm?.addEventListener('submit', async (e) => {
         // of a session is what actually says "signed in now".)
         if (!data.session) {
             // Email confirmation required
-            showAuthMessage('Check your email for a message from "Supabase Auth" and click the link, then return here to join the team.', 'success');
+            showAuthMessage('Check your email for a message from "Breakside" and click the link, then return here to join the team.', 'success');
             submitBtn.textContent = originalText;
             submitBtn.disabled = false;
         } else {
@@ -422,7 +467,7 @@ signupForm?.addEventListener('submit', async (e) => {
         
     } catch (error) {
         console.error('Sign up error:', error);
-        showAuthMessage(error.message || 'Failed to create account');
+        showAuthMessage(authErrorText(error, 'Failed to create account'));
         submitBtn.textContent = originalText;
         submitBtn.disabled = false;
     }
@@ -468,6 +513,7 @@ switchAccountBtn?.addEventListener('click', async () => {
     try {
         await supabaseClient.auth.signOut();
         updateUIForUser(null);
+        prepareSignInCheck();
     } catch (error) {
         console.error('Sign out error:', error);
     }
@@ -513,6 +559,9 @@ async function initialize() {
             if (pendingCode) {
                 redeemInvite();
             }
+        } else {
+            // The sign-in forms are what this visitor sees.
+            prepareSignInCheck();
         }
 
         // Listen for auth changes. On a genuine sign-in (incl. OAuth return,

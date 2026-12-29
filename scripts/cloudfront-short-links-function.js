@@ -5,12 +5,12 @@
 //   /join/<code>  -> /landing/join.html?code=<code>  (invite links)
 //
 // Without this, S3's 404 fallback answers /view/<hash> with the app's
-// index.html, whose inline head shim performs the same redirect — but by
-// then the browser's preload scanner has already requested every relative
+// index.html, whose head script (/boot.js) performs the same redirect — but
+// by then the browser's preload scanner has already requested every relative
 // asset under /view/, and each of those 404s comes back as the whole page.
-// Answering at the edge means none of that traffic happens. The shim stays
-// in index.html as the fallback for dev servers and any origin without this
-// function; tests/unit/shortLinkShim.test.mjs pins it.
+// Answering at the edge means none of that traffic happens. The redirect
+// stays in /boot.js as the fallback for dev servers and any origin without
+// this function; tests/unit/shortLinkShim.test.mjs pins it.
 //
 // Any other query on the incoming URL survives (a dev ?api= override).
 // Runtime: cloudfront-js-2.0. Deploy steps: breakside-ops runbooks.

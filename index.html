@@ -15,107 +15,26 @@
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="default">
-    <script>
-        // Invite short links (/join/<code>): S3/CloudFront has no route for
-        // them, so its 404 fallback serves this file — the app — instead of
-        // the join page. Bounce to the canonical join page before booting.
-        (function () {
-            var m = location.pathname.match(/^\/join\/([A-Za-z0-9]+)\/?$/);
-            if (m) location.replace('/landing/join.html?code=' + m[1]);
-
-            // Game share links (/view/<hash>) land here the same way. The
-            // app itself opens them as a read-only guest session
-            // (teams/shareGuest.js, checked first in initializeApp) — but
-            // NOT from this path: every asset reference in this file is
-            // relative, so at /view/<hash> they would resolve under /view/
-            // and 404 (the "unstyled page of bare elements" of 2026-09-02).
-            // Boot from the root instead, carrying the hash as ?share= and
-            // keeping any other query (a dev ?api= override) intact.
-            // Until 2026-09 this bounced to a separate /viewer/ app.
-            var v = location.pathname.match(/^\/view\/([A-Za-z0-9]+)\/?$/);
-            if (v) {
-                // On www/staging a CloudFront Function answers this redirect
-                // at the edge (scripts/cloudfront-short-links-function.js), so
-                // this branch is the fallback for dev servers and any origin
-                // without it. It is a poor primary: the parser's preload
-                // scanner has already queued every <link>/<script> below
-                // relative to /view/ by the time this runs, and on S3 each of
-                // those 404s is answered with this whole page.
-                var q = new URLSearchParams(location.search);
-                q.set('share', v[1]);
-                location.replace('/?' + q.toString());
-            }
-        })();
-    </script>
-    <script>window._isStaging = location.hostname === 'staging.breakside.pro';</script>
-    <!-- Theme boot. Must run BEFORE the stylesheets are applied, because the
-         dark palette is keyed on this attribute — set it any later and the app
-         paints white and then snaps to black. utils/theme.js owns everything
-         after this point (OS-change tracking, the settings control, image
-         swapping); this is deliberately the smallest possible duplicate of its
-         read-and-resolve step, and the two must agree on the storage key. -->
-    <script>
-        (function () {
-            var pref = 'dark';   // default; see getPreference() in utils/theme.js
-            // A share-link guest (/view/<hash>, teams/shareGuest.js) follows
-            // the device instead: the dark default is for sideline battery
-            // life, not a spectator's phone. A stored preference still wins.
-            var isShare = /^\/view\/[A-Za-z0-9]+\/?$/.test(location.pathname)
-                || /[?&]share=[A-Za-z0-9]+/.test(location.search);
-            if (isShare) pref = 'auto';
-            try {
-                var s = JSON.parse(localStorage.getItem('breakside_advanced_settings') || '{}') || {};
-                if (s['display.theme'] === 'light' || s['display.theme'] === 'dark' || s['display.theme'] === 'auto') {
-                    pref = s['display.theme'];
-                }
-                // A guest's own toggle (the footer button) outranks both.
-                var g = isShare ? localStorage.getItem('breakside_share_theme') : null;
-                if (g === 'light' || g === 'dark') pref = g;
-            } catch (e) { /* private mode / corrupt JSON: fall back to the default */ }
-            var dark = pref === 'dark' || (pref === 'auto'
-                && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
-            document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
-            // The two-tone wordmark needs its dark variant preloaded instead of
-            // the light one; the <link rel="preload"> below is rewritten by the
-            // same flag so the boot image fetch starts on the right file.
-            window._darkTheme = dark;
-        })();
-    </script>
     <meta name="apple-mobile-web-app-title" id="appTitle" content="Breakside">
     <meta name="msapplication-TileColor" content="#ffffff">
     <meta name="msapplication-config" content="browserconfig.xml">
-    <script>
-        if(window._isStaging) {
-            document.getElementById('appTitle').content = 'Breakside STG';
-        }
-    </script>
 
-    <!-- Favicon and Icons -->
-    <script>
-        var _iconBase = window._isStaging ? 'images/staging/' : 'images/';
-        document.write('<link rel="icon" type="image/x-icon" href="' + _iconBase + 'favicon.ico">');
-        ['16x16','32x32','48x48','96x96','192x192','512x512'].forEach(function(s) {
-            document.write('<link rel="icon" type="image/png" sizes="' + s + '" href="' + _iconBase + 'favicon-' + s + '.png">');
-        });
-        document.write('<link rel="apple-touch-icon" sizes="180x180" href="' + _iconBase + 'favicon-192x192.png">');
-    </script>
+    <!-- Everything that has to happen before the stylesheets and modules
+         below: the short-link bounce (/join/<code>, /view/<hash>), the theme
+         (set on <html> before any stylesheet applies, or the app paints white
+         and then snaps to black), and the tags that differ by site or theme,
+         which it adds right here: favicon and icons, the manifest, and the
+         preload of the splash wordmark. See the header of boot.js.
 
-    <!-- Manifest -->
-    <script>
-        document.write('<link rel="manifest" href="' + (window._isStaging ? 'manifest-staging.json' : 'manifest.json') + '">');
-        if (window._isStaging) document.title = 'Breakside STG';
-    </script>
-    
-    <!-- The boot splash's wordmark. Preloaded so its fetch starts at parse time,
-         in parallel with the render-blocking CSS, instead of waiting for the
-         splash <img> to be discovered. Same file as the header logo, so this
-         costs no extra bytes. Written by script rather than a static tag so the
-         dark theme preloads its own variant (light lettering, transparent bg)
-         instead of fetching the light one and discarding it. -->
-    <script>
-        document.write('<link rel="preload" as="image" href="images/logo.wordmark'
-            + (window._darkTheme ? '.dark' : '') + '.png">');
-    </script>
+         A file, not inline script: this page has NO inline script block and
+         no inline event handlers, so that it runs under a content security
+         policy that allows neither (ARCHITECTURE.md § Content security
+         policy; tests/unit/contentSecurityPolicy.test.mjs keeps it so).
+
+         The path is absolute on purpose. At a short link this same file is
+         served under /view/ or /join/, where a relative boot.js would never
+         load and the bounce would never run. -->
+    <script src="/boot.js"></script>
 
     <!-- Fonts and icons are vendored, NOT loaded from Google Fonts or cdnjs:
          the service worker caches only same-origin responses, so a CDN copy is
@@ -160,26 +79,19 @@
     <script src="vendor/supabase-js.min.js"></script>
 </head>
 <body>
-<script>if(window._isStaging) document.body.classList.add('staging');</script>
     <!-- Boot splash: covers the Start Game flash while initializeApp() runs,
-         then retracts upward. Removed from the DOM by ui/splashScreen.js. -->
+         then retracts upward. Removed from the DOM by ui/splashScreen.js.
+         Two things are done to this markup before it is first painted, by
+         /boot.js (loaded in the head), not by a script here: on staging the
+         root element gets the class "staging" (the body does not exist yet
+         when that script runs), and in the dark theme the wordmark is swapped
+         to its data-dark-src, so the splash never flashes black lettering on
+         black. utils/theme.js owns later theme changes. -->
     <div id="splashScreen" role="presentation">
         <img class="splash-logo" src="images/logo.wordmark.png"
              data-dark-src="images/logo.wordmark.dark.png" alt="Breakside">
         <span class="splash-staging-pill">Staging</span>
     </div>
-    <!-- Swap the two-tone images to their dark variants here, inline, rather
-         than waiting for utils/theme.js: this runs during parse, before the
-         first paint, so the splash never flashes black lettering on black.
-         theme.js re-runs the same pass (idempotent) and owns later changes. -->
-    <script>
-        if (window._darkTheme) {
-            document.querySelectorAll('[data-dark-src]').forEach(function (img) {
-                img.setAttribute('data-light-src', img.getAttribute('src'));
-                img.src = img.getAttribute('data-dark-src');
-            });
-        }
-    </script>
 
     <!-- Auth Screen (shown when not logged in) -->
     <section id="authScreen" class="auth-screen" style="display: none;">
@@ -242,7 +154,7 @@
                     </div>
                     <div class="form-group">
                         <label for="signupPassword">Password</label>
-                        <input type="password" id="signupPassword" required placeholder="At least 6 characters" minlength="6" autocomplete="new-password">
+                        <input type="password" id="signupPassword" required placeholder="At least 8 characters" minlength="8" autocomplete="new-password">
                     </div>
                     <div class="form-group">
                         <label for="signupConfirmPassword">Confirm Password</label>
@@ -1036,7 +948,7 @@
                 </div>
                 <details id="feedbackDetails" class="feedback-details">
                     <summary>Included with your message</summary>
-                    <p class="feedback-details-note">Your name and account email, plus:</p>
+                    <p class="feedback-details-note">Your name, account email and account ID, plus:</p>
                     <dl id="feedbackDetailsList" class="feedback-details-list"></dl>
                 </details>
                 <div id="feedbackError" class="feedback-error" role="alert" style="display: none;"></div>

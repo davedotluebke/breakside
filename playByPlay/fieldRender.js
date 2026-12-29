@@ -40,6 +40,10 @@
  * flips; this module only reads them. (ARCHITECTURE.md § Field PBP spatial
  * coordinate frame is the prose copy of this header; keep the two in sync.)
  */
+// The one import: the escaper is itself a leaf (no imports, no DOM), so this
+// renderer stays as light as before for the share viewer and the unit tests.
+import { escapeHtml, escapeAttr } from '../utils/escapeHtml.js';
+
 // display.showPlayerNumbers, read late-bound from the settings surface (as
 // refreshGeometry does for the endzone depth) rather than imported from
 // utils/helpers.js: that import pulled store/storage.js and the whole PWA
@@ -508,10 +512,14 @@ export function fieldHTML(view, opts) {
 
 // -----------------------------------------------------------------
 // Player chips (rail) + the actor layer.
+//
+// A name or a jersey number is whatever somebody typed (or a synced document
+// carried), so each is escaped where it enters the markup. `data-pname`
+// still reads back, through dataset, as the exact name.
 // -----------------------------------------------------------------
 /** Jersey-number lead-in, honoring the display.showPlayerNumbers setting. */
-function numberLeadHTML(player) {
-    return (player.number != null && showPlayerNumbers()) ? `<span class="fp-num">${player.number}</span>` : '';
+export function numberLeadHTML(player) {
+    return (player.number != null && showPlayerNumbers()) ? `<span class="fp-num">${escapeHtml(player.number)}</span>` : '';
 }
 
 export function chipHTML(player, opts) {
@@ -524,7 +532,7 @@ export function chipHTML(player, opts) {
         ? `<span class="fp-umark">?</span>`
         : numberLeadHTML(player);
     const label = opts.unknown ? 'Unknown' : player.name;
-    return `<div class="${cls.join(' ')}" data-pname="${player.name}">${lead}<span class="fp-nm">${label}</span></div>`;
+    return `<div class="${cls.join(' ')}" data-pname="${escapeAttr(player.name)}">${lead}<span class="fp-nm">${escapeHtml(label)}</span></div>`;
 }
 
 /**
@@ -556,8 +564,8 @@ export function actorLayerHTML(view, positions, opts) {
         const info = (typeof opts.players === 'function' && opts.players(name)) || { name };
         const cls = ['fp-actor'];
         if (opts.holder === name) cls.push('holder');
-        h += `<div class="${cls.join(' ')}" data-pname="${name}" style="left:${q.x}%;top:${q.y}%">`
-            + `${numberLeadHTML(info)}<span class="fp-nm">${info.name || name}</span></div>`;
+        h += `<div class="${cls.join(' ')}" data-pname="${escapeAttr(name)}" style="left:${q.x}%;top:${q.y}%">`
+            + `${numberLeadHTML(info)}<span class="fp-nm">${escapeHtml(info.name || name)}</span></div>`;
     });
     return h + `</div>`;
 }

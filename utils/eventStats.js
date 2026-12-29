@@ -13,7 +13,7 @@
 import { loadGameFromCloud, listServerGames } from '../store/sync.js';
 import { isScrimmageGame } from '../store/scrimmage.js';
 import {
-    accumulateGameStats, sumPlayerStats, classifyPoint, getGameTeamStats,
+    newStatsMap, accumulateGameStats, sumPlayerStats, classifyPoint, getGameTeamStats,
     filterGames, getGamesPlayerStats, getGamesTeamStats, getGamesRecord,
     formatGameLabel, formatTeamStatsLine, formatSetStatsLines, getGamePlayerStats,
 } from './statAccumulator.js';
@@ -78,8 +78,8 @@ async function getEventTeamStats(event, options = {}) {
  * @returns {Promise<Object>} Map of playerId → stats
  */
 async function getTeamPlayerStats(team) {
-    if (!team) return {};
-    const stats = {};
+    if (!team) return newStatsMap();
+    const stats = newStatsMap();
     const seen = new Set();
 
     // 1. In-memory games (current session — full data, incl. the live game).
@@ -120,7 +120,7 @@ async function getTeamPlayerStats(team) {
  * @returns {Promise<Object>} Map of playerId → stats
  */
 async function getEventPlayerStats(event, options = {}) {
-    if (!event) return {};
+    if (!event) return newStatsMap();
 
     const games = await loadEventGames(event);
     return getGamesPlayerStats(filterGames(games, options));

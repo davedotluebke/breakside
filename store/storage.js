@@ -13,7 +13,7 @@ import {
     Role, Gender, PlayerPosition, DefaultLine, UNKNOWN_PLAYER,
     Player, Game, Team, TournamentEvent,
     Throw, Turnover, Violation, Defense, Other, Pull, Pickup,
-    Possession, Point,
+    Possession, Point, assignEventFields,
 } from './models.js';
 import { canManageTeam } from './roles.js';
 import { getPlayerFromName, currentGame } from '../utils/helpers.js';
@@ -40,7 +40,7 @@ function serializeEvent(event, useIds = true) {
 
     // Serialize only the properties that are different from the default instance
     for (const prop in event) {
-        if (event.hasOwnProperty(prop) && event[prop] !== defaultEvent[prop]) {
+        if (Object.prototype.hasOwnProperty.call(event, prop) && event[prop] !== defaultEvent[prop]) {
             // Skip player ID fields - they're handled in the player reference section
             if (playerIdFields.includes(prop)) {
                 continue;
@@ -367,12 +367,9 @@ function deserializeEvent(eventData) {
         default:
             throw new Error(`Unknown event type: ${eventData.type}`);
     }
-    // Now set any properties that were serialized (because they differed from the default instance)
-    for (const key in eventData) {
-        if (eventData.hasOwnProperty(key) && key !== 'type') {
-            event[key] = eventData[key];
-        }
-    }
+    // Now set any properties that were serialized (because they differed
+    // from the default instance). Only fields: see assignEventFields().
+    assignEventFields(event, eventData);
 
     // Legacy-flag alias: "dump" was renamed to "reset" (reset is the
     // canonical term in code, logs, and stats). Games stored before the

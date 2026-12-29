@@ -66,7 +66,7 @@ const ICON = {
  * @param {string} [cfg.editDeniedMessage] - toast when canEdit() refuses
  * @param {() => void} [cfg.onEdited] - called after every amendment so the mount site can
  *   re-render its log lines / stats; the view refreshes itself regardless
- * @returns {{refresh:Function, onLogUpdated:Function, onShown:Function, onHidden:Function, destroy:Function, controller:object, engine:object, root:HTMLElement}|null}
+ * @returns {{refresh:Function, onLogUpdated:Function, onGameUpdated:Function, onShown:Function, onHidden:Function, destroy:Function, controller:object, engine:object, root:HTMLElement}|null}
  *   null when the game has no located events (nothing mounted)
  */
 function mountReplayView(cfg) {
@@ -464,18 +464,37 @@ function mountReplayView(cfg) {
     }
 
     // ---- lifecycle ----
-    /** The game changed (sync, local event, undo) and the log was re-rendered. */
-    function onLogUpdated() {
+    /**
+     * Read the game again: the engine is rebuilt from the plays the game
+     * holds now, then the timeline, the marks on the log's lines and (unless
+     * a replay is running) the field follow. `scroll` says whether the log
+     * may be moved to the current line.
+     */
+    function readGame(scroll) {
         controller.refresh(getGame());
         root.classList.toggle('rv-nolocs', !engine.gameHasLocations());
         renderTimeline();
-        // Re-mark the redrawn lines. Only live-follow pulls the log to the
-        // current line here: a reader who paused or scrolled away keeps their
-        // place when new plays arrive (the caller preserved the scroll).
-        const scroll = !!controller.state.follow;
         markLog(controller.index, { scroll });
         if (!controller.state.playing) redraw({ scroll });
     }
+    /** The game changed (sync, local event, undo) and the log was re-rendered. */
+    function onLogUpdated() {
+        // Re-mark the redrawn lines. Only live-follow pulls the log to the
+        // current line here. Where the log stands for a reader who paused or
+        // scrolled away is the caller's doing: the Review and share screens
+        // keep the place (teams/gameSummary.js), the in-game Log tab has
+        // taken the log it rewrote to its foot (game/gameScreenSync.js).
+        readGame(!!controller.state.follow);
+    }
+    /**
+     * The game may have changed, but its log reads as before and the lines
+     * were left standing: a sync brought the same plays back as new objects,
+     * or a place or a time was changed on another device. The engine must not
+     * go on holding the old objects (the editor would be changing plays the
+     * game no longer has). The reader's place in the log is theirs: nothing
+     * here moves it.
+     */
+    function onGameUpdated() { readGame(false); }
     function onShown() { shown = true; redraw(); }
     function onHidden() {
         shown = false;
@@ -503,7 +522,7 @@ function mountReplayView(cfg) {
     else { controller.setSpeed(1); controller.seek(engine.entries.length - 1); }
     renderTransport(controller.snapshot());
 
-    return { refresh: onLogUpdated, onLogUpdated, onShown, onHidden, destroy, controller, engine, root, editor };
+    return { refresh: onLogUpdated, onLogUpdated, onGameUpdated, onShown, onHidden, destroy, controller, engine, root, editor };
 }
 
 export { mountReplayView, SPEED_STOPS };

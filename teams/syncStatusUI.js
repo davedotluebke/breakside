@@ -8,36 +8,38 @@ import {
     getSyncQueueItems, clearSyncQueue,
 } from '../store/sync.js';
 import { populateCloudTeamsAndGames } from './teamList.js';
-import { showControllerToast, escapeToastText } from '../game/controllerState.js';
-import { escapeHtml } from '../utils/gameLogRenderer.js';
+import { showControllerToast } from '../game/controllerState.js';
+import { escapeHtml, escapeAttr, safeNumber } from '../utils/escapeHtml.js';
+import { registerAction } from '../utils/actions.js';
 import { isDiagnosticHost } from '../utils/diagnosticSurface.js';
 import { log } from '../utils/logger.js';
 
 /**
- * Build the HTML for the sync status indicator
+ * Build the HTML for the sync status indicator. Its controls are wired by
+ * name (data-app-action, utils/actions.js; registered at the end of this file).
  */
 function buildSyncStatusHTML() {
     let status = getSyncStatus();
 
     const isOnline = status.isOnline;
-    const totalPending = status.pendingCount || 0;
+    const totalPending = safeNumber(status.pendingCount);
     const statusIcon = isOnline ? '🌐' : '📴';
     const statusText = isOnline ? 'Online' : 'Offline';
     const pendingBadge = totalPending > 0
-        ? `<span class="pending-badge" onclick="showPendingSyncDialog()" style="cursor: pointer;">${totalPending} pending</span>`
+        ? `<span class="pending-badge" data-app-action="show-pending-sync">${totalPending} pending</span>`
         : '';
 
     // Check if user is authenticated
     const isAuthenticated = window.breakside?.auth?.isAuthenticated?.() || false;
     const userEmail = window.breakside?.auth?.getCurrentUser?.()?.email || '';
     const signOutButton = isAuthenticated
-        ? `<button id="signOutBtn" class="sync-btn sign-out-btn" onclick="handleSignOut()" title="${userEmail}">
+        ? `<button id="signOutBtn" class="sync-btn sign-out-btn" data-app-action="sign-out" title="${escapeAttr(userEmail)}">
                <i class="fas fa-sign-out-alt"></i> Sign Out
            </button>`
         : '';
 
     return `
-        <div class="sync-status-info" onclick="showConnectionInfo()" style="cursor: pointer;">
+        <div class="sync-status-info" data-app-action="show-connection-info">
             <span class="sync-status-icon">${statusIcon}</span>
             <span class="sync-status-text">${statusText}</span>
         </div>
@@ -160,7 +162,7 @@ async function confirmSignOutWithPending() {
         const btn = document.getElementById('signOutBtn');
         if (btn) {
             btn.disabled = true;
-            btn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Syncing ${pending}...`;
+            btn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Syncing ${safeNumber(pending)}...`;
         }
         try {
             await processSyncQueue();
@@ -242,7 +244,7 @@ async function showConnectionInfo() {
 
     // The toast below is markup (line breaks, buttons), so each value that
     // goes into it is escaped where it is interpolated.
-    const esc = escapeToastText;
+    const esc = escapeHtml;
 
     // Start with basic info, update later if we find an update available
     const label = window.APP_DEPLOY_LABEL;
@@ -256,7 +258,7 @@ async function showConnectionInfo() {
             const updateInfo = await window.checkForAppUpdate();
             if (updateInfo.hasUpdate) {
                 versionLine = `Version: ${esc(version)} (Build ${esc(build)}) → <b>${esc(updateInfo.latestBuild)} available</b>`;
-                updateButton = `<br><button onclick="confirmAppUpdate()" class="update-now-btn">Update Now</button>`;
+                updateButton = `<br><button data-app-action="update-app" class="update-now-btn">Update Now</button>`;
             }
         } catch (e) {
             log('Update check failed:', e);
@@ -266,10 +268,10 @@ async function showConnectionInfo() {
     // Surface stuck sync-queue items with a path to inspect/clear them —
     // the pending badge only exists on the teams screen's sync bar, so from
     // here (e.g. mid-game) this is the only route to the pending dialog.
-    const pendingCount = getSyncStatus().pendingCount || 0;
+    const pendingCount = safeNumber(getSyncStatus().pendingCount);
     const pendingLine = pendingCount > 0
         ? `<br>${pendingCount} pending update${pendingCount > 1 ? 's' : ''} waiting to sync ` +
-          `<button onclick="showPendingSyncDialog()" class="update-now-btn">View / Clear…</button>`
+          `<button data-app-action="show-pending-sync" class="update-now-btn">View / Clear…</button>`
         : '';
 
     // Storage durability — the "where did my data go?" diagnostic. localStorage
@@ -298,7 +300,7 @@ async function showConnectionInfo() {
     // Developer surfaces only: it's a wall of counters aimed at whoever is
     // tuning the polling loops, not at a coach on a sideline.
     const powerLine = (window.powerLog && isDiagnosticSurface())
-        ? '<br><button onclick="showPowerReport()" class="update-now-btn">Battery report…</button>'
+        ? '<br><button data-app-action="show-power-report" class="update-now-btn">Battery report…</button>'
         : '';
 
     // Info lines first, then the things you can press.
@@ -317,8 +319,8 @@ async function showConnectionInfo() {
  *
  * Rules live in utils/diagnosticSurface.js (pure, unit-tested against every
  * origin including production). This just supplies the two live inputs:
- * `window._isStaging` is set inline by index.html before any module loads, so
- * it is already settled by the time this runs.
+ * `window._isStaging` is set by /boot.js, which index.html loads before any
+ * module, so it is already settled by the time this runs.
  *
  * @returns {boolean}
  */
@@ -334,17 +336,15 @@ function isDiagnosticSurface() {
  * at on a sideline.
  */
 function showPowerReport() {
-    // Re-checked rather than trusting the hidden button: this is reachable as
-    // a global (the button uses an inline onclick), and a stale cached toast
-    // could still carry one after a deploy.
+    // Re-checked rather than trusting that the button was never drawn.
     if (!isDiagnosticSurface()) return;
     const report = window.powerLog?.formatReport?.();
     if (!report) return;
 
-    const body = escapeToastText(report).replace(/\n/g, '<br>');
+    const body = escapeHtml(report).replace(/\n/g, '<br>');
     const message = `<b>Battery report</b><br>` +
         `<span style="font-size:0.85em;font-family:monospace;">${body}</span><br>` +
-        `<button onclick="copyPowerReport()" class="update-now-btn">Copy</button>`;
+        `<button data-app-action="copy-power-report" class="update-now-btn">Copy</button>`;
 
     if (typeof showControllerToast === 'function') {
         showControllerToast(message, 'info', 30000, { html: true });
@@ -391,19 +391,22 @@ function showPendingSyncDialog() {
     } else {
         const maxShown = 3;
         const lines = items.slice(0, maxShown).map(item => {
-            const label = describeSyncItem(item);
-            const age = formatSyncAge(item.timestamp);
-            const retryNote = item.retryCount > 0
-                ? ` <span class="pending-sync-retry">(${item.retryCount} failed attempt${item.retryCount > 1 ? 's' : ''})</span>`
+            // A queued item carries names (a team, an opponent, a player) as
+            // they were typed, so everything from it is escaped here.
+            const label = escapeHtml(describeSyncItem(item));
+            const age = escapeHtml(formatSyncAge(item.timestamp));
+            const retries = safeNumber(item.retryCount);
+            const retryNote = retries > 0
+                ? ` <span class="pending-sync-retry">(${retries} failed attempt${retries > 1 ? 's' : ''})</span>`
                 : '';
             // Surface the most recent failure so a stuck item is diagnosable
             // from the UI (offline-classified failures retry forever and would
             // otherwise show no reason at all).
             const errNote = item.lastError
-                ? `<div class="pending-sync-error">last error: ${escapeHtml(item.lastError).slice(0, 300)}</div>`
+                ? `<div class="pending-sync-error">last error: ${escapeHtml(String(item.lastError).slice(0, 300))}</div>`
                 : '';
             return `<div class="pending-sync-item">
-                <span class="pending-sync-action">${item.action}</span> ${label}${retryNote}
+                <span class="pending-sync-action">${escapeHtml(item.action)}</span> ${label}${retryNote}
                 <div class="pending-sync-age">${age}</div>
                 ${errNote}
             </div>`;
@@ -418,7 +421,8 @@ function showPendingSyncDialog() {
 }
 
 /**
- * Describe a sync queue item for display (team name, game opponent, player name).
+ * Describe a sync queue item for display (team name, game opponent, player
+ * name). Plain text: the caller escapes it.
  */
 function describeSyncItem(item) {
     const data = item.data || {};
@@ -488,15 +492,12 @@ export {
 // window survivor: late-bound back-edge hook (called by store/sync.js, which
 // evaluates before this file and cannot import from it without a reorder)
 window.updateSyncStatusDisplay = updateSyncStatusDisplay;
-// window survivor: generated-HTML onclick (sync-status bar)
-window.showConnectionInfo = showConnectionInfo;
-// window survivor: referenced by generated-HTML onclick
-window.handleSignOut = handleSignOut;
-// window survivor: referenced by generated-HTML onclick
-window.showPendingSyncDialog = showPendingSyncDialog;
-// window survivor: referenced by generated-HTML onclick
-window.confirmAppUpdate = confirmAppUpdate;
-// window survivor: referenced by generated-HTML onclick
-window.showPowerReport = showPowerReport;
-// window survivor: referenced by generated-HTML onclick
-window.copyPowerReport = copyPowerReport;
+
+// The controls in the markup this file generates (the sync-status bar and the
+// buttons inside the connection and battery toasts), by data-app-action name.
+registerAction('show-connection-info', () => showConnectionInfo());
+registerAction('sign-out', () => handleSignOut());
+registerAction('show-pending-sync', () => showPendingSyncDialog());
+registerAction('update-app', () => confirmAppUpdate());
+registerAction('show-power-report', () => showPowerReport());
+registerAction('copy-power-report', () => copyPowerReport());

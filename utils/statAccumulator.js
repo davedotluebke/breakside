@@ -14,6 +14,16 @@ import { everyoneOn, playTimeFor } from '../store/pointPlayTime.js';
 import { buildPlayerNameResolver } from './helpers.js';
 
 /**
+ * A fresh playerId → stats map. Its keys are player ids from a game
+ * document, so it is an object with no prototype: every id, whatever its
+ * spelling, is just a key, and no id can be found on it before it is added.
+ * Object.keys / entries / values and `in` work as on any object.
+ */
+function newStatsMap() {
+    return Object.create(null);
+}
+
+/**
  * Accumulate stats from a single game into an existing stats map.
  * Shared by getGamePlayerStats and getEventPlayerStats.
  * @param {object} game - Deserialized Game object
@@ -23,8 +33,11 @@ function accumulateGameStats(game, stats) {
     const resolveName = buildPlayerNameResolver(game);
 
     function ensurePlayer(id, name) {
-        if (!stats[id]) {
-            stats[id] = {
+        // An own entry, added as an own entry: the id comes from the game
+        // document, so it is never looked up on the map's prototype, and a
+        // caller's plain-object map is as safe as one from newStatsMap().
+        if (!Object.prototype.hasOwnProperty.call(stats, id)) {
+            const entry = {
                 name,
                 pointsPlayed: 0,
                 timePlayed: 0,
@@ -73,6 +86,9 @@ function accumulateGameStats(game, stats) {
                 pullCatches: 0,
                 pullDrops: 0
             };
+            Object.defineProperty(stats, id, {
+                value: entry, writable: true, enumerable: true, configurable: true,
+            });
         }
         return stats[id];
     }
@@ -445,7 +461,7 @@ function filterGames(games, options = {}) {
  * @returns {Object} Map of playerId → stats
  */
 function getGamesPlayerStats(games) {
-    const stats = {};
+    const stats = newStatsMap();
     (games || []).forEach(game => accumulateGameStats(game, stats));
     return stats;
 }
@@ -557,14 +573,15 @@ function formatTeamStatsLine(t) {
  * @returns {Object} Map of playerId → stats
  */
 function getGamePlayerStats(game) {
-    if (!game) return {};
-    const stats = {};
+    if (!game) return newStatsMap();
+    const stats = newStatsMap();
     accumulateGameStats(game, stats);
     return stats;
 }
 
 // --- ES-module exports ---
 export {
+    newStatsMap,
     accumulateGameStats,
     sumPlayerStats,
     classifyPoint,

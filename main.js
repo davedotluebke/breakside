@@ -12,6 +12,8 @@
  *   │   └── sync.js             # Server sync + offline queue
  *   │
  *   ├── utils/                   # Utility functions
+ *   │   ├── appAddress.js       # The app runs only at the root of its site (the first import)
+ *   │   ├── landingHop.js       # Leaving for the landing page, and noticing a hop that came straight back
  *   │   ├── helpers.js          # Pure utility functions and current state accessors
  *   │   ├── eventStats.js       # Player/team stats from game events (id-keyed)
  *   │   ├── gameFlow.js         # Score margin by point, runs, leads, halves (pure)
@@ -70,12 +72,19 @@
 // ARCHITECTURE.md § Module Loading. Names imported here are the ones main.js
 // itself calls; bare `import './x.js'` lines are order-keeping side-effect
 // imports.
+//
+// FIRST, before every other module: the app runs only at the root of its
+// site. At any other path this module sends the page there and throws, and a
+// module that throws stops all the ones below it from being evaluated. Keep
+// it the first import (tests/unit/appAddress.test.mjs does).
+import './utils/appAddress.js';
 import { log } from './utils/logger.js';
 // First: renames legacy `ultistats_` localStorage keys onto `breakside_`.
 // Must precede every module that reads them (auth.js, sync.js).
 import './store/storageKeyMigration.js';
 import './auth/config.js';
 import './auth/signOutBackup.js';
+import './auth/captcha.js';
 import './auth/auth.js';
 import './auth/loginScreen.js';
 import './store/models.js';
@@ -88,6 +97,13 @@ import './store/teamListPrefs.js';
 import './store/syncConflicts.js';
 import './store/playMark.js';
 import './store/roles.js';
+// Two leaves for every module that builds markup: the one escaper, and the
+// click registry for controls in generated markup (ARCHITECTURE.md § Markup
+// and text).
+import './utils/escapeHtml.js';
+import './utils/actions.js';
+// And one for every table keyed by an id that came from a document.
+import './utils/idTable.js';
 import './utils/helpers.js';
 import './utils/changeStamp.js';
 import './utils/otherCopies.js';
@@ -161,6 +177,7 @@ import './teams/shareEventScreen.js';
 import { matchShareRoute, startShareGuest } from './teams/shareGuest.js';
 // Deep links into the signed-in app (/?open=mail&team=<id>, from the held-mail notice).
 import { parseDeepLink, stripDeepLink } from './utils/deepLink.js';
+import { leaveForLanding, cameBackFromLanding, addressWithoutHopMark } from './utils/landingHop.js';
 import './game/genderRatioDropdown.js';
 import './game/pointStats.js';
 import './game/undoLogic.js';
@@ -457,6 +474,11 @@ async function openPendingDeepLink() {
     }
 }
 
+// Shown on the app's own sign-in screen when the landing page, where a
+// visitor normally signs in, could not be loaded a moment ago.
+const LANDING_UNREACHABLE_MESSAGE =
+    "The home page couldn't be loaded. If you're offline, you can sign in here once you're connected again.";
+
 // Initialize authentication
 async function initializeApp() {
     // Share link (/view/<hash>): a read-only guest session for one shared
@@ -494,6 +516,13 @@ async function initializeApp() {
     // type=recovery. Read it now, before the hash is cleaned up below; the
     // dialog it opens lives in teams/accountPassword.js.
     const isPasswordRecovery = hasAuthCallback && /[#&]type=recovery(?:&|$)/.test(window.location.hash);
+    // The mark of a hop to the landing page that did not arrive there
+    // (utils/landingHop.js). Read once and taken off the address at once, so
+    // that it describes this load only: the next one may try again.
+    const backFromLanding = cameBackFromLanding(window.location);
+    if (backFromLanding) {
+        history.replaceState(history.state, '', addressWithoutHopMark(window.location));
+    }
 
     // Initialize auth module
     if (window.breakside?.auth?.initializeAuth) {
@@ -530,21 +559,29 @@ async function initializeApp() {
                 }
             } else {
                 // User is not logged in
-                // If not returning from auth callback, redirect to landing page
-                if (!hasAuthCallback) {
+                // The landing page is where a visitor signs in, so go
+                // there: unless this page is a sign-in link coming back, or
+                // is what came back from that very hop because the landing
+                // page could not be had (utils/landingHop.js). Leaving again
+                // then would only come back here again, without end.
+                if (!hasAuthCallback && !backFromLanding) {
                     log('User not authenticated, redirecting to landing page');
-                    window.location.href = '/landing/';
+                    leaveForLanding(window.location);
                     return;
                 }
-                // If returning from auth but not logged in, something went wrong
-                // Show auth screen to let them try again
-                log('Auth callback but not authenticated, showing login');
+                // Either way the app's own sign-in screen is the place to
+                // stay and try again.
+                log(backFromLanding
+                    ? 'The landing page could not be loaded, showing login'
+                    : 'Auth callback but not authenticated, showing login');
                 if (window.breakside?.loginScreen?.showAuthScreen) {
                     window.breakside.loginScreen.showAuthScreen();
                 }
                 // Say why when Supabase said: an expired reset link comes
                 // back as #error_description=Email+link+is+invalid+or+has+expired.
-                const why = new URLSearchParams(window.location.hash.slice(1)).get('error_description');
+                const why = backFromLanding
+                    ? LANDING_UNREACHABLE_MESSAGE
+                    : new URLSearchParams(window.location.hash.slice(1)).get('error_description');
                 const authError = document.getElementById('authError');
                 if (why && authError) {
                     authError.textContent = why;
@@ -587,7 +624,7 @@ function handleAuthStateChange(event, user) {
             break;
         case 'SIGNED_OUT':
             // Redirect to landing page on sign out
-            window.location.href = '/landing/';
+            leaveForLanding(window.location);
             break;
         case 'TOKEN_REFRESHED':
             // Token was refreshed, no action needed

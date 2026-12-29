@@ -20,6 +20,16 @@ const BREAKSIDE_API_BASE_URL = 'https://api.breakside.pro';
 // § Statistics Export.
 const BREAKSIDE_GOOGLE_CLIENT_ID = '328597433158-dgpl69c1p412pvmevtauqo0n856r3v6a.apps.googleusercontent.com';
 
+// Cloudflare Turnstile site key for the sign-in check (auth/captcha.js).
+// Public by design, like the keys above; the widget's SECRET key never goes
+// in this repository (it is entered in the Supabase dashboard).
+// Empty = the check is off: no Cloudflare script is loaded and sign-in,
+// sign-up and reset requests carry no token.
+// Set it here AND in landing/supabaseInit.js (the same value; a unit test
+// compares them), and ship that BEFORE "CAPTCHA protection" is turned on in
+// the Supabase project, never after. See ARCHITECTURE.md § Sign-in check.
+const BREAKSIDE_TURNSTILE_SITE_KEY = '';
+
 // --- ES-module export. landing/ pages do NOT load this file — they carry
 // --- their own config.
 export const BREAKSIDE_AUTH = {
@@ -27,6 +37,7 @@ export const BREAKSIDE_AUTH = {
     SUPABASE_ANON_KEY: BREAKSIDE_SUPABASE_ANON_KEY,
     API_BASE_URL: BREAKSIDE_API_BASE_URL,
     GOOGLE_CLIENT_ID: BREAKSIDE_GOOGLE_CLIENT_ID,
+    TURNSTILE_SITE_KEY: BREAKSIDE_TURNSTILE_SITE_KEY,
 };
 
 // window survivor: auth namespace surface (read window-qualified by

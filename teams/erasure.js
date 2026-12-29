@@ -39,7 +39,7 @@ import {
 } from '../store/storage.js';
 import { stripPlayerFromTeamRecord } from '../store/erasureCleanup.js';
 import { isPointInProgress } from '../utils/helpers.js';
-import { escapeHtml } from '../utils/gameLogRenderer.js';
+import { escapeHtml, safeNumber } from '../utils/escapeHtml.js';
 import { log } from '../utils/logger.js';
 
 // The word the coach types. Deliberately not "DELETE" — the account dialog
@@ -275,10 +275,12 @@ const TEAM_COUNT_LABELS = [
  * see that what they were promised is what happened.
  */
 function countsList(counts, labels) {
+    // The counts come from the server; only a number is written as one.
     const lines = labels
-        .filter(([key]) => (counts[key] || 0) > 0)
-        .map(([key, one, many]) =>
-            `<li><strong>${counts[key]}</strong> ${counts[key] === 1 ? one : many}</li>`);
+        .map(([key, one, many]) => [safeNumber(counts[key]), one, many])
+        .filter(([count]) => count > 0)
+        .map(([count, one, many]) =>
+            `<li><strong>${count}</strong> ${count === 1 ? one : many}</li>`);
     if (!lines.length) {
         return '<p class="erase-nothing">Nothing left to erase — this record is already gone.</p>';
     }
@@ -435,16 +437,17 @@ function renderReceipt(receipt, cleanup) {
             'where they appeared.</p>'
         );
     }
-    if (mode === 'team' && (receipt.orphanedPlayerIds || []).length) {
-        const n = receipt.orphanedPlayerIds.length;
+    const orphaned = Array.isArray(receipt.orphanedPlayerIds) ? receipt.orphanedPlayerIds.length : 0;
+    if (mode === 'team' && orphaned) {
+        const n = orphaned;
         parts.push(
             `<p class="erase-note">${n} player record${n === 1 ? '' : 's'} ` +
             `survived — ${n === 1 ? 'it was' : 'they were'} not erased with the team. ` +
             'Erase them individually if that is what you meant.</p>'
         );
     }
-    if (cleanup && cleanup.queuedGames) {
-        const n = cleanup.queuedGames;
+    if (cleanup && safeNumber(cleanup.queuedGames) > 0) {
+        const n = safeNumber(cleanup.queuedGames);
         parts.push(
             `<p class="erase-note">This device still has ${n} unsynced ` +
             `game${n === 1 ? '' : 's'} waiting to upload. ` +

@@ -16,6 +16,8 @@ Root-owned directories under the server's data tree (from scripts run with sudo)
 
 ## Window survivors
 
-About 83 `window.*` globals survive, each marked `// window survivor:` at its owner: e2e seams (`window.currentGame`, `window.pingController`, start/stop controller polling), generated-HTML `onclick` handlers, `main.js` bootstrap globals, the `window.breakside` namespace, back-edge hooks, and two `defineProperty` accessors. Do not add new ones.
+Several dozen `window.*` globals survive, each marked `// window survivor:` at its owner: e2e seams (`window.currentGame`, `window.pingController`, start/stop controller polling), `main.js` bootstrap globals, the `window.breakside` namespace, back-edge hooks, and two `defineProperty` accessors. Do not add new ones.
+
+The handlers that generated markup used to call by name (`onclick="showConnectionInfo()"` and the like) were among the survivors until December 2026. They are gone: generated markup carries no handler, and its controls are wired by name through `utils/actions.js` (ARCHITECTURE.md § Markup and text).
 
 Follow-ups are in TODO.md § ES-module migration follow-ups.

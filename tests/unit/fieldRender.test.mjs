@@ -304,3 +304,39 @@ test('actorLayerHTML positions icons with the same number rule and a per-render 
     assert.match(html, new RegExp(`class="fp-actor" data-pname="Bob" style="left:${(20 / 110) * 100}%;top:100%"><span class="fp-nm">Bob</span>`));
     assert.equal(R.actorLayerHTML(v, {}, {}), '<div class="fp-actors" style="--fp-dur:0ms"></div>');
 });
+
+// A name or a number is shown as typed: whatever characters it holds, it is
+// the text of its chip and the value of its data-pname, never more markup.
+const ODD_NAME = `Sam "Sky" O'Neil <b>& Co</b>`;
+const ODD_NAME_ESCAPED = 'Sam &quot;Sky&quot; O&#39;Neil &lt;b&gt;&amp; Co&lt;/b&gt;';
+const ODD_NUMBER = '7<i>';
+const ODD_NUMBER_ESCAPED = '7&lt;i&gt;';
+
+test('chipHTML writes the name and the number as text', () => {
+    globalThis.window.advancedSettings = { get: () => undefined };
+    assert.equal(R.chipHTML({ name: ODD_NAME, number: ODD_NUMBER }),
+        `<div class="fp-chip" data-pname="${ODD_NAME_ESCAPED}"><span class="fp-num">${ODD_NUMBER_ESCAPED}</span>`
+        + `<span class="fp-nm">${ODD_NAME_ESCAPED}</span></div>`);
+    assert.equal(R.numberLeadHTML({ number: ODD_NUMBER }), `<span class="fp-num">${ODD_NUMBER_ESCAPED}</span>`);
+    assert.equal(R.numberLeadHTML({ number: 0 }), '<span class="fp-num">0</span>');
+    assert.equal(R.numberLeadHTML({ number: null }), '');
+    delete globalThis.window.advancedSettings;
+});
+
+test('actorLayerHTML writes each name and number as text', () => {
+    R.refreshGeometry(20);
+    globalThis.window.advancedSettings = { get: () => undefined };
+    const v = view('landscape', false, false);
+    const html = R.actorLayerHTML(v, { [ODD_NAME]: { x: 0.5, y: 0.5 } }, {
+        players: n => ({ name: n, number: ODD_NUMBER }),
+    });
+    assert.equal(html,
+        '<div class="fp-actors" style="--fp-dur:0ms">'
+        + `<div class="fp-actor" data-pname="${ODD_NAME_ESCAPED}" style="left:50%;top:50%">`
+        + `<span class="fp-num">${ODD_NUMBER_ESCAPED}</span><span class="fp-nm">${ODD_NAME_ESCAPED}</span></div>`
+        + '</div>');
+    // Without display info the bare name is the label, escaped the same way.
+    assert.ok(R.actorLayerHTML(v, { [ODD_NAME]: { x: 0, y: 0 } }, {})
+        .includes(`<span class="fp-nm">${ODD_NAME_ESCAPED}</span>`));
+    delete globalThis.window.advancedSettings;
+});

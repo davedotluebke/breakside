@@ -4,11 +4,22 @@
  * page's reset-link form. Pure functions only — no DOM, no Supabase — so
  * tests/unit can import this file under Node.
  */
+import { describeCaptchaError } from './captcha.js';
 
-// Mirrors the sign-up forms (index.html, landing/index.html). The real floor
-// is whatever the Supabase project enforces; a stricter answer from the server
-// comes back as a weak_password error and is shown as-is.
-export const MIN_PASSWORD_LENGTH = 6;
+// The fewest characters a NEW password may have: sign-up, the reset link's
+// form and both change-password forms. Forms that only ask for a password
+// that already exists (sign-in, "current password") have no minimum, so an
+// account made under an older rule still signs in.
+//
+// The number is repeated where a module cannot reach: the `minlength` and
+// placeholder of the password inputs in index.html, landing/index.html and
+// landing/join.html, and MIN_PASSWORD_LENGTH in landing/supabaseInit.js for
+// the landing pages' classic scripts. tests/unit/passwordRules.test.mjs holds
+// all of them to this one.
+//
+// The real floor is whatever the Supabase project enforces; a stricter answer
+// from the server comes back as a weak_password error and is shown as-is.
+export const MIN_PASSWORD_LENGTH = 8;
 
 /**
  * Client-side checks before anything is sent.
@@ -78,6 +89,10 @@ export function describeProviders(user) {
  */
 export function describePasswordError(error, fallback = 'Something went wrong. Please try again.') {
     if (!error) return fallback;
+    // Refused over the sign-in check (./captcha.js): nothing about the
+    // password itself was looked at.
+    const refused = describeCaptchaError(error);
+    if (refused) return refused;
     const code = typeof error.code === 'string' ? error.code : (error.error_code || '');
     switch (code) {
         case 'invalid_credentials':
