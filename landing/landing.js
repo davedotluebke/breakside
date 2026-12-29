@@ -367,7 +367,7 @@ signupForm?.addEventListener('submit', async (e) => {
         // old `!data.user.confirmed_at` check is unreliable — the presence
         // of a session is what actually says "signed in now".)
         if (!data.session) {
-            showAuthMessage('Check your email for a message from "Supabase Auth" and click the link to activate your account.', 'success');
+            showAuthMessage('Check your email for a message from "Breakside" and click the link to activate your account.', 'success');
             // After 10 seconds, switch back to sign-in tab
             setTimeout(() => {
                 switchAuthTab('signin');
@@ -413,7 +413,9 @@ resetForm?.addEventListener('submit', async (e) => {
         
         if (error) throw error;
         
-        showAuthMessage('Password reset email sent! Check your inbox.', 'success');
+        // The sign-in service answers the same way whether or not the address
+        // has an account, so this cannot say that a mail went out.
+        showAuthMessage('If this email is associated with a Breakside account, a password reset email has been sent.', 'success');
         
     } catch (error) {
         console.error('Password reset error:', error);

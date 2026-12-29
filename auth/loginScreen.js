@@ -225,7 +225,7 @@ async function handleSignup(e) {
         if (error) {
             showAuthError(error.message || 'Failed to create account');
         } else if (user) {
-            showAuthSuccess('Account created! Check your email for a message from "Supabase Auth" and click the link to activate your account.');
+            showAuthSuccess('Account created! Check your email for a message from "Breakside" and click the link to activate your account.');
             // Clear the form
             document.getElementById('signupForm').reset();
         }
@@ -257,7 +257,9 @@ async function handlePasswordReset(e) {
         if (error) {
             showAuthError(error.message || 'Failed to send reset email');
         } else {
-            showAuthSuccess('Password reset email sent! Check your inbox.');
+            // The sign-in service answers the same way whether or not the
+            // address has an account, so this cannot say that a mail went out.
+            showAuthSuccess('If this email is associated with a Breakside account, a password reset email has been sent.');
         }
     } catch (err) {
         showAuthError('An unexpected error occurred');

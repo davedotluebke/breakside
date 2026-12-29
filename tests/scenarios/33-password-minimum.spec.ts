@@ -28,6 +28,14 @@ const HINT = 'At least 8 characters';
 const TOO_SHORT = /at least 8 characters/i;
 
 /**
+ * What each sign-up form says once the account is made and waits for its
+ * confirmation. The mail it speaks of comes under the app's own name.
+ */
+const CONFIRM_IN_APP = 'Account created! Check your email for a message from "Breakside" and click the link to activate your account.';
+const CONFIRM_ON_LANDING = 'Check your email for a message from "Breakside" and click the link to activate your account.';
+const CONFIRM_ON_JOIN = 'Check your email for a message from "Breakside" and click the link, then return here to join the team.';
+
+/**
  * One sign-up form, start to finish: a seven-character password sends
  * nothing, with the browser's own check and without it; eight characters go
  * through.
@@ -77,7 +85,7 @@ test.describe('new passwords need eight characters', () => {
       confirm: '#signupConfirmPassword',
       message: '#authError',
     });
-    await expect(page.locator('#authSuccess')).toContainText('Account created');
+    await expect(page.locator('#authSuccess')).toHaveText(CONFIRM_IN_APP);
   });
 
   test('sign-up on the landing page', async ({ page }) => {
@@ -95,7 +103,7 @@ test.describe('new passwords need eight characters', () => {
       confirm: '#signupPasswordConfirm',
       message: '#authMessage',
     });
-    await expect(page.locator('#authMessage')).toContainText('Check your email');
+    await expect(page.locator('#authMessage')).toHaveText(CONFIRM_ON_LANDING);
   });
 
   test('sign-up on the join page', async ({ page }) => {
@@ -111,7 +119,7 @@ test.describe('new passwords need eight characters', () => {
       confirm: '#signupPasswordConfirm',
       message: '#authMessage',
     });
-    await expect(page.locator('#authMessage')).toContainText('Check your email');
+    await expect(page.locator('#authMessage')).toHaveText(CONFIRM_ON_JOIN);
   });
 
   test('the form a reset link opens on the landing page', async ({ page }) => {

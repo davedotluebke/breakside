@@ -455,7 +455,7 @@ signupForm?.addEventListener('submit', async (e) => {
         // of a session is what actually says "signed in now".)
         if (!data.session) {
             // Email confirmation required
-            showAuthMessage('Check your email for a message from "Supabase Auth" and click the link, then return here to join the team.', 'success');
+            showAuthMessage('Check your email for a message from "Breakside" and click the link, then return here to join the team.', 'success');
             submitBtn.textContent = originalText;
             submitBtn.disabled = false;
         } else {

@@ -34,6 +34,13 @@ const CHALLENGE_SCRIPT = `https://${CHALLENGE_HOST}/turnstile/v0/api.js?render=e
 const PLAIN_WORDS = /security check for this form did not go through/i;
 
 /**
+ * What a form says after a request for a reset link. The sign-in service
+ * answers such a request the same way whether or not the address has an
+ * account, so the form cannot say that a mail went out.
+ */
+const RESET_ASKED = 'If this email is associated with a Breakside account, a password reset email has been sent.';
+
+/**
  * Serve the two config files with this site key ('' for none), whatever the
  * committed value is.
  */
@@ -269,6 +276,7 @@ test.describe('sign-in check, with no site key', () => {
     const reset = await nextCall(calls, '/recover', 1);
     expect(reset.body.email).toBe('sam@example.org');
     expect(reset.body.gotrue_meta_security).toEqual({});
+    await expect(page.locator('#authSuccess')).toHaveText(RESET_ASKED);
 
     expect(cloudflare).toEqual([]);
     expect(await checkState(page)).toEqual({ loads: 0, calls: [], sitekey: undefined });
@@ -334,6 +342,7 @@ test.describe('sign-in check, with no site key', () => {
     await landing.askForResetLink(page);
     const reset = await nextCall(calls, '/recover', 1);
     expect(reset.body.gotrue_meta_security).toEqual({});
+    await expect(page.locator('#authMessage')).toHaveText(RESET_ASKED);
 
     await openLandingSignedIn(page);
     await landing.changePassword(page);
