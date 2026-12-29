@@ -11,7 +11,11 @@ The same queue also receives bounce and complaint notifications from the
 SES identity, which the poller records against contacts, and delivery,
 delivery-delay and reject events from the configuration set, which it
 records per recipient against the send they belong to (delivery tracking:
-storage/mail_storage.py § Delivery tracking).
+storage/mail_storage.py § Delivery tracking). Both kinds are acted on only
+for a send this server has on record. The identity's notifications arrive
+for any mail that leaves from the identity, so a bounce or a complaint
+about mail this server did not send is read, noted in the journal and
+dropped (``_handle_bounce``).
 
 One message, several notifications: a sender's mail server may deliver a
 message addressed to two of our addresses as two SMTP transactions (Gmail
@@ -232,28 +236,49 @@ class InboundPoller:
         return handled
 
     def _handle_bounce(self, kind: str, note: Dict[str, Any]) -> None:
-        # mail.messageId here is the SES id of OUR outbound send that bounced,
-        # which the relay recorded on its activity-log row (providerIds).
+        """A receiving server refused one of OUR sends at an address (a
+        bounce), or its receiver reported it as unwanted (a complaint).
+
+        These notices are the sending identity's, not the configuration
+        set's, so one arrives for any mail that left from the identity,
+        whoever sent it. ``mail.messageId`` is the SES id of the send the
+        notice is about. Storage marks contacts only for a send it has on
+        record as having gone to that address: a relayed or released list
+        message (the relay put the id on its activity-log row too,
+        ``providerIds``) or a team's test message. A notice about any other
+        mail is nobody's here, as for a delivery event: no contact is
+        marked, no team's log gets a line, and the journal says so."""
         provider_id = str((note.get("mail") or {}).get("messageId") or "") or None
         if kind == "Bounce":
             bounce = note.get("bounce") or {}
             bounce_kind = "hard" if bounce.get("bounceType") == "Permanent" else "soft"
             detail = bounce.get("bounceSubType") or ""
-            recipients = bounce.get("bouncedRecipients") or []
-            for r in recipients:
+            for r in bounce.get("bouncedRecipients") or []:
+                address = r.get("emailAddress", "")
+                masked = addresses.mask_address(address)
                 diag = r.get("diagnosticCode") or detail
-                n = storage.record_mail_bounce(r.get("emailAddress", ""), bounce_kind, diag, provider_id=provider_id)
-                storage.record_mail_delivery(provider_id, r.get("emailAddress", ""), "bounced",
+                n = storage.record_mail_bounce(address, bounce_kind, diag, provider_id=provider_id)
+                if n is None:
+                    logger.info("mail: %s bounce for %s matches no send on record to that address (%s); nothing marked",
+                                bounce_kind, masked, provider_id or "no id")
+                    continue
+                storage.record_mail_delivery(provider_id, address, "bounced",
                                              when=bounce.get("timestamp"), detail=f"{bounce_kind}: {diag}".strip(": "))
-                logger.info("mail: %s bounce for %s recorded on %d contact(s)", bounce_kind, addresses.mask_address(r.get("emailAddress")), n)
+                logger.info("mail: %s bounce for %s recorded on %d contact(s)", bounce_kind, masked, n)
         else:
             complaint = note.get("complaint") or {}
             detail = complaint.get("complaintFeedbackType") or "complaint"
             for r in complaint.get("complainedRecipients") or []:
-                n = storage.record_mail_bounce(r.get("emailAddress", ""), "complaint", detail, provider_id=provider_id)
-                storage.record_mail_delivery(provider_id, r.get("emailAddress", ""), "complaint",
+                address = r.get("emailAddress", "")
+                masked = addresses.mask_address(address)
+                n = storage.record_mail_bounce(address, "complaint", detail, provider_id=provider_id)
+                if n is None:
+                    logger.warning("mail: complaint from %s matches no send on record to that address (%s); nothing marked",
+                                   masked, provider_id or "no id")
+                    continue
+                storage.record_mail_delivery(provider_id, address, "complaint",
                                              when=complaint.get("timestamp"), detail=detail)
-                logger.warning("mail: complaint from %s recorded on %d contact(s)", addresses.mask_address(r.get("emailAddress")), n)
+                logger.warning("mail: complaint from %s recorded on %d contact(s)", masked, n)
 
     def _handle_delivery(self, kind: str, note: Dict[str, Any]) -> None:
         """What became of one of OUR sends, per recipient: accepted by the

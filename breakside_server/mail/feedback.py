@@ -6,7 +6,9 @@ most coaches and parents have no account for. Now the app posts the message
 to ``POST /api/feedback`` and the server mails it to whoever ``help@``
 forwards to (``help=`` in ``BREAKSIDE_MAIL_FORWARDS``), through the same
 outbound transport the team lists use. Nothing is stored: the email is the
-only record, exactly as for a message sent to help@ by hand.
+only record, exactly as for a message sent to help@ by hand. That includes
+the send itself, so a bounce of the message, or a complaint about it, marks
+no contact in any team's lists (``mail/inbound.py``).
 
 The message is shaped like a help@ forward (``relay._forward``) so it lands
 and is answered the same way: From the support address under the user's

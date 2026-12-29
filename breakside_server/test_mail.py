@@ -3,6 +3,7 @@ Team mailing lists, end to end against an isolated data dir: storage, the
 relay with a file outbox, the coach-only API, the queue poller with fake AWS
 clients, and the erasure hooks. Run: python -m pytest test_mail.py -v
 """
+import itertools
 import json
 
 import pytest
@@ -114,6 +115,21 @@ def sent_to(outbox):
     return [sorted(e["recipients"]) for e in outbox.sent()]
 
 
+_list_sends = itertools.count(1)
+
+
+def fails_at(team_id, address, kind="hard", detail="", list_key="parents-cudo"):
+    """A failure notice for ``address``, about a list message the team has on
+    record as sent to it. Returns what ``record_mail_bounce`` answers: how
+    many contacts were marked. A notice about any other mail marks nothing
+    (TestANoticeAboutMailNotSentHere), so a test that wants a mark needs the
+    send first."""
+    from storage import mail_storage as ms
+    provider_id = f"ses-list-{next(_list_sends)}"
+    ms.record_mail_sends(team_id, [{"id": provider_id, "recipients": [address]}], lists=[list_key])
+    return ms.record_mail_bounce(address, kind, detail, provider_id=provider_id)
+
+
 # =============================================================================
 # Storage
 # =============================================================================
@@ -201,13 +217,13 @@ class TestStorage:
     def test_bounce_recording(self, configured):
         from storage import mail_storage as ms
         tid = configured["team_id"]
-        assert ms.record_mail_bounce("DAD@x.test", "hard", "550 no such user") == 1
+        assert fails_at(tid, "DAD@x.test", "hard", "550 no such user") == 1
         dad = ms.get_mail_contact(tid, configured["dad"]["id"])
         assert dad["bounces"]["dad@x.test"]["kind"] == "hard"
         assert ms.read_mail_log(tid, 1)[0]["action"] == "bounce"
         ms.update_mail_contact(tid, dad["id"], {"bounce": None})          # old clear form still accepted
         assert ms.get_mail_contact(tid, dad["id"])["bounces"] == {}
-        assert ms.record_mail_bounce("nobody@x.test", "hard") == 0
+        assert fails_at(tid, "nobody@x.test") == 0                        # sent to, but nobody's contact
 
     def test_multiple_addresses(self, configured):
         from storage import mail_storage as ms
@@ -219,7 +235,7 @@ class TestStorage:
             ms.add_mail_contact(tid, {"kind": "guardian", "name": "Dup", "emails": ["new@x.test", "gran2@x.test"], "playerIds": [configured["bob"]]})
         with pytest.raises(ValueError):
             ms.add_mail_contact(tid, {"kind": "manager", "name": "Bad", "emails": "ok@x.test, not-an-address"})
-        assert ms.record_mail_bounce("gran2@x.test", "hard") == 1
+        assert fails_at(tid, "gran2@x.test") == 1
         gran = ms.update_mail_contact(tid, gran["id"], {"emails": ["gran@x.test", "gran3@x.test"]})   # dropped address takes its bounce along
         assert gran["emails"] == ["gran@x.test", "gran3@x.test"] and gran["bounces"] == {}
         bob = next(c for c in ms.get_mail_directory(tid)["contacts"] if c["kind"] == "player" and c["playerIds"] == [configured["bob"]])
@@ -588,7 +604,7 @@ class TestRelay:
         from storage import mail_storage as ms
         tid = configured["team_id"]
         ms.update_mail_contact(tid, configured["mom"]["id"], {"optOut": ["parents"]})
-        ms.record_mail_bounce("carol@x.test", "hard")
+        fails_at(tid, "carol@x.test")
         # coach2 is also a guardian under the same address: one copy
         ms.add_mail_contact(tid, {"kind": "guardian", "name": "Coach Two", "email": "coach2@x.test", "playerIds": [configured["alice"]]})
         r = relay.process_inbound(raw_mail("dad@x.test", f"parents-cudo@{DOMAIN}, coaches-cudo@{DOMAIN}"),
@@ -618,7 +634,7 @@ class TestRelay:
         assert r[0].action == "relay"
         assert sorted(configured["outbox"].sent()[-1]["recipients"]) == ["carol@x.test", "coach2@x.test", "coach@x.test", "dad.work@x.test", "dad@x.test", "mom@x.test"]
         # A hard bounce on one address leaves the other deliverable.
-        ms.record_mail_bounce("bob.school@x.test", "hard")
+        fails_at(tid, "bob.school@x.test", list_key="bob-cudo")
         r = relay.process_inbound(raw_mail("mom@x.test", f"bob-cudo@{DOMAIN}"), envelope_recipients=[f"bob-cudo@{DOMAIN}"])
         sends = {tuple(sorted(s["recipients"])) for s in configured["outbox"].sent()[-3:]}
         assert ("bob@x.test",) in sends
@@ -895,11 +911,14 @@ class TestInbound:
         dad = ms.get_mail_contact(tid, configured["dad"]["id"])
         assert dad["bounces"]["dad@x.test"]["subject"] == "Practice" and dad["bounces"]["dad@x.test"]["relayedId"] == linked["id"]
         assert policy.deliverable_addresses(dad) == ["dad@x.test"]        # a soft bounce never stops delivery
-        # An id we do not know, or none at all: still recorded, just not linked.
-        assert ms.record_mail_bounce("mom@x.test", "hard", "550", provider_id="ses-unknown") == 1
+        # An id we do not know, or none at all, is not a send of ours: nothing is recorded.
+        assert ms.record_mail_bounce("mom@x.test", "hard", "550", provider_id="ses-unknown") is None
+        assert ms.record_mail_bounce("mom@x.test", "hard", "550") is None
+        assert ms.get_mail_contact(tid, configured["mom"]["id"])["bounces"] == {}
+        # A send on record whose row the log search does not find: recorded, just not linked.
+        assert fails_at(tid, "mom@x.test", "hard", "550") == 1
         unlinked = ms.read_mail_log(tid, 1)[0]
         assert unlinked["relayedId"] is None and unlinked["subject"] == "550" and unlinked["list"] is None
-        assert ms.record_mail_bounce("mom@x.test", "hard", "550") == 1
         assert "subject" not in ms.get_mail_contact(tid, configured["mom"]["id"])["bounces"]["mom@x.test"]
         # A group-list relay records its one send id the same way.
         relay.process_inbound(raw_mail("coach@x.test", f"coaches-cudo@{DOMAIN}"), envelope_recipients=[f"coaches-cudo@{DOMAIN}"])
@@ -909,30 +928,41 @@ class TestInbound:
     def test_received_and_bounce_and_poison(self, configured):
         from mail import inbound
         from storage import mail_storage as ms
+        tid = configured["team_id"]
         raw = raw_mail("mom@x.test", f"parents-cudo@{DOMAIN}")
+        # a list message that went out earlier: the bounce and the complaint below are about it
+        ms.record_mail_sends(tid, [{"id": "ses-earlier", "recipients": ["dad@x.test", "carol@x.test"]}], lists=["parents-cudo"])
         bodies = [
             ses_received([f"parents-cudo@{DOMAIN}"], "inbound/k1"),
             json.dumps({"Type": "Notification", "Message": ses_received([f"coaches-cudo@{DOMAIN}"], "inbound/k2", dmarc="FAIL")}),
-            json.dumps({"eventType": "Bounce", "bounce": {"bounceType": "Permanent", "bounceSubType": "General",
-                                                          "bouncedRecipients": [{"emailAddress": "dad@x.test", "diagnosticCode": "550"}]}}),
-            json.dumps({"notificationType": "Complaint", "complaint": {"complaintFeedbackType": "abuse",
-                                                                       "complainedRecipients": [{"emailAddress": "carol@x.test"}]}}),
+            json.dumps({"eventType": "Bounce", "mail": {"messageId": "ses-earlier"},
+                        "bounce": {"bounceType": "Permanent", "bounceSubType": "General",
+                                   "bouncedRecipients": [{"emailAddress": "dad@x.test", "diagnosticCode": "550"}]}}),
+            json.dumps({"notificationType": "Complaint", "mail": {"messageId": "ses-earlier"},
+                        "complaint": {"complaintFeedbackType": "abuse",
+                                      "complainedRecipients": [{"emailAddress": "carol@x.test"}]}}),
             json.dumps({"notificationType": "Received", "receipt": {"recipients": [f"parents-cudo@{DOMAIN}"], "action": {}}, "mail": {}}),  # poison: no S3 key
             "not json",
             json.dumps({"eventType": "Delivery"}),
+            # a bounce that names no send, and one about a message this server did not send: read and dropped
+            json.dumps({"eventType": "Bounce", "bounce": {"bounceType": "Permanent", "bounceSubType": "General",
+                                                          "bouncedRecipients": [{"emailAddress": "mom@x.test", "diagnosticCode": "550"}]}}),
+            json.dumps({"notificationType": "Complaint", "mail": {"messageId": "ses-somebody-elses"},
+                        "complaint": {"complaintFeedbackType": "abuse",
+                                      "complainedRecipients": [{"emailAddress": "mom@x.test"}]}}),
         ]
         poller = inbound.InboundPoller("q", region="us-east-1", bucket="bkt", hold_seconds=0,
                                        sqs_client=FakeSQS(bodies), s3_client=FakeS3({("bkt", "inbound/k1"): raw, ("bkt", "inbound/k2"): raw}))
         handled = poller.poll_once()
-        assert handled == 6                      # only the JSON message with no S3 key stays in the queue
+        assert handled == 8                      # only the JSON message with no S3 key stays in the queue
         assert poller.processed == 2
-        assert sorted(poller.sqs.deleted) == ["h0", "h1", "h2", "h3", "h5", "h6"]
+        assert sorted(poller.sqs.deleted) == ["h0", "h1", "h2", "h3", "h5", "h6", "h7", "h8"]
         sends = configured["outbox"].sent()
         assert sends[0]["from"] == f"parents-cudo@{DOMAIN}"                                    # k1 relayed
         assert ms.list_mail_quarantine(configured["team_id"])[0]["reason"] == "dmarc-fail"      # k2 held
-        tid = configured["team_id"]
         assert ms.get_mail_contact(tid, configured["dad"]["id"])["bounces"]["dad@x.test"]["kind"] == "hard"
         assert ms.get_mail_contact(tid, configured["mgr"]["id"])["bounces"]["carol@x.test"]["kind"] == "complaint"
+        assert ms.get_mail_contact(tid, configured["mom"]["id"])["bounces"] == {}
 
     def test_two_deliveries_of_one_message_relay_as_one(self, configured):
         """Gmail delivers a mail to two of our addresses as two SMTP
@@ -1254,7 +1284,7 @@ class TestEventLists:
         from mail import relay
         from storage import erasure, mail_storage as ms
         tid, ev = with_event["team_id"], with_event["event"]
-        assert ms.record_mail_bounce("zeddad@x.test", "hard") == 1
+        assert fails_at(tid, "zeddad@x.test", list_key="cudo-states") == 1
         parents = next(c for c in ms.get_mail_event(tid, ev["id"])["contacts"] if c["kind"] == "guardian")
         assert parents["bounces"]["zeddad@x.test"]["kind"] == "hard"
         addr = f"cudo-states@{DOMAIN}"
@@ -1850,3 +1880,312 @@ class TestDeliveryTracking:
         monkeypatch.setenv("BREAKSIDE_AUTH_REQUIRED", "true")
         view = client.get(f"/api/teams/{tid}/mail/log/{row['id']}/delivery").json()
         assert next(r for r in view["recipients"] if r["email"] == "dad@x.test")["status"] == "delivered"
+
+
+# =============================================================================
+# Failure and complaint notices: whose mail they are about
+# =============================================================================
+#
+# The notices are the sending identity's, so one arrives for any mail that
+# left from it, whoever sent it. A notice counts only when this server has
+# the send on record as having gone to the address it names.
+
+def ses_bounce(provider_id, address, permanent=True, code="550 5.1.1 no such user"):
+    """A failure notice as the sending identity publishes it. With no
+    ``provider_id`` it names no send at all."""
+    return json.dumps({"notificationType": "Bounce",
+                       "mail": {"messageId": provider_id} if provider_id else {},
+                       "bounce": {"bounceType": "Permanent" if permanent else "Transient",
+                                  "bounceSubType": "General", "timestamp": "2026-12-29T15:13:00.000Z",
+                                  "bouncedRecipients": [{"emailAddress": address, "diagnosticCode": code}]}})
+
+
+def ses_complaint(provider_id, address):
+    return json.dumps({"notificationType": "Complaint",
+                       "mail": {"messageId": provider_id} if provider_id else {},
+                       "complaint": {"complaintFeedbackType": "abuse", "timestamp": "2026-12-29T15:20:00.000Z",
+                                     "complainedRecipients": [{"emailAddress": address}]}})
+
+
+def ses_soft_bounce(provider_id, address):
+    return ses_bounce(provider_id, address, permanent=False, code="452 4.2.2 mailbox full")
+
+
+def mail_files(env):
+    """Every file the email lists keep, for every team, with its bytes: the
+    contacts and their marks, the logs, the delivery records, held mail."""
+    root = env["tmp"] / "mail"
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def give_other_team_lists(env, *contacts):
+    """Email lists for the fixture's second team, with these contacts."""
+    from storage import mail_storage as ms
+    ms.create_mail_directory(env["other_team"], "teamb", "Team B")
+    return [ms.add_mail_contact(env["other_team"], c) for c in contacts]
+
+
+class TestANoticeAboutMailNotSentHere:
+    """A notice about a message this server has no record of sending marks
+    no contact and writes no line, in any team."""
+
+    @pytest.fixture
+    def two_teams(self, configured):
+        """A list message has gone out, so the team has a log and delivery
+        records, and mom is a contact of the second team as well."""
+        give_other_team_lists(configured, {"kind": "manager", "name": "Morgan Vale", "email": "mom@x.test"})
+        _relay_to_parents(configured)
+        return configured
+
+    @pytest.mark.parametrize("provider_id", ["0100018f-sent-by-somebody-else", None],
+                             ids=["an id not sent here", "no id"])
+    @pytest.mark.parametrize("notice", [ses_bounce, ses_soft_bounce, ses_complaint],
+                             ids=["a permanent failure", "a temporary failure", "a complaint"])
+    def test_nothing_is_marked_or_logged_in_any_team(self, two_teams, notice, provider_id):
+        before = mail_files(two_teams)
+        _poller().handle_body(notice(provider_id, "mom@x.test"))
+        assert mail_files(two_teams) == before
+
+    def test_a_temporary_failure_leaves_a_standing_mark_where_it_is(self, configured):
+        from mail import policy
+        from storage import mail_storage as ms
+        tid = configured["team_id"]
+        row = _relay_to_parents(configured)
+        _poller().handle_body(ses_bounce(row["providerId"], "dad@x.test"))
+        dad = ms.get_mail_contact(tid, configured["dad"]["id"])
+        assert dad["bounces"]["dad@x.test"]["kind"] == "hard" and policy.deliverable_addresses(dad) == []
+        before = mail_files(configured)
+        _poller().handle_body(ses_soft_bounce("0100018f-sent-by-somebody-else", "dad@x.test"))
+        assert mail_files(configured) == before
+        assert policy.deliverable_addresses(ms.get_mail_contact(tid, configured["dad"]["id"])) == []
+
+    def test_a_send_on_record_counts_only_for_the_addresses_it_went_to(self, configured):
+        from mail import relay
+        from storage import mail_storage as ms
+        addr = f"coaches-cudo@{DOMAIN}"
+        relay.process_inbound(raw_mail("coach@x.test", addr), envelope_recipients=[addr])
+        row = ms.read_mail_log(configured["team_id"], 1)[0]
+        assert row["action"] == "relayed" and row["recipients"] == 2
+        before = mail_files(configured)
+        _poller().handle_body(ses_bounce(row["providerId"], "mom@x.test"))     # the coaches' list does not reach mom
+        assert mail_files(configured) == before
+
+    def test_a_notice_that_names_two_addresses_is_judged_address_by_address(self, configured):
+        from storage import mail_storage as ms
+        tid = configured["team_id"]
+        row = _relay_to_parents(configured)
+        note = json.loads(ses_bounce(row["providerId"], "bob@x.test"))         # a player: not on the parents' list
+        note["bounce"]["bouncedRecipients"].append({"emailAddress": "dad@x.test", "diagnosticCode": "550"})
+        _poller().handle_body(json.dumps(note))
+        marks = {address: c["bounces"] for c in ms.get_mail_directory(tid)["contacts"] for address in c["emails"]}
+        assert marks["bob@x.test"] == {} and marks["dad@x.test"]["dad@x.test"]["kind"] == "hard"
+        assert [e["from"] for e in ms.read_mail_log(tid, 5) if e["action"] == "bounce"] == ["dad@x.test"]
+
+    def test_the_poller_takes_such_a_notice_off_the_queue(self, configured):
+        """Nothing to record is not a failure: the notice is handled and
+        deleted, not left in the queue to come round again."""
+        from mail import inbound
+        _relay_to_parents(configured)
+        before = mail_files(configured)
+        sqs = FakeSQS([ses_bounce("0100018f-sent-by-somebody-else", "mom@x.test"), ses_complaint(None, "dad@x.test")])
+        poller = inbound.InboundPoller("q", region="us-east-1", bucket="bkt", hold_seconds=0,
+                                       sqs_client=sqs, s3_client=FakeS3({}))
+        assert poller.poll_once() == 2 and sorted(sqs.deleted) == ["h0", "h1"]
+        assert mail_files(configured) == before
+
+    def test_the_journal_notes_it_with_the_address_masked(self, configured, caplog):
+        import logging
+        _relay_to_parents(configured)
+        with caplog.at_level(logging.INFO, logger="mail.inbound"):
+            _poller().handle_body(ses_bounce("0100018f-sent-by-somebody-else", "mom@x.test"))
+            _poller().handle_body(ses_complaint("0100018f-sent-by-somebody-else", "dad@x.test"))
+        assert "mom@x.test" not in caplog.text and "dad@x.test" not in caplog.text
+        assert "mo…@x.test" in caplog.text and "da…@x.test" in caplog.text
+        assert caplog.text.count("nothing marked") == 2 and "recorded on" not in caplog.text
+
+    def test_a_coach_sees_no_trace_of_it(self, two_teams, client, monkeypatch):
+        """Through the API, as the coaches' screen reads it: no mark on the
+        contact, no line in the activity log, and the message that did go
+        out still waits for its own reports. The notice comes in through the
+        dev endpoint, which handles it as the poller does."""
+        tid = two_teams["team_id"]
+        monkeypatch.setenv("BREAKSIDE_AUTH_REQUIRED", "false")
+        for body in (ses_bounce("0100018f-sent-by-somebody-else", "mom@x.test"), ses_complaint(None, "mom@x.test")):
+            assert client.post("/api/mail/dev/event", content=body).status_code == 200
+        monkeypatch.setenv("BREAKSIDE_AUTH_REQUIRED", "true")
+        _as(COACH)
+        contacts = client.get(f"/api/teams/{tid}/mail").json()["contacts"]
+        assert [c["bounces"] for c in contacts if "mom@x.test" in c["emails"]] == [{}]
+        entries = client.get(f"/api/teams/{tid}/mail/log").json()["entries"]
+        assert [e["action"] for e in entries] == ["relayed"] and not entries[0].get("bounces")
+        assert (entries[0]["delivery"]["bounced"], entries[0]["delivery"]["complaint"]) == (0, 0)
+        _as(OUTSIDER)                                                  # the second team's coach
+        other = two_teams["other_team"]
+        theirs = client.get(f"/api/teams/{other}/mail").json()["contacts"]
+        assert [c["bounces"] for c in theirs if "mom@x.test" in c["emails"]] == [{}]
+        assert client.get(f"/api/teams/{other}/mail/log").json()["entries"] == []
+
+    def test_the_storage_call_refuses_by_itself(self, two_teams):
+        """``None`` is "no such send on record"; a number, 0 included, is how
+        many contacts were marked for a send that is."""
+        from mail import relay
+        from storage import mail_storage as ms
+        before = mail_files(two_teams)
+        assert ms.record_mail_bounce("mom@x.test", "hard", "550", provider_id="0100018f-sent-by-somebody-else") is None
+        assert ms.record_mail_bounce("mom@x.test", "complaint", "abuse") is None
+        assert mail_files(two_teams) == before
+        # a send on record that went to an address nobody keeps as a contact: known, and nobody to mark
+        addr = f"coaches-cudo@{DOMAIN}"
+        relay.process_inbound(raw_mail("coach@x.test", addr), envelope_recipients=[addr])
+        pid = ms.read_mail_log(two_teams["team_id"], 1)[0]["providerId"]
+        assert ms.record_mail_bounce("coach2@x.test", "hard", "550", provider_id=pid) == 0
+
+
+class TestWhichOfTheServersOwnMailCanLeaveAMark:
+    """A list message and a team's test message are sends the server keeps
+    on record, and a notice about one marks the address as before. The
+    notice of a held message, a forward and Give Feedback are sent without
+    a record, and a notice about one of them marks nothing."""
+
+    def test_a_list_message_marks_the_address_in_every_team_that_has_it(self, configured):
+        from mail import policy
+        from storage import mail_storage as ms
+        tid, other = configured["team_id"], configured["other_team"]
+        (theirs,) = give_other_team_lists(configured, {"kind": "manager", "name": "Morgan Vale", "email": "mom@x.test"})
+        row = _relay_to_parents(configured, subject="Hotel block")
+        _poller().handle_body(ses_bounce(row["providerId"], "Mom@X.test"))
+        mom = ms.get_mail_contact(tid, configured["mom"]["id"])
+        assert mom["bounces"]["mom@x.test"]["kind"] == "hard" and mom["bounces"]["mom@x.test"]["relayedId"] == row["id"]
+        assert policy.deliverable_addresses(mom) == []
+        line = ms.read_mail_log(tid, 1)[0]
+        assert (line["action"], line["reason"], line["from"], line["relayedId"], line["subject"]) == \
+            ("bounce", "hard", "mom@x.test", row["id"], "Hotel block")
+        # the second team's contact with that address, and its log: as before
+        assert ms.get_mail_contact(other, theirs["id"])["bounces"]["mom@x.test"]["kind"] == "hard"
+        assert [(e["action"], e["from"], e["relayedId"]) for e in ms.read_mail_log(other, 5)] == [("bounce", "mom@x.test", None)]
+        # and the send's own record says what became of that copy
+        by = {r["email"]: r["status"] for r in ms.mail_delivery_status(tid, row)["recipients"]}
+        assert by["mom@x.test"] == "bounced" and by["dad@x.test"] == "pending"
+
+    def test_a_held_message_that_a_coach_released_is_a_list_message(self, configured):
+        from mail import relay
+        from storage import mail_storage as ms
+        tid = configured["team_id"]
+        addr = f"parents-cudo@{DOMAIN}"
+        (held,) = relay.process_inbound(raw_mail("Nora <nora@x.test>", addr), envelope_recipients=[addr])
+        relay.release_quarantine(tid, held.quarantine_id)
+        row = ms.read_mail_log(tid, 1)[0]
+        assert row["action"] == "released"
+        _poller().handle_body(ses_complaint(row["providerId"], "carol@x.test"))
+        assert ms.get_mail_contact(tid, configured["mgr"]["id"])["bounces"]["carol@x.test"]["kind"] == "complaint"
+        line = ms.read_mail_log(tid, 1)[0]
+        assert (line["action"], line["relayedId"]) == ("complaint", row["id"])
+
+    def test_a_teams_test_message_marks_the_address_too(self, configured):
+        """The test goes to the coach who asked for it. A coach's address is
+        marked only where it is also somebody's contact, as with list mail:
+        here the coach is a parent on the team as well."""
+        from mail import relay
+        from storage import mail_storage as ms
+        tid = configured["team_id"]
+        parent = ms.add_mail_contact(tid, {"kind": "guardian", "name": "Tara", "email": "coach@x.test",
+                                           "playerIds": [configured["bob"]]})
+        pid = relay.send_test_message(tid, "coach@x.test", "Tara")
+        _poller().handle_body(ses_bounce(pid, "coach@x.test"))
+        assert ms.get_mail_contact(tid, parent["id"])["bounces"]["coach@x.test"]["kind"] == "hard"
+        line, test_row = ms.read_mail_log(tid, 2)
+        assert (line["action"], line["providerId"], test_row["action"]) == ("bounce", pid, "test")
+        assert ms.mail_delivery_status(tid, test_row)["counts"]["bounced"] == 1
+
+    def test_the_notice_of_a_held_message_marks_nothing(self, configured):
+        """The notice goes to the coaches' own addresses. One of them is
+        also a parent on this team here, and a contact of another team."""
+        from mail import relay
+        from storage import mail_storage as ms
+        ms.add_mail_contact(configured["team_id"], {"kind": "guardian", "name": "Tara", "email": "coach@x.test",
+                                                    "playerIds": [configured["bob"]]})
+        give_other_team_lists(configured, {"kind": "manager", "name": "Tara", "email": "coach@x.test"})
+        addr = f"parents-cudo@{DOMAIN}"
+        relay.process_inbound(raw_mail("Nora <nora@x.test>", addr), envelope_recipients=[addr])
+        notice = configured["outbox"].sent()[-1]
+        assert sorted(notice["recipients"]) == ["coach2@x.test", "coach@x.test"] and b"Subject: [Held]" in notice["raw"]
+        before = mail_files(configured)
+        for body in (ses_bounce(notice["name"], "coach@x.test"), ses_soft_bounce(notice["name"], "coach@x.test"),
+                     ses_complaint(notice["name"], "coach@x.test")):
+            _poller().handle_body(body)
+        assert mail_files(configured) == before
+
+    def test_a_forward_marks_nothing(self, with_base):
+        """A forward has no team. Its one receiver is also a team's contact here."""
+        from mail import relay
+        from storage import mail_storage as ms
+        ms.add_mail_contact(with_base["team_id"], {"kind": "manager", "name": "Morgan Vale", "email": "owner@x.test"})
+        to = f"help@{BASE}"
+        (result,) = relay.process_inbound(raw_mail("Omar <omar@x.test>", to), envelope_recipients=[to])
+        assert result.action == "relay" and with_base["outbox"].sent()[-1]["recipients"] == ["owner@x.test"]
+        assert result.message_id == with_base["outbox"].sent()[-1]["name"]
+        before = mail_files(with_base)
+        for body in (ses_bounce(result.message_id, "owner@x.test"), ses_complaint(result.message_id, "owner@x.test")):
+            _poller().handle_body(body)
+        assert mail_files(with_base) == before
+
+    def test_give_feedback_marks_nothing(self, with_base):
+        """Feedback goes where the help forward goes, and has no team either."""
+        from mail import feedback
+        from storage import mail_storage as ms
+        ms.add_mail_contact(with_base["team_id"], {"kind": "manager", "name": "Morgan Vale", "email": "owner@x.test"})
+        feedback.reset_rate_limits()
+        try:
+            pid = feedback.send_feedback(user=COACH, profile=None, message="The score went backwards after an undo.")
+        finally:
+            feedback.reset_rate_limits()
+        sent = with_base["outbox"].sent()[-1]
+        assert sent["recipients"] == ["owner@x.test"] and sent["name"] == pid
+        before = mail_files(with_base)
+        for body in (ses_bounce(pid, "owner@x.test"), ses_complaint(pid, "owner@x.test")):
+            _poller().handle_body(body)
+        assert mail_files(with_base) == before
+
+
+class TestHowLongASendIsKnown:
+    """A notice can come days after its message. The send is looked for in
+    the delivery records, which are kept for about three months and read
+    whole; what is no longer there is no longer acted on."""
+
+    def test_a_notice_finds_its_send_after_a_restart_and_beyond_the_reach_of_the_log_search(self, configured):
+        from storage import mail_storage as ms
+        tid = configured["team_id"]
+        row = _relay_to_parents(configured)
+        ms._send_teams.clear()                                         # a new process remembers nothing
+        log = max((configured["tmp"] / "mail" / tid / "log").glob("*.jsonl"))
+        with open(log, "a") as f:                                      # and the log has moved on by 5,000 lines
+            f.writelines(json.dumps({"id": f"ml_later{i}", "at": row["at"], "action": "dropped"}) + "\n"
+                         for i in range(5000))
+        assert ms.find_mail_log_by_provider(tid, row["providerId"]) is None
+        _poller().handle_body(ses_bounce(row["providerId"], "mom@x.test"))
+        mark = ms.get_mail_contact(tid, configured["mom"]["id"])["bounces"]["mom@x.test"]
+        assert mark["kind"] == "hard" and "relayedId" not in mark      # marked; only the link to the message is lost
+
+    def test_a_send_older_than_the_delivery_records_is_no_longer_known(self, configured):
+        from datetime import datetime, timedelta, timezone
+        from storage import mail_storage as ms
+        tid = configured["team_id"]
+        row = _relay_to_parents(configured)
+        assert ms.purge_mail_delivery(tid, today=datetime.now(timezone.utc) + timedelta(days=200)) == 1
+        before = mail_files(configured)
+        _poller().handle_body(ses_complaint(row["providerId"], "mom@x.test"))
+        assert mail_files(configured) == before
+
+    def test_an_address_erased_from_the_send_is_marked_nowhere(self, configured):
+        """Erasing a player takes the addresses that go with the player out
+        of the delivery records. A notice that comes afterwards finds no
+        record that the message went there, so another team that has the
+        address gets no mark for it."""
+        from storage import erasure, mail_storage as ms
+        (theirs,) = give_other_team_lists(configured, {"kind": "manager", "name": "Morgan Vale", "email": "mom@x.test"})
+        row = _relay_to_parents(configured)
+        erasure.erase_player(configured["alice"])                      # mom is only Alice's: her contact goes
+        before = mail_files(configured)
+        _poller().handle_body(ses_bounce(row["providerId"], "mom@x.test"))
+        assert mail_files(configured) == before
+        assert ms.get_mail_contact(configured["other_team"], theirs["id"])["bounces"] == {}
