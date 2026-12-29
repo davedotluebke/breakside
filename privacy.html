@@ -879,6 +879,18 @@
                             <a href="#mail">Team email lists</a>.
                         </li>
                         <li>
+                            <strong>The server's own log.</strong> The server notes each request it
+                            receives: when it came, the IP address it came from, the browser, and
+                            the address that was asked for, which can contain the internal ID of a
+                            team, a player or a game (IDs are built from names), an invite code or
+                            a share link's code. It also notes what it does as it works, such as a
+                            line for each message to a team's email list, with the list's address
+                            and the sender's address shortened to its first two letters and its
+                            domain. Nothing in this log is kept longer than 30 days. An erasure
+                            does not reach it, so the internal ID of an erased player can stand
+                            there until then.
+                        </li>
+                        <li>
                             <strong>What is remembered of a deletion.</strong> A note of each
                             erased player and team, which holds no name, is kept and does not
                             expire. A mark for a deleted account stops counting after eight days.
