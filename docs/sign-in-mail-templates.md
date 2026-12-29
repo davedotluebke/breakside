@@ -59,7 +59,7 @@ Body:
 
 ```html
 <h2>Confirm your Breakside account</h2>
-<p>This email address was used to create an account on Breakside, the stats tracker for ultimate frisbee teams. To confirm the address and sign in, open the link below and press the button on the page it leads to.</p>
+<p>This email address was used to create an account on Breakside, the stats tracker for ultimate frisbee teams. To confirm the address and sign in, open the link below and press the button on the resulting page.</p>
 <p><a href="{{ .RedirectTo }}#token_hash={{ .TokenHash }}&amp;type=signup">Confirm my email address</a></p>
 <p>If the link does not open, copy this address into your browser:</p>
 <p>{{ .RedirectTo }}#token_hash={{ .TokenHash }}&amp;type=signup</p>
@@ -80,11 +80,11 @@ Body:
 
 ```html
 <h2>Reset your Breakside password</h2>
-<p>A password reset was asked for the Breakside account with this email address. To choose a new password, open the link below and press the button on the page it leads to.</p>
+<p>A password reset was requested for the Breakside account with this email address. To choose a new password, open the link below and press the button on the page it brings up.</p>
 <p><a href="{{ .RedirectTo }}#token_hash={{ .TokenHash }}&amp;type=recovery">Reset my password</a></p>
 <p>If the link does not open, copy this address into your browser:</p>
 <p>{{ .RedirectTo }}#token_hash={{ .TokenHash }}&amp;type=recovery</p>
-<p>The link works once, for one hour. If you did not ask for it, you can ignore this mail: your password stays as it is.</p>
+<p>The link works once, for one hour. If you did not ask for it, you can ignore this mail and your password will remain unchanged.</p>
 ```
 
 ### 3. Invite user
@@ -103,7 +103,7 @@ Body:
 
 ```html
 <h2>You have been invited to Breakside</h2>
-<p>You have been invited to create an account on Breakside, the stats tracker for ultimate frisbee teams. To accept, open the link below, press the button on the page it leads to, and choose a password.</p>
+<p>You have been invited to create an account on Breakside, the stats tracker for ultimate frisbee teams. To accept, open the link below, press the button on the resulting page, and choose a password.</p>
 <p><a href="{{ .RedirectTo }}#token_hash={{ .TokenHash }}&amp;type=invite">Accept the invitation</a></p>
 <p>If the link does not open, copy this address into your browser:</p>
 <p>{{ .RedirectTo }}#token_hash={{ .TokenHash }}&amp;type=invite</p>
@@ -124,7 +124,7 @@ Body:
 
 ```html
 <h2>Your Breakside sign-in link</h2>
-<p>A link to sign in to Breakside was asked for this email address. To sign in, open the link below and press the button on the page it leads to.</p>
+<p>A link to sign in to Breakside was requested for this email address. To sign in, open the link below and press the button on the resulting page.</p>
 <p><a href="{{ .RedirectTo }}#token_hash={{ .TokenHash }}&amp;type=magiclink">Sign in to Breakside</a></p>
 <p>If the link does not open, copy this address into your browser:</p>
 <p>{{ .RedirectTo }}#token_hash={{ .TokenHash }}&amp;type=magiclink</p>
@@ -147,11 +147,11 @@ Body:
 
 ```html
 <h2>Confirm your new email address for Breakside</h2>
-<p>A change of email address was asked for a Breakside account: from {{ .Email }} to {{ .NewEmail }}. To confirm the change, open the link below and press the button on the page it leads to.</p>
+<p>A change of email address was requested for a Breakside account: from {{ .Email }} to {{ .NewEmail }}. To confirm the change, open the link below and press the button on the resulting page.</p>
 <p><a href="{{ .RedirectTo }}#token_hash={{ .TokenHash }}&amp;type=email_change">Confirm the change</a></p>
 <p>If the link does not open, copy this address into your browser:</p>
 <p>{{ .RedirectTo }}#token_hash={{ .TokenHash }}&amp;type=email_change</p>
-<p>The link works once, for one hour. If you did not ask for this change, you can ignore this mail: the address stays as it is.</p>
+<p>The link works once, for one hour. If you did not ask for this change, you can ignore this mail and the email address will remain unchanged.</p>
 ```
 
 ### 6. Reauthentication
