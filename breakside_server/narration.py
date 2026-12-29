@@ -22,10 +22,11 @@ Authorization differs between the two, because only one of them names a game:
     team at all (``require_any_recorder``). Both are strictly narrower than "any
     authenticated user": Supabase self-signup is open, so that was anyone.
 
-Request bodies are also bounded — see the ``Field(max_length=...)`` caps on
-the transcript and list inputs, and the ``Literal`` model allowlists — since
-every one of these fields is forwarded to a metered third-party API on the
-operator's own key.
+Request bodies are also bounded, since every one of these fields is
+forwarded to a metered third-party API on the operator's own key: each field
+of /finalize has a type from narration_limits.py that carries its bound, the
+prompt they add up to has one too (``check_prompt``), and /token takes only
+the closed sets its ``Literal`` fields name.
 """
 from __future__ import annotations
 
@@ -52,6 +53,17 @@ except ImportError:
         get_json_body,
         require_any_recorder,
         require_body_game_recorder,
+    )
+
+try:
+    import narration_limits as limits  # type: ignore
+    from narration_limits import (  # type: ignore
+        Count, EventRef, EventSummary, JerseyNumber, PlayerName, Transcript,
+    )
+except ImportError:
+    from breakside_server import narration_limits as limits  # type: ignore
+    from breakside_server.narration_limits import (  # type: ignore
+        Count, EventRef, EventSummary, JerseyNumber, PlayerName, Transcript,
     )
 
 
@@ -279,37 +291,42 @@ async def _mint_legacy_session_token(api_key: str, req: TokenRequest) -> Dict[st
 # POST /api/narration/finalize
 # =============================================================================
 
+# Every field below that reaches the prompt has a type from
+# narration_limits.py, which carries its bound (the numbers are settings in
+# config.py). Bounds, not truncation: a client that overruns one has a bug we
+# want to see rather than silently trim.
+
 class ProvisionalEventRef(BaseModel):
-    id: str
-    type: str
-    summary: str = ""
+    id: EventRef
+    type: EventRef
+    summary: EventSummary = ""
 
 
 class RosterPlayer(BaseModel):
-    name: str
-    nickname: Optional[str] = None
-    number: Optional[str] = None
+    name: PlayerName
+    nickname: Optional[PlayerName] = None
+    number: Optional[JerseyNumber] = None
 
 
 class GameContext(BaseModel):
     offense: bool = True
-    our_score: int = 0
-    their_score: int = 0
-    point: int = 0
+    our_score: Count = 0
+    their_score: Count = 0
+    point: Count = 0
 
 
 class FinalizeRequest(BaseModel):
+    # Names the game the caller must be allowed to record. The authorization
+    # dependency checks its shape; it is never pasted into the prompt.
     game_id: str
-    # Bounds, not truncation: every one of these is pasted verbatim into a
-    # prompt billed to the operator's Anthropic key, and a client that
-    # overruns a cap has a bug we want to see rather than silently trim.
-    # One possession's narration is a few hundred characters; 8000 is
-    # already ~20x a realistic worst case.
-    transcript: str = Field(max_length=8000)
+    # One possession's narration is a few hundred characters; the default
+    # bound is already ~20x a realistic worst case.
+    transcript: Transcript
     # On-field players for one point — seven a side, plus slack.
-    roster: List[RosterPlayer] = Field(max_length=40)
+    roster: List[RosterPlayer] = Field(max_length=limits.MAX_ROSTER_PLAYERS)
     # Fast-pass events for one possession; a busy point is a handful.
-    provisional_events: List[ProvisionalEventRef] = Field(max_length=100)
+    provisional_events: List[ProvisionalEventRef] = Field(
+        max_length=limits.MAX_PROVISIONAL_EVENTS)
     game_context: GameContext
 
 
@@ -350,6 +367,8 @@ async def finalize_narration(
         }
 
     prompt = _build_finalize_prompt(req)
+    # The fields are bounded one by one; this bounds what they add up to.
+    limits.check_prompt(prompt)
     try:
         operations = await _call_claude_finalize(anthropic_key, prompt)
     except Exception as e:

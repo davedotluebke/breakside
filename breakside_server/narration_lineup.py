@@ -11,8 +11,9 @@ POST /api/narration/lineup
     trim a line.
 
     Requires Coach or Stat Keeper access to the ``game_id`` in the body,
-    and caps the transcript and roster: the request is forwarded to
-    Anthropic on the operator's key.
+    and bounds every field of it and the prompt they add up to
+    (narration_limits.py): the request is forwarded to Anthropic on the
+    operator's key.
 
 This is a SEPARATE layer from the in-point narration pipeline in
 narration.py (token minting + play-by-play finalize). Its sibling is
@@ -58,8 +59,14 @@ except ImportError:
 
 try:
     from narration import parse_body  # type: ignore
+    import narration_limits as limits  # type: ignore
+    from narration_limits import Count, LineupNames, Transcript  # type: ignore
 except ImportError:
     from breakside_server.narration import parse_body  # type: ignore
+    from breakside_server import narration_limits as limits  # type: ignore
+    from breakside_server.narration_limits import (  # type: ignore
+        Count, LineupNames, Transcript,
+    )
 
 try:
     import narration_common as common  # type: ignore
@@ -101,21 +108,23 @@ class LineupRequest(BaseModel):
     # (require_body_game_recorder). It used to be optional and unread, which
     # made the endpoint a free Anthropic proxy for any signed-up account.
     game_id: str
-    # Capped for the same reason as FinalizeRequest.transcript — it is pasted
+    # Bounded for the same reason as FinalizeRequest.transcript — it is pasted
     # into a prompt billed to the operator's key. A called line is one or two
-    # sentences; 8000 is far past any honest client.
-    transcript: str = Field(max_length=8000)
+    # sentences; the default bound is far past any honest client. Every field
+    # below has a type that carries its bound (narration_limits.py).
+    transcript: Transcript
     # FULL active roster — not just on-field players. The whole point of
     # calling a line is naming players coming OFF the bench.
-    roster: List[LineupRosterPlayer] = Field(max_length=40)
-    expected_count: int = 7
+    roster: List[LineupRosterPlayer] = Field(max_length=limits.MAX_ROSTER_PLAYERS)
+    expected_count: Count = 7
     # Who played the last point (or is on the field right now). Basis for
     # substitution phrasing: "X in for Y", "same line", "X is coming off".
-    previous_lineup: List[str] = []
+    # Names from the roster, so no longer than it.
+    previous_lineup: LineupNames = []
     # What's currently checked on the Lines tab — the selection this
     # narration will replace. Usually equals previous_lineup between
     # points (the ending-line reseed), but diverges once the coach taps.
-    current_selection: List[str] = []
+    current_selection: LineupNames = []
 
 
 class LineupFill(BaseModel):
@@ -188,6 +197,8 @@ async def extract_lineup(
         return LineupResponse(players=[], unmatched=[], note="", error="Empty roster")
 
     prompt = _build_lineup_prompt(req)
+    # The fields are bounded one by one; this bounds what they add up to.
+    limits.check_prompt(prompt)
     try:
         result = await _call_claude_lineup(anthropic_key, prompt)
     except Exception as e:  # noqa: BLE001 — degrade to an error payload, never a 500

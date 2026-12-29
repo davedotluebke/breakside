@@ -40,8 +40,12 @@ logger = logging.getLogger(__name__)
 # Dual-import pattern, mirroring narration.py / the rest of the backend.
 try:
     from narration import _last_json_object  # type: ignore
+    from narration_limits import GenderGroup, JerseyNumber, PlayerName  # type: ignore
 except ImportError:
     from breakside_server.narration import _last_json_object  # type: ignore
+    from breakside_server.narration_limits import (  # type: ignore
+        GenderGroup, JerseyNumber, PlayerName,
+    )
 
 
 def _anthropic_key() -> Optional[str]:
@@ -68,12 +72,14 @@ MAX_FILL_COUNT = 30
 
 
 class RosterPlayer(BaseModel):
-    name: str
-    nickname: Optional[str] = None
-    number: Optional[str] = None
+    # Each of these is pasted into the prompt's roster section, so each has a
+    # type that carries a bound (narration_limits.py).
+    name: PlayerName
+    nickname: Optional[PlayerName] = None
+    number: Optional[JerseyNumber] = None
     # "FMP" | "MMP"; anything else (or absent — clients before 2.27 did not
     # send it) is unknown and belongs to neither gender group.
-    gender: Optional[str] = None
+    gender: Optional[GenderGroup] = None
 
 
 def _gender_of(p) -> Optional[str]:

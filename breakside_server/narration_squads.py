@@ -60,8 +60,14 @@ except ImportError:
 
 try:
     from narration import parse_body  # type: ignore
+    import narration_limits as limits  # type: ignore
+    from narration_limits import SquadKey, SquadName, SquadNames, Transcript  # type: ignore
 except ImportError:
     from breakside_server.narration import parse_body  # type: ignore
+    from breakside_server import narration_limits as limits  # type: ignore
+    from breakside_server.narration_limits import (  # type: ignore
+        SquadKey, SquadName, SquadNames, Transcript,
+    )
 
 try:
     import narration_common as common  # type: ignore
@@ -107,14 +113,19 @@ class SquadsRequest(BaseModel):
     # Authorization is against the TEAM (require_body_team_recorder): a new
     # scrimmage has no game yet when its squads are being called.
     teamId: str
-    transcript: str = Field(max_length=8000)
+    # Every field below is pasted into the prompt and has a type that carries
+    # its bound (narration_limits.py).
+    transcript: Transcript
     # The whole team roster (everyone the picker lists), not one squad's.
-    roster: List[SquadsRosterPlayer] = Field(max_length=60)
-    # {"X": "Dark", "Y": "Light"} — what the coach calls the two squads.
-    squad_names: Dict[str, str]
+    roster: List[SquadsRosterPlayer] = Field(max_length=limits.MAX_SQUAD_ROSTER_PLAYERS)
+    # {"X": "Dark", "Y": "Light"} — what the coach calls the two squads. The
+    # prompt repeats each name some twenty times, so the bound is a short one.
+    # No key but the two squads'; a missing name is answered below, in words.
+    squad_names: Dict[SquadKey, SquadName]
     # Who is on each squad now, by roster name — the picker's current state,
     # which the voiced placements are applied to (an unnamed player stays put).
-    current_squads: Dict[str, List[str]] = {}
+    # Names from the roster, so each squad is no longer than it.
+    current_squads: Dict[SquadKey, SquadNames] = {}
 
 
 class SquadPlacement(BaseModel):
@@ -194,6 +205,8 @@ async def extract_squads(
         return SquadsResponse(squads=unchanged, error="Both squad names are required")
 
     prompt = _build_squads_prompt(req)
+    # The fields are bounded one by one; this bounds what they add up to.
+    limits.check_prompt(prompt)
     try:
         result = await _call_claude_squads(anthropic_key, prompt)
     except Exception as e:  # noqa: BLE001 — degrade to an error payload, never a 500

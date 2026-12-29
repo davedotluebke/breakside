@@ -153,6 +153,30 @@ def public_listing_enabled() -> bool:
     """
     return os.getenv("BREAKSIDE_PUBLIC_LISTING", "false").lower() == "true"
 
+
+def _int_setting(name: str, default: int, minimum: int = 0,
+                 maximum: Optional[int] = None) -> int:
+    """A whole-number setting, read from the environment variable ``name``.
+
+    Unset or blank is the default. Anything else has to be a whole number in
+    range: a limit that was mistyped refuses the start instead of quietly
+    becoming some other limit. The message names the variable and the range,
+    and never repeats the value it was given.
+    """
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    wanted = (f"a whole number of at least {minimum}" if maximum is None
+              else f"a whole number from {minimum} to {maximum}")
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise RuntimeError(f"{name} must be {wanted}") from None
+    if value < minimum or (maximum is not None and value > maximum):
+        raise RuntimeError(f"{name} must be {wanted}")
+    return value
+
+
 # =============================================================================
 # AI Narration (speech-to-events)
 # =============================================================================
@@ -163,6 +187,47 @@ def public_listing_enabled() -> bool:
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 NARRATION_SLOW_MODEL = os.getenv("NARRATION_SLOW_MODEL", "claude-sonnet-4-5-20250929")
+
+# -----------------------------------------------------------------------------
+# What one narration request may carry
+# -----------------------------------------------------------------------------
+# Every field of a narration request is pasted into a prompt for a metered
+# model, so every field has a bound, and so has the prompt they add up to. A
+# request over a bound is refused (422 for a field, 413 for the prompt as a
+# whole); nothing is cut to fit, so a client that overruns one shows up as an
+# error instead of as a quietly shortened answer. The request models read
+# these when the server starts (narration_limits.py), so a changed value
+# takes a restart. ARCHITECTURE.md § Narration limits has the table.
+#
+# The words the coach spoke. One possession, or one called line, is a few
+# hundred characters.
+NARRATION_MAX_TRANSCRIPT_CHARS = _int_setting("NARRATION_MAX_TRANSCRIPT_CHARS", 8000, minimum=1)
+# Players in a request: the line on the field or the active roster (events,
+# lineups), and everyone the squad picker lists (squads).
+NARRATION_MAX_ROSTER_PLAYERS = _int_setting("NARRATION_MAX_ROSTER_PLAYERS", 40, minimum=1)
+NARRATION_MAX_SQUAD_ROSTER_PLAYERS = _int_setting(
+    "NARRATION_MAX_SQUAD_ROSTER_PLAYERS", 60, minimum=1)
+# A player's name or nickname, wherever a request names a player: on the
+# roster, in the previous lineup, in the current selection, on a squad.
+NARRATION_MAX_NAME_CHARS = _int_setting("NARRATION_MAX_NAME_CHARS", 80, minimum=1)
+# A jersey number as the roster holds it ("7", "00", "12/21").
+NARRATION_MAX_NUMBER_CHARS = _int_setting("NARRATION_MAX_NUMBER_CHARS", 16, minimum=1)
+# What the coach calls a squad. The picker's own field stops at 20.
+NARRATION_MAX_SQUAD_NAME_CHARS = _int_setting("NARRATION_MAX_SQUAD_NAME_CHARS", 40, minimum=1)
+# Events the live pass already recorded for the possession under review, and
+# what each may say: an id and a type, and a one-line summary.
+NARRATION_MAX_PROVISIONAL_EVENTS = _int_setting("NARRATION_MAX_PROVISIONAL_EVENTS", 100)
+NARRATION_MAX_EVENT_REF_CHARS = _int_setting("NARRATION_MAX_EVENT_REF_CHARS", 64, minimum=1)
+NARRATION_MAX_EVENT_SUMMARY_CHARS = _int_setting(
+    "NARRATION_MAX_EVENT_SUMMARY_CHARS", 300, minimum=1)
+# The whole prompt, in bytes of UTF-8, counted after it is built and before
+# it is sent. Bytes and not characters: what a model charges for follows the
+# bytes of a text more closely than its characters. The fixed instructions
+# are about 10,000 bytes of it and a real request adds a few hundred, so this
+# leaves room for the longest transcript on top of a full roster; fields that
+# are each inside their own bound can still add up to more, and that request
+# is refused too.
+NARRATION_MAX_PROMPT_BYTES = _int_setting("NARRATION_MAX_PROMPT_BYTES", 32768, minimum=1)
 
 # =============================================================================
 # Team mailing lists (Comms Phase 0 — see TODO.Comms.md)
