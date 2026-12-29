@@ -1,6 +1,6 @@
 # Sign-in mail templates
 
-Status: written 2026-12-28 with the frontend that handles these links (`landing/confirm.html`). Checked against Supabase's documentation and the source of its Auth server as they stood that day. Whether your project uses them is a setting in your Supabase project, not something this repository can tell.
+Status: written 2026-12-28 with the frontend that handles these links (`landing/confirm.html`), which shipped in 2.34.0 on 2026-12-29. Checked against Supabase's documentation and the source of its Auth server as they stood on 2026-12-28. Last verified 2026-12-29: a reset mail from the template below arrived with its link as written here, in the link and in the line under it, and a reset link was finished end to end on the confirm page. A confirmation mail for a new account has not been tried end to end. Whether your project uses them is a setting in your Supabase project, not something this repository can tell.
 
 Breakside signs people in through Supabase Auth, and Supabase sends the mails: the one that confirms a new account's address, the one that resets a password, and four more. Out of the box they carry Supabase's wording and a link to the Supabase project's own address, which then redirects to your site. This page has a subject and a body for each of the six, in Breakside's wording, with a link that points straight at your own site.
 

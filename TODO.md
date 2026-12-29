@@ -276,6 +276,29 @@ Design and test recipe: docs/dev-notes/password-change.md.
       by email? Needs a reauthentication story first, since there is no
       current password to check.
 
+### ✉️ Sign-in mail links (shipped in 2.34.0, 2026-12-29)
+
+Design: ARCHITECTURE.md § Sign-in mail links. The mails themselves:
+docs/sign-in-mail-templates.md.
+
+- [x] A link in a confirmation or reset mail opens a page on the site itself
+      (`/landing/confirm.html`) and is finished there on the press of a
+      button. The older kind of link still works. A real reset link was
+      finished end to end on staging on 2026-12-29.
+- [ ] Still to try with a real mail: confirming a new account (asked for
+      from the landing page, from the app, and from an invite's join page),
+      and a link opened from a phone's mail app, which shows it in a browser
+      of its own.
+- [ ] The confirm page reads any refusal from the sign-in service, other
+      than "too many requests", as a link that is used up. A copy of the
+      site with a wrong API key would say "This link can't be used any more"
+      about a link that is still good.
+- [ ] `landing/join.css` uses nine CSS variables that the join page never
+      defines (`--bg-card`, `--bg-dark`, `--bg-hover`, three `--accent-*`
+      and three `--text-*`; the last three exist only in the app's
+      `css/tokens.css`, which that page does not load). Seen while building
+      this, not changed by it.
+
 ### Replay viewer — follow-ups (docs/replay-viewer-plan.md; steps 1–8 + share viewer shipped 2026-09-05)
 
 Deliberately left out of editing v1 / the share-viewer port:
