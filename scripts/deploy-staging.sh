@@ -1,7 +1,8 @@
 #!/bin/bash
 # Deploy current working directory to the staging S3 bucket.
-# Shares the production exclude list (scripts/deploy-excludes.txt) and the
-# deploy-time version stamping scheme (increment-version.py stamp).
+# Shares the production exclude list (scripts/deploy-excludes.txt), the list
+# of files sent with "Cache-Control: no-cache" (scripts/deploy-revalidate.txt)
+# and the deploy-time version stamping scheme (increment-version.py stamp).
 # Includes service worker and version.json with no-cache headers.
 #
 # Usage: ./scripts/deploy-staging.sh ["optional label"]
@@ -56,6 +57,14 @@ STAGED_SW=$(mktemp)
     --out-version "$STAGED_VERSION" \
     --out-sw "$STAGED_SW")
 
+# Both shared lists are looked for before anything is uploaded, and a
+# missing one stops the deploy here, by name. A loop that cannot open its
+# file reads nothing and the script goes on, and there must be no sync
+# without the exclude list: it would publish the whole working directory.
+for list in deploy-excludes.txt deploy-revalidate.txt; do
+  [[ -f "$DIR/scripts/$list" ]] || { echo "ERROR: scripts/$list is missing; nothing was deployed" >&2; exit 1; }
+done
+
 # Build --exclude args from the shared exclude list
 EXCLUDES=()
 while IFS= read -r pattern; do
@@ -63,7 +72,34 @@ while IFS= read -r pattern; do
   EXCLUDES+=(--exclude "$pattern")
 done < "$DIR/scripts/deploy-excludes.txt"
 
+# Build --include args from the shared list of files a browser must ask
+# about before it uses its copy
+REVALIDATE=()
+while IFS= read -r pattern; do
+  [[ -z "$pattern" || "$pattern" == \#* ]] && continue
+  REVALIDATE+=(--include "$pattern")
+done < "$DIR/scripts/deploy-revalidate.txt"
+
 aws s3 sync "$DIR" "s3://$BUCKET/" "${EXCLUDES[@]}" --delete
+
+# Send the files of scripts/deploy-revalidate.txt again (every page, script
+# and stylesheet), with a header that makes a browser ask the server before
+# it uses the copy it holds. Told nothing, a browser keeps a file by its own
+# rule of thumb, for hours or days, and shows the old one after a deploy.
+# sync cannot do this: it puts one set of headers on whatever it uploads,
+# and it skips a file it takes to be unchanged, which would then stay
+# without. The filters are read in order and the last match wins:
+# everything out, the listed files back in, then the shared exclude list,
+# so nothing is sent that the sync above does not deploy. This must come
+# after the sync, which replaces a file together with its headers. A
+# failure here does not fail the deploy: the files are up already, without
+# the header.
+if [[ ${#REVALIDATE[@]} -gt 0 ]]; then
+  aws s3 cp "$DIR" "s3://$BUCKET/" --recursive \
+    --exclude "*" "${REVALIDATE[@]}" "${EXCLUDES[@]}" \
+    --cache-control "no-cache" \
+    || echo "WARNING: could not set Cache-Control on the pages, scripts and stylesheets; they are deployed without it" >&2
+fi
 
 # Upload stamped version.json with no-cache headers
 aws s3 cp "$STAGED_VERSION" "s3://$BUCKET/version.json" \
