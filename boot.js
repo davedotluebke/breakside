@@ -10,7 +10,8 @@
  * under /view/ or /join/ and never load.
  *
  * In order:
- *   1. The address: bounce the short links /join/<code> and /view/<hash> to
+ *   1. The address: send a link from a sign-in mail on to the page that
+ *      finishes it, bounce the short links /join/<code> and /view/<hash> to
  *      where they live, and any other path that is not the app's own to /.
  *   2. Staging: note it (window._isStaging, and the class "staging" on
  *      <html>) for the steps below, the stylesheets and the modules.
@@ -33,10 +34,45 @@
 
     // ── 1. The address ──────────────────────────────────────────────────
 
+    // A link from a sign-in mail (…#token_hash=<hash>&type=<kind>) comes
+    // back to the page that asked for the mail, and for the app that is
+    // this one. It is finished on a page of its own, which uses the link up
+    // only when its reader presses a button (landing/confirm.js says why).
+    // So send it on: the address it came to as ?next=, the fragment as it
+    // is. Nothing of the app looks at the token.
+    // utils/appAddress.js has the same rule for the module graph, and
+    // landing/mailLink.js for the landing pages; tests/unit/mailLink.test.mjs
+    // runs the three over one list of addresses.
+    var MAIL_LINK_PAGE = '/landing/confirm.html';
+    function carriesMailLink() {
+        return /(?:^#|&)token_hash=/.test(location.hash);
+    }
+    function sendMailLinkOn() {
+        location.replace(MAIL_LINK_PAGE + '?next=' + encodeURIComponent(location.pathname + location.search) + location.hash);
+    }
+    var c = false;
+    if (location.pathname === MAIL_LINK_PAGE) {
+        // This page, answering in place of that one (the static origin does
+        // that for a file it does not have). Sending the link on would only
+        // come back here, without end; so go to the root with nothing, and
+        // the link is left unused for another try.
+        c = true;
+        location.replace('/');
+    } else if (carriesMailLink()) {
+        c = true;
+        sendMailLinkOn();
+    }
+    // A link pasted into the address bar of a tab that already shows this
+    // page changes only the fragment: the browser loads nothing, and this
+    // script does not run again. That is an arrival too.
+    window.addEventListener('hashchange', function () {
+        if (location.pathname !== MAIL_LINK_PAGE && carriesMailLink()) sendMailLinkOn();
+    });
+
     // Invite short links (/join/<code>): S3/CloudFront has no route for
     // them, so its 404 fallback serves index.html, the app, instead of the
     // join page. Bounce to the canonical join page before booting.
-    var m = location.pathname.match(/^\/join\/([A-Za-z0-9]+)\/?$/);
+    var m = c ? null : location.pathname.match(/^\/join\/([A-Za-z0-9]+)\/?$/);
     if (m) location.replace('/landing/join.html?code=' + m[1]);
 
     // Game share links (/view/<hash>) land here the same way. The app itself
@@ -47,7 +83,7 @@
     // 2026-09-02). Boot from the root instead, carrying the hash as ?share=
     // and keeping any other query (a dev ?api= override) intact.
     // Until 2026-09 this bounced to a separate /viewer/ app.
-    var v = location.pathname.match(/^\/view\/([A-Za-z0-9]+)\/?$/);
+    var v = c ? null : location.pathname.match(/^\/view\/([A-Za-z0-9]+)\/?$/);
     if (v) {
         // On www/staging a CloudFront Function answers this redirect at the
         // edge (scripts/cloudfront-short-links-function.js), so this branch
@@ -69,7 +105,7 @@
     // is the quick half. utils/appAddress.js, the first module main.js
     // loads, is the half that holds if this file never arrived: it refuses
     // to let any module after it run at another path.
-    if (!m && !v && location.pathname !== '/' && location.pathname !== '/index.html') {
+    if (!c && !m && !v && location.pathname !== '/' && location.pathname !== '/index.html') {
         location.replace('/' + location.search + location.hash);
     }
 

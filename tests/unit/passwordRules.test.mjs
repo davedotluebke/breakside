@@ -4,7 +4,7 @@
  * even have a password", and the Supabase error → sentence mapping.
  *
  * Also holds every copy of the minimum length to the module's: the password
- * inputs in the three pages, and the constant the landing pages' classic
+ * inputs in the four pages, and the constant the landing pages' classic
  * scripts use (they cannot import a module).
  *
  * Run: node --test 'tests/unit/*.test.mjs'
@@ -91,6 +91,7 @@ const NEW_PASSWORD_INPUTS = {
     'index.html': ['signupPassword'],
     'landing/index.html': ['signupPassword', 'newPassword', 'changeNewPassword'],
     'landing/join.html': ['signupPassword'],
+    'landing/confirm.html': ['newPassword'],
 };
 
 test('the password inputs in the pages carry the same minimum', () => {
@@ -120,7 +121,7 @@ test('the landing pages\' copy of the minimum is the same number', () => {
 test('no form script compares a password length with a number of its own', () => {
     // Every check goes through the constant, so a change of the minimum is
     // one edit per copy and this file notices a copy that was missed.
-    for (const path of ['auth/loginScreen.js', 'landing/landing.js', 'landing/join.js', 'teams/accountPassword.js']) {
+    for (const path of ['auth/loginScreen.js', 'landing/landing.js', 'landing/join.js', 'landing/confirm.js', 'teams/accountPassword.js']) {
         const literal = read(path).match(/\b(?:\w*password\w*|next)\.length\s*<\s*\d+/gi) || [];
         assert.deepEqual(literal, [], `${path} compares a password's length with a literal: ${literal.join(', ')}`);
         if (path !== 'teams/accountPassword.js') {

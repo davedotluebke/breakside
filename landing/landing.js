@@ -15,6 +15,17 @@ if (window.location.hash === '#from-app') {
 }
 
 // =============================================================================
+// A link from a sign-in mail
+// =============================================================================
+
+// A link from a sign-in mail (…#token_hash=…&type=…) that came back to this
+// page is finished on the confirm page, and mailLink.js, the first script of
+// this page, has already asked the browser to go there. In the moment before
+// it does, nothing below may take the address for a link of the older kind
+// (a reset link of either kind says type=recovery) or start anything.
+const leavingForMailLink = !!(window.BREAKSIDE_MAIL_LINK && window.BREAKSIDE_MAIL_LINK.leaving);
+
+// =============================================================================
 // Supabase Configuration
 // =============================================================================
 
@@ -636,12 +647,15 @@ document.getElementById('changePasswordForgotBtn')?.addEventListener('click', as
 // Set New Password (the emailed reset link lands here)
 // =============================================================================
 
-// A reset link arrives as /landing/?reset=true#access_token=…&type=recovery.
+// A reset link of the older kind (one that goes through the sign-in service
+// first) arrives as /landing/?reset=true#access_token=…&type=recovery.
 // supabase-js turns the hash into a recovery session when the client is
 // created and later fires PASSWORD_RECOVERY; the hash check is the belt to
 // that event's braces. An expired link arrives with an error_description
-// instead of a token.
-const arrivedFromResetLink = /[#&]type=recovery(?:&|$)/.test(window.location.hash);
+// instead of a token. A link that points straight at this site
+// (#token_hash=…&type=recovery) is not one of these: it is on its way to the
+// confirm page, which has a form of its own.
+const arrivedFromResetLink = !leavingForMailLink && /[#&]type=recovery(?:&|$)/.test(window.location.hash);
 const callbackErrorDescription = new URLSearchParams(window.location.hash.slice(1)).get('error_description');
 let pendingCallbackMessage = callbackErrorDescription;
 
@@ -807,6 +821,9 @@ function updateUIForUser(user) {
 // =============================================================================
 
 async function initializeAuth() {
+    // On its way to the confirm page: nothing to set up here.
+    if (leavingForMailLink) return;
+
     try {
         // Get current session. A reset link's hash has already become a
         // recovery session by now (supabase-js does that on client creation).

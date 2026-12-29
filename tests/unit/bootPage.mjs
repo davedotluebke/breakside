@@ -73,6 +73,8 @@ export function runBoot({
         observers: [],
         /** Listeners the script put on the document, by event name. */
         listeners: {},
+        /** Listeners the script put on the window, by event name. */
+        windowListeners: {},
         window: null,
         document: null,
     };
@@ -112,6 +114,9 @@ export function runBoot({
             replace: to => { page.replacedWith = to; },
         },
         URLSearchParams,
+        addEventListener: (type, listener) => {
+            (page.windowListeners[type] = page.windowListeners[type] || []).push(listener);
+        },
     };
     Object.defineProperty(window, 'localStorage', {
         get() {

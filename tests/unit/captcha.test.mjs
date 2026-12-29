@@ -1665,7 +1665,7 @@ test('with a site key set, the privacy page says who runs the check', () => {
 });
 
 test('the landing pages load the check before the scripts that use it', () => {
-    for (const [page, user] of [['landing/index.html', 'landing.js'], ['landing/join.html', 'join.js']]) {
+    for (const [page, user] of [['landing/index.html', 'landing.js'], ['landing/join.html', 'join.js'], ['landing/confirm.html', 'confirm.js']]) {
         const scripts = [...read(page).matchAll(/<script src="([^"]+)"><\/script>/g)].map(m => m[1].replace(/^\/landing\//, ''));
         const at = (file) => scripts.indexOf(file);
         assert.notEqual(at('captcha.js'), -1, `${page} does not load captcha.js`);

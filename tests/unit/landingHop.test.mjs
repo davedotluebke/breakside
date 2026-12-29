@@ -126,8 +126,18 @@ test('taking the mark off keeps the path and the query', () => {
  * page's address. None of them is the app leaving for that page.
  */
 const ADDRESS_SPELLED_ELSEWHERE = {
-    // /join/<code> is sent on to the join page, which is another page.
-    'boot.js': ["location.replace('/landing/join.html?code=' + m[1])"],
+    // /join/<code> is sent on to the join page, which is another page. A
+    // link from a sign-in mail is sent on to the page that finishes it,
+    // another page again (that hop is held by tests/unit/mailLink.test.mjs).
+    'boot.js': ["location.replace('/landing/join.html?code=' + m[1])", "var MAIL_LINK_PAGE = '/landing/confirm.html';"],
+    // The same page, for the module graph.
+    'utils/appAddress.js': ["export const MAIL_LINK_PAGE = '/landing/confirm.html';"],
+    // And for the landing pages; with it, the pages a finished link may lead
+    // on to. Whoever is sent to one of those has just signed in.
+    'landing/mailLink.js': [
+        "var MAIL_LINK_PAGE = '/landing/confirm.html';",
+        "var OWN_PAGES = ['/', '/index.html', '/landing/', '/landing/index.html', '/landing/join.html'];",
+    ],
     // Where a password-reset link comes back to: the sign-in service is told
     // it, and nobody is sent there by this line.
     'landing/landing.js': ["redirectTo: window.location.origin + '/landing/?reset=true'"],
