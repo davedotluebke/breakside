@@ -577,7 +577,8 @@
                         player's own contact and list address have no row on the coaches'
                         screen once the player is off the roster, so the app gives a coach no
                         way to change, pause or remove them: they stay, with any email address
-                        entered for the player, until the player or the team is erased.
+                        entered for the player, until the team is erased, or the player is
+                        erased by someone who coaches this team.
                     </p>
                 </div>
             </article>
@@ -599,7 +600,9 @@
                             The team's coaches are usually told by email, in a notice that gives
                             the sender's name and address, the subject and the opening of the
                             message (about 300 characters). A held message is removed once it is
-                            14 days old, the next time a coach opens the team's email lists.
+                            14 days old, at the first of these to come: a coach opens the team's
+                            email lists, another message is held for the team, one of the
+                            team's players is erased, or the server is restarted.
                         </li>
                         <li>
                             <strong>The activity log.</strong> For each of the team's list
@@ -667,9 +670,24 @@
                         player. It removes the log lines for mail sent to the player's list
                         address and for mail from, or failures at, the player's or that parent's
                         email addresses, removes a held message to that list address or from
-                        those email addresses, and takes those email addresses out of the
-                        delivery records. It goes by the addresses as they stand when the player
-                        is erased.
+                        those email addresses, and takes those email addresses, and the
+                        player's list address, out of the delivery records (the record of a
+                        message that went to that list address and no other list is deleted
+                        whole). It goes by the addresses as they stand when the player is
+                        erased.
+                    </p>
+                    <p>
+                        It also looks through what people typed: in the activity log, the
+                        subject of each line and the name its sender wrote under; and for each
+                        contact who stays, the contact's name, its note, and the subject kept
+                        with a mark for mail that failed. Where one of these spells out the
+                        player's name or nickname, and that is two words or more, it is
+                        replaced with <strong>Removed Player</strong>.
+                    </p>
+                    <p>
+                        All of this is done in the lists of the teams that the person erasing
+                        the player coaches. What another team's lists hold about the player
+                        stays as it is: see <a href="#deletion">Deleting things</a>.
                     </p>
                     <p>
                         So some traces of an erased player can stay behind, among them:
@@ -683,10 +701,25 @@
                         </li>
                         <li>
                             the player's list address, which is made from the player's name, in
-                            the delivery record of a message that was sent to it and also
-                            reached somebody else, a coach for instance, until that record is
-                            deleted, and in the log line of another player whose list address
-                            got the same message, until that player or the team is erased;
+                            the log line of another player whose list address got the same
+                            message, until that player or the team is erased;
+                        </li>
+                        <li>
+                            the player named in fewer words, or another way, in one of those
+                            typed lines. A name or nickname that is a single word is left as it
+                            is, because one word can be an ordinary word or somebody else's
+                            name; Breakside counts the lines that hold one and tells you. A
+                            first name on its own, or another spelling, is not found at all. A
+                            coach can change a contact's name and note in Email Lists. A subject
+                            in the activity log cannot be changed, and stays until the team is
+                            erased;
+                        </li>
+                        <li>
+                            a message that is being held. Its text is not searched. One that was
+                            sent to the player's list address, or came from the player's or that
+                            parent's email addresses, is removed (above); any other stays until
+                            a coach deals with it or it is 14 days old, and Breakside tells you
+                            how many there are;
                         </li>
                         <li>
                             mail that arrives afterwards. A message sent to the erased player's
@@ -791,14 +824,22 @@
                         <li>
                             <strong>Mail sent to a team's email lists.</strong> The received copy
                             of each message is deleted after 30 days. A message held for a coach to
-                            look at is removed once it is 14 days old, the next time a coach opens
-                            the team's email lists. The record of where each relayed message was
+                            look at is removed once it is 14 days old, at the first of these to
+                            come: a coach opens the team's email lists, another message is held
+                            for the team, one of the team's players is erased, or the server is
+                            restarted. The record of where each relayed message was
                             delivered is deleted once it is three to four months old, the next
                             time a message goes out through the team's lists. The team's activity
                             log is kept until the team is erased. What each of these holds, what
                             is kept about an address that mail could not be delivered to, and
                             what an erasure reaches, is under
                             <a href="#mail">Team email lists</a>.
+                        </li>
+                        <li>
+                            <strong>What is remembered of a deletion.</strong> A note of each
+                            erased player and team, which holds no name, is kept and does not
+                            expire. A mark for a deleted account stops counting after eight days.
+                            Both are described under <a href="#deletion">Deleting things</a>.
                         </li>
                         <li>
                             <strong>What goes by itself:</strong> a share link stops working on the
@@ -838,7 +879,7 @@
                     <p>
                         Where the team uses email lists, erasing the player also deletes the
                         player's contact and list address. Some of the team's mail records can
-                        still spell that address afterwards; which ones is under
+                        still name the player afterwards; which ones is under
                         <a href="#mail">Team email lists</a>.
                     </p>
                 </div>
@@ -877,7 +918,9 @@
                         <strong>only</strong> coach of a team that other people are still on,
                         Breakside won't delete your account until you hand coaching to someone
                         else &mdash; it tells you which teams those are. A team where you are the
-                        only member is erased along with the account, once you confirm.
+                        only member is erased along with the account, once you confirm, and so
+                        are its players who are on no other team's roster. Player records that
+                        you created and that are on no team's roster by then are erased as well.
                     </p>
                     <p>
                         Where a team that carries on uses email lists, deleting your account does
@@ -892,6 +935,32 @@
                         the team's contacts, if a coach entered it there, for as long as that
                         entry is kept. List mail can keep reaching you through such an entry.
                         See <a href="#mail">Team email lists</a>.
+                    </p>
+                </div>
+            </article>
+
+            <article class="docs-entry no-clip">
+                <div>
+                    <h3>A player on more than one team</h3>
+                    <p>
+                        An erasure rewrites the records of the teams that the person asking for
+                        it coaches, and no other team's.
+                    </p>
+                    <p>
+                        A player who is on the roster of more than one team can be erased only
+                        by someone who coaches every one of those teams. Anyone else is refused,
+                        and nothing is changed. Taking the player off your own roster still
+                        works.
+                    </p>
+                    <p>
+                        A team can also name a player who is not on its roster: in a game the
+                        player took part in, on the roster for a tournament, or on its email
+                        lists. Where you do not coach that team, those records are its own and
+                        stay as they are, whether you erase the player or the player is erased
+                        along with a team; Breakside tells you before you confirm if there are
+                        any. When you delete your account, the same goes for every team that
+                        carries on, one you coached included. To have a name taken out of such
+                        records, <a href="#contact">write to us</a>.
                     </p>
                 </div>
             </article>
@@ -915,6 +984,28 @@
                         <strong>30 days</strong> &mdash; the copy is kept that long only so a mistaken
                         erasure can be reversed by the maintainer if you ask promptly, and after that
                         no copy exists anywhere Breakside can reach.
+                    </p>
+                    <p>
+                        One thing is kept on purpose. A phone that has not synced since an
+                        erasure still holds the old roster and games, and would send them back.
+                        So that the server can keep an erased player out of what such a phone
+                        sends, it keeps a note of each erasure: a one-way fingerprint (a salted
+                        hash) of the player's internal ID and of the names the player went by
+                        in each team the erasure reached, fingerprints of those teams, the
+                        stand-in ID that took the player's place, when it was done, and which
+                        account asked for it. For an erased team the note holds a fingerprint
+                        of the team's ID, when it was done, and which account asked. The note
+                        holds no name and cannot be read as a list of people, though someone
+                        who had the file and already had a name in mind could test whether
+                        that name is in it. It does not expire. The account that asked is
+                        taken out of it when that account is deleted.
+                    </p>
+                    <p>
+                        Deleting an account leaves a mark as well: a one-way fingerprint of the
+                        account's ID, and nothing else about the account, so that a sign-in
+                        still open on some phone or computer is refused. The mark stops
+                        counting after eight days and is dropped the next time an account is
+                        deleted.
                     </p>
                 </div>
             </article>
