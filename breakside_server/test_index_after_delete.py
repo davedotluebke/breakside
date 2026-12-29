@@ -10,6 +10,9 @@ stored files say, and a row must not outlive the thing it points to:
   it and its roster is no longer on the server;
 - those two lists name only games that are stored, whatever the index says.
 
+``test_membership_index_after_delete.py`` is the same for the index of
+memberships.
+
 Run: pytest breakside_server/test_index_after_delete.py
 """
 import json

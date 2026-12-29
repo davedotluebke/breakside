@@ -1531,6 +1531,23 @@ Cross-entity index for efficient queries:
 - Takes ~1 second for hundreds of games
 - Triggered via `POST /api/index/rebuild` or automatically if missing
 
+**The index follows the files:**
+- A game's sync puts it on the lists. Deleting the game takes it off all
+  three, and its roster with it; erasing a team takes the team and its games
+  off.
+- The two lists the API makes from the index (`GET /api/teams/{id}/games`,
+  `GET /api/players/{id}/games`) name only games that are stored, whatever
+  the index says.
+
+Memberships, invites and share links each have a look-up file of their own
+(`_index.json` in their folder, `storage/json_index.py`). The memberships' one
+files every membership twice, under its team and under its user, and every
+look-up goes from an entry to the membership's file. An entry with no file
+behind it is therefore nobody's membership: no role, no place among the
+team's members. Erasing a team, deleting one and deleting an account each end
+by taking out whatever is still filed under that team's or that account's ID,
+so the index does not name it afterwards.
+
 ### Roster Snapshots
 
 Games capture player state at game time for historical accuracy:
