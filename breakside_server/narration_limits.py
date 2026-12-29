@@ -11,18 +11,31 @@ environment override:
   - the SIZE of one request: a type for every field a request model pastes
     into a prompt (a name, a jersey number, a squad name, the transcript, a
     count), each with its own bound, and ``check_prompt`` for the prompt
-    they add up to.
+    they add up to;
+  - the NUMBER of requests that reach a provider: a ``Budget`` counts them
+    per user and minute, per user and day, and for all users together per
+    day, and a route asks it (``spend``) before it sends anything.
 
 A request over a bound is refused, never cut to fit: a client that overruns
 one has a bug worth seeing, and a shortened roster or transcript would be
-answered as if it were the whole one.
+answered as if it were the whole one. A request past a budget is refused
+with a fixed sentence and a Retry-After, and nothing is sent.
+
+This module is narration's own. It shares no state and no code with any
+other rate limit of the API.
 """
 from __future__ import annotations
 
-from typing import Annotated, List, Literal
+import logging
+import math
+import threading
+import time
+from typing import Annotated, Dict, List, Literal, NamedTuple, Optional, Set
 
 from fastapi import HTTPException
 from pydantic import Field, StringConstraints
+
+logger = logging.getLogger(__name__)
 
 # Dual-import pattern, mirroring the rest of the backend. One module object
 # either way: the tests patch settings on it.
@@ -93,3 +106,213 @@ def check_prompt(prompt: str) -> None:
     """
     if len(prompt.encode("utf-8")) > config.NARRATION_MAX_PROMPT_BYTES:
         raise HTTPException(status_code=413, detail=PROMPT_TOO_LARGE)
+
+
+# =============================================================================
+# How many requests reach a provider
+# =============================================================================
+#
+# A Budget counts what a route is about to send to its provider, three ways:
+# per user and minute, per user and day, and for all users together per day.
+# The last is the ceiling, and it fails closed: once it is reached the route
+# answers with a refusal and sends nothing, whoever asks.
+#
+# The counts are kept in memory and nowhere else. The API runs as one
+# process, so one set of counts is the whole truth; a restart forgets them,
+# which can only make the server more generous, and only for the minute and
+# the day in progress. (Run more than one worker and each keeps its own
+# counts: every limit is then multiplied by the number of workers.)
+#
+# Windows are cut from the clock: a minute is a clock minute and a day is a
+# UTC day, and a new one starts from nothing. That keeps one number per user
+# counted in the window in progress and nothing older, and it makes "when
+# does it work again" a plain answer (the Retry-After header). It also means
+# that the end of one window and the start of the next are counted apart: a
+# stretch that straddles the boundary can hold up to twice a limit.
+#
+# What is counted is a request about to be sent, whatever the provider then
+# answers: a call that fails at the provider is not given back. A request
+# that is refused is not counted.
+
+MINUTE = 60
+DAY = 24 * 60 * 60
+
+# Fixed text for the refusals. The app shows the token route's answer to the
+# coach as it comes, so these are sentences a coach can act on.
+TOO_FAST = "Too many narrations in a short time. Wait a minute and try again."
+DAY_REACHED = "This account has reached its narration limit for today."
+CLOSED_FOR_THE_DAY = (
+    "Narration is off for the rest of the day: its daily limit for all users has been reached."
+)
+
+
+def _now() -> float:
+    """The clock the windows are cut from. Its own name so a test can set
+    the time."""
+    return time.time()
+
+
+class Refusal(NamedTuple):
+    limit: str        # "all-day" | "user-day" | "user-minute"
+    detail: str       # the fixed sentence for the caller
+    retry_after: int  # seconds until that count starts again
+
+
+class _Window:
+    """Counts per key within the window of ``seconds`` that the clock is in.
+    A new window starts from nothing."""
+
+    def __init__(self, seconds: int):
+        self.seconds = seconds
+        self._index: Optional[int] = None
+        self._counts: Dict[str, int] = {}
+        self._noted: Set[str] = set()
+
+    def _roll(self, now: float) -> None:
+        index = int(now // self.seconds)
+        if index != self._index:
+            self._index = index
+            self._counts = {}
+            self._noted = set()
+
+    def count(self, key: str, now: float) -> int:
+        self._roll(now)
+        return self._counts.get(key, 0)
+
+    def add(self, key: str, now: float) -> int:
+        self._roll(now)
+        self._counts[key] = self._counts.get(key, 0) + 1
+        return self._counts[key]
+
+    def seconds_left(self, now: float) -> int:
+        return max(1, math.ceil(self.seconds - now % self.seconds))
+
+    def first_time(self, key: str, now: float) -> bool:
+        """True once per key and window: for saying a thing in the log once
+        and not on every refused request."""
+        self._roll(now)
+        if key in self._noted:
+            return False
+        self._noted.add(key)
+        return True
+
+
+class Budget:
+    """Requests of one kind, counted on their way to a provider.
+
+    The three limits are named, not given: each is the name of a setting in
+    config.py, read on every request, so a test (or a future reload) changes
+    a limit by changing the setting.
+    """
+
+    # The one key the ceiling is counted under.
+    _ALL = "all users"
+
+    def __init__(self, what: str, per_user_per_minute: str, per_user_per_day: str, per_day: str):
+        self.what = what
+        self._settings = (per_user_per_minute, per_user_per_day, per_day)
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self) -> None:
+        """Forget every count, as a restart does."""
+        with self._lock:
+            self._user_minute = _Window(MINUTE)
+            self._user_day = _Window(DAY)
+            self._all_day = _Window(DAY)
+
+    def _refusal(self, user_id: str, now: float) -> Optional[Refusal]:
+        """Why a request by this user is refused right now, or None. The most
+        lasting reason is the one given: closed for everyone, then this
+        account's day, then its minute."""
+        per_minute, per_user_day, per_day = (getattr(config, name) for name in self._settings)
+        if self._all_day.count(self._ALL, now) >= per_day:
+            if self._all_day.first_time("closed", now):
+                logger.warning(
+                    "narration: %s reached the daily limit for all users (%d); "
+                    "refusing until the next UTC day", self.what, per_day)
+            return Refusal("all-day", CLOSED_FOR_THE_DAY, self._all_day.seconds_left(now))
+        if self._user_day.count(user_id, now) >= per_user_day:
+            if self._user_day.first_time(user_id, now):
+                logger.warning("narration: %s refused for user %s: daily limit (%d) reached",
+                               self.what, user_id, per_user_day)
+            return Refusal("user-day", DAY_REACHED, self._user_day.seconds_left(now))
+        if self._user_minute.count(user_id, now) >= per_minute:
+            if self._user_minute.first_time(user_id, now):
+                logger.info("narration: %s refused for user %s: per-minute limit (%d) reached",
+                            self.what, user_id, per_minute)
+            return Refusal("user-minute", TOO_FAST, self._user_minute.seconds_left(now))
+        return None
+
+    def refusal(self, user_id: str) -> Optional[Refusal]:
+        """Whether a request by this user would be refused right now. Counts
+        nothing."""
+        now = _now()
+        with self._lock:
+            return self._refusal(user_id, now)
+
+    def take(self, user_id: str) -> Optional[Refusal]:
+        """Count one request by this user, on all three counts, or count
+        nothing and say why it is refused."""
+        now = _now()
+        with self._lock:
+            refusal = self._refusal(user_id, now)
+            if refusal is not None:
+                return refusal
+            self._user_minute.add(user_id, now)
+            self._user_day.add(user_id, now)
+            total = self._all_day.add(self._ALL, now)
+        per_day = getattr(config, self._settings[2])
+        if total == (per_day * 4) // 5:
+            # Once a day at most, and before anybody is refused: the figure
+            # to look at when deciding whether the limit still fits real use.
+            logger.warning("narration: %s today: %d of the %d allowed for all users",
+                           self.what, total, per_day)
+        return None
+
+
+def _user_id(user: Optional[dict]) -> str:
+    return str((user or {}).get("id") or "")
+
+
+def _too_many(refusal: Refusal) -> HTTPException:
+    return HTTPException(status_code=429, detail=refusal.detail,
+                         headers={"Retry-After": str(refusal.retry_after)})
+
+
+def spend(budget: Budget, user: Optional[dict]) -> None:
+    """Count one request that ``user`` is about to send to a provider, or
+    refuse it. Call it last, when nothing else can stop the request.
+
+    Raises:
+        HTTPException 429: a limit of ``budget`` is reached; nothing was counted
+    """
+    refusal = budget.take(_user_id(user))
+    if refusal is not None:
+        raise _too_many(refusal)
+
+
+def require_room(budget: Budget, user: Optional[dict]) -> None:
+    """Refuse when a request of this kind by ``user`` would be refused right
+    now, without counting one.
+
+    Raises:
+        HTTPException 429: a limit of ``budget`` is reached
+    """
+    refusal = budget.refusal(_user_id(user))
+    if refusal is not None:
+        raise _too_many(refusal)
+
+
+# Model calls: POST /api/narration/finalize, /lineup and /squads share it.
+model_calls = Budget(
+    "model calls",
+    "NARRATION_MODEL_CALLS_PER_USER_PER_MINUTE",
+    "NARRATION_MODEL_CALLS_PER_USER_PER_DAY",
+    "NARRATION_MODEL_CALLS_PER_DAY",
+)
+
+
+def reset() -> None:
+    """Forget every count of every budget (the test suite, between tests)."""
+    model_calls.reset()

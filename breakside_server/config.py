@@ -229,6 +229,33 @@ NARRATION_MAX_EVENT_SUMMARY_CHARS = _int_setting(
 # is refused too.
 NARRATION_MAX_PROMPT_BYTES = _int_setting("NARRATION_MAX_PROMPT_BYTES", 32768, minimum=1)
 
+# -----------------------------------------------------------------------------
+# How many narration requests reach a provider
+# -----------------------------------------------------------------------------
+# Counted in memory by narration_limits.py, which reads these on every
+# request. Past a limit the route answers 429 with a fixed sentence and sends
+# nothing to the provider. A day is a UTC day and a minute a clock minute.
+#
+# How the defaults were sized: the app makes one speech-token request and at
+# most one model call per recording. A coach who narrates every line (two
+# recordings a point, allowing a second try) and every point (four more a
+# point, one for each stretch of play) makes six of each a point; a hundred
+# points, four long games, is a full tournament day: about 600 model calls
+# and 600 speech tokens for that coach, and twice that for a team with two
+# such coaches. The busiest minute a person can manage is some ten
+# recordings.
+#
+# Model calls: POST /api/narration/finalize, /lineup and /squads together.
+NARRATION_MODEL_CALLS_PER_USER_PER_MINUTE = _int_setting(
+    "NARRATION_MODEL_CALLS_PER_USER_PER_MINUTE", 30)
+NARRATION_MODEL_CALLS_PER_USER_PER_DAY = _int_setting(
+    "NARRATION_MODEL_CALLS_PER_USER_PER_DAY", 1500)
+# The ceiling for all users together. When it is reached, narration is
+# closed for the rest of the day: the model routes refuse, and so does the
+# speech-token route, so that nobody records what could not be worked out.
+# 0 closes narration's model side without touching a key.
+NARRATION_MODEL_CALLS_PER_DAY = _int_setting("NARRATION_MODEL_CALLS_PER_DAY", 3000)
+
 # =============================================================================
 # Team mailing lists (Comms Phase 0 — see TODO.Comms.md)
 # =============================================================================

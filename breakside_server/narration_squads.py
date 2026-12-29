@@ -187,7 +187,8 @@ async def extract_squads(
 
     Same error contract as /lineup: 503 without a key, 200 with ``error``
     set (and the current squads echoed back unchanged) when the model call
-    fails — the client applies nothing that carries an error.
+    fails — the client applies nothing that carries an error. And the same
+    refusals: 413 for a prompt over the size bound, 429 past a budget.
     """
     anthropic_key = _anthropic_key()
     if not anthropic_key:
@@ -207,6 +208,9 @@ async def extract_squads(
     prompt = _build_squads_prompt(req)
     # The fields are bounded one by one; this bounds what they add up to.
     limits.check_prompt(prompt)
+    # Last, when nothing else can stop the request: count it against the
+    # caller's budget and the day's ceiling, or refuse it unsent (429).
+    limits.spend(limits.model_calls, user)
     try:
         result = await _call_claude_squads(anthropic_key, prompt)
     except Exception as e:  # noqa: BLE001 — degrade to an error payload, never a 500

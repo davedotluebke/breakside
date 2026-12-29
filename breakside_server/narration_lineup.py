@@ -183,6 +183,10 @@ async def extract_lineup(
     (same contract as /token without OPENAI_API_KEY). A failed model call
     returns 200 with `error` set and an empty `players` list; the client
     must not apply an empty result carrying an error.
+
+    A prompt over the size bound is a 413, and a request past the caller's
+    budget or the day's ceiling for all users is a 429 with a fixed sentence
+    and a Retry-After (narration_limits.py). Neither sends anything.
     """
     anthropic_key = _anthropic_key()
     if not anthropic_key:
@@ -199,6 +203,9 @@ async def extract_lineup(
     prompt = _build_lineup_prompt(req)
     # The fields are bounded one by one; this bounds what they add up to.
     limits.check_prompt(prompt)
+    # Last, when nothing else can stop the request: count it against the
+    # caller's budget and the day's ceiling, or refuse it unsent (429).
+    limits.spend(limits.model_calls, user)
     try:
         result = await _call_claude_lineup(anthropic_key, prompt)
     except Exception as e:  # noqa: BLE001 — degrade to an error payload, never a 500

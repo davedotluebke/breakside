@@ -356,6 +356,10 @@ async def finalize_narration(
     Uses Claude Sonnet (Anthropic API) if an ANTHROPIC_API_KEY is set;
     otherwise returns a no-op response that confirms all provisionals (the
     fast-pass events stand on their own).
+
+    A prompt over the size bound is a 413, and a request past the caller's
+    budget or the day's ceiling for all users is a 429 with a fixed sentence
+    and a Retry-After (narration_limits.py). Neither sends anything.
     """
     anthropic_key = _anthropic_key()
     if not anthropic_key:
@@ -369,6 +373,9 @@ async def finalize_narration(
     prompt = _build_finalize_prompt(req)
     # The fields are bounded one by one; this bounds what they add up to.
     limits.check_prompt(prompt)
+    # Last, when nothing else can stop the request: count it against the
+    # caller's budget and the day's ceiling, or refuse it unsent (429).
+    limits.spend(limits.model_calls, user)
     try:
         operations = await _call_claude_finalize(anthropic_key, prompt)
     except Exception as e:

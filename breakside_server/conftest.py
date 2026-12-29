@@ -45,6 +45,22 @@ def no_supabase_network(monkeypatch):
     signing_keys.reset()
 
 
+@pytest.fixture(autouse=True)
+def fresh_narration_budgets():
+    """Every test starts with nothing counted against narration's budgets.
+
+    The counts are kept in memory for the life of the process
+    (``narration_limits.py``), and the whole suite is one process acting as
+    the same few users: without this, a test's requests would be refused
+    because of the tests that ran before it in the same minute.
+    """
+    import narration_limits
+
+    narration_limits.reset()
+    yield
+    narration_limits.reset()
+
+
 @pytest.fixture
 def isolated_data(tmp_path, monkeypatch):
     """An empty data directory that every storage module writes to.
