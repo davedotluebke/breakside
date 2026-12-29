@@ -192,7 +192,9 @@ ships to S3 as-is and runs directly in the browser.
   response headers (§ Content security policy, "One address"). Two guards,
   either of which is enough: `/boot.js` sends any such path to `/`, query and
   fragment kept; and `utils/appAddress.js`, **the first module `main.js`
-  imports**, does the same and then throws. A module that throws while it is
+  imports**, does the same and then throws. (Both also send a link from a
+  sign-in mail, which arrives at `/` itself, on to the page that finishes it:
+  § Sign-in mail links.) A module that throws while it is
   evaluated stops every module after it from being evaluated, so no code of
   the app runs anywhere else, whether or not `/boot.js` arrived and however
   long the browser takes to leave. Keep that import first and the module free
@@ -2562,7 +2564,11 @@ the testing recipe are in [docs/dev-notes/password-change.md](docs/dev-notes/pas
   current-password field); `landing/landing.js` shows its own new-password
   form. Both also listen for supabase-js's `PASSWORD_RECOVERY` event as a
   backstop. An expired link arrives as `#error_description=…`, which both
-  pages display.
+  pages display. That is the link Supabase's own mail templates make. With
+  the templates in `docs/sign-in-mail-templates.md` the link comes back as
+  `#token_hash=…&type=recovery` instead and is finished on
+  `/landing/confirm.html`, which has the new-password form itself
+  (§ Sign-in mail links). Both kinds work.
 - **Supabase dashboard dependencies.** A `redirectTo` is honoured only if it
   is on *Authentication → URL Configuration → Redirect URLs*; anything else
   falls back to the Site URL, i.e. the production root. Staging needs its own
@@ -2628,7 +2634,10 @@ from Cloudflare Turnstile, and to ship before that switch is turned on.
   `verifyCurrentPassword` is a raw password grant, so there the token goes
   into the JSON body as `gotrue_meta_security.captcha_token`, the place
   supabase-js puts it. Setting a new password (`updateUser`) is not covered
-  and sends none.
+  and sends none. Neither is finishing a link from a sign-in mail
+  (`verifyOtp`); the confirm page's two requests for a new mail
+  (`resetPasswordForEmail`, and `resend`, which the switch also covers) carry
+  one (§ Sign-in mail links).
 - **How a token is got.** `auth/captcha.js`: `createCaptcha({ siteKey, win,
   doc })` returns `getToken()` and `prepare()`. The first use loads
   Cloudflare's script from
@@ -2710,6 +2719,131 @@ from Cloudflare Turnstile, and to ship before that switch is turned on.
   (§ Content security policy). The policy that is *published* has to be that
   one before a key is set, or the widget is refused wherever the policy is
   enforced.
+
+### Sign-in mail links
+
+Supabase sends the mails that go with signing in: the one that confirms a new
+account's address and the one that resets a password. With Supabase's own
+templates the link in such a mail goes to the Supabase project's address,
+which uses the link up and redirects to the site with the sign-in in the
+fragment (`#access_token=…`). The templates in
+[docs/sign-in-mail-templates.md](docs/sign-in-mail-templates.md) link to the
+site itself instead, and the site finishes the link:
+
+```
+https://<site>/<the page that asked>#token_hash=<hash>&type=<kind>
+```
+
+Three things are gained. The link in a mail from Breakside names Breakside's
+own site, which is what a reader and a spam filter expect to see. A mail
+program or scanner that opens every link before its reader does uses nothing
+up, because nothing happens until a button is pressed. And the address is
+written out under the link, so a reader whose mail program switched the link
+off can copy it.
+
+- **Where a link comes back to.** `{{ .RedirectTo }}` in a template is the
+  page the request named, if the project accepts it (the Site URL's own
+  scheme and host always; anything else only if it is on *Redirect URLs*),
+  and the Site URL otherwise. So each caller says where its mail comes back
+  to, and names an address **without a fragment**, because the template
+  writes the token after it:
+
+  | Asked from | Comes back to |
+  |---|---|
+  | the app's sign-up and *Forgot password?* (`auth/auth.js`) | `/` |
+  | the landing page's sign-up (`landing/landing.js`) | `/` |
+  | the landing page's *Forgot password?*, both places | `/landing/?reset=true` |
+  | an invite's join page (`landing/join.js`) | that join page, with its query |
+  | the confirm page's own "send it again" | the page the first mail came back to |
+
+  A mail sent by hand from the Supabase dashboard comes back to the Site URL.
+- **Getting to the confirm page.** Whichever page a link lands on sends it to
+  `/landing/confirm.html?next=<path and query it landed on>#<the fragment>`.
+  Three scripts hold that rule, because three kinds of page can receive a
+  link and none can share a file with another: `/boot.js` (the app's page,
+  before anything loads), `utils/appAddress.js` (the app's module graph: it
+  throws, as it does at any address that is not the app's, so no module of
+  the app sees the token and the app's own start-up cannot send the page
+  elsewhere while the browser is on its way) and `landing/mailLink.js`, the
+  first script in the `<head>` of every landing page. The rule is one test on
+  the fragment, `/(?:^#|&)token_hash=/`; the older kind of link does not
+  match it. `landing.js` and `join.js` start nothing on a page that is
+  leaving (`window.BREAKSIDE_MAIL_LINK.leaving`). `/boot.js` and
+  `mailLink.js` also listen for a change of fragment: an address pasted into
+  a tab that already shows its page loads nothing, and is treated as an
+  arrival.
+- **A loop that cannot start.** The static origin answers a file it does not
+  have with the app's page. If that ever happened to `confirm.html`, sending
+  the link on from there would come straight back. So the app's page, found
+  at that path, goes to `/` with nothing: the link is left unused for another
+  try.
+- **On the confirm page.** `landing/mailLink.js` reads the token and `next`
+  from the address and takes both off it (`history.replaceState`) before the
+  sign-in library is loaded. It hands the token over once, to
+  `landing/confirm.js`, which holds it in a closure: not on the address, not
+  in storage, not in a global, not in a log. `confirm.js` shows a button with
+  words for the kind of link, and on the press calls
+  `verifyOtp({ token_hash, type })`, the one place the token goes. Nothing is
+  asked of the sign-in service before the press.
+- **`next` is one of this site's own pages.** `mailLink.js` resolves it
+  against the page's origin and keeps it only if the origin is the same and
+  the path is one of `/`, `/index.html`, `/landing/`, `/landing/index.html`,
+  `/landing/join.html`; the query is kept, a fragment is not. Anything else
+  is `/`. The page never navigates to an address it was given.
+- **After the press**, by kind:
+
+  | `type` | Then |
+  |---|---|
+  | `signup`, `magiclink`, `email` | signed in; on to `next`. For the app, a mark in the tab's session storage (`breakside_just_signed_in`, the one `main.js` already reads) so that the install prompt shows as it did after the older kind of link |
+  | `recovery` | signed in; the new-password form on the confirm page itself (`updateUser({ password })`, with the option to sign out other devices) |
+  | `invite` | the same form, worded for a first password |
+  | `email_change` | done, or "one more step" for the first of two links |
+
+  A new account that began on an invite is back on that invite, signed in,
+  with *Join Team* to press, which is where the older kind of link left it.
+- **A link the service refuses.** A 4xx answer other than 429 means the link
+  was used, has run out or was never good (`otp_expired`): the page says so
+  in a sentence and, for `signup` and `recovery`, offers a form that asks for
+  the mail again (`resend({ type: 'signup' })` or `resetPasswordForEmail`),
+  with `next` as the place the new mail comes back to. Neither answer says
+  that a mail went out; the service answers the same for an address it does
+  not know. If this device is already signed in, the page says as whom and
+  links onward. Anything else (no connection, a server fault, 429) says
+  nothing about the link: the button stays, and the same press can be made
+  again.
+- **The sign-in check.** Finishing a link and saving the new password carry
+  no token, and need none: Supabase does not put those two requests behind
+  its challenge switch (§ Sign-in check). The two requests that ask for a new
+  mail are behind it, and take a token from `landing/captcha.js` like every
+  other form.
+- **The older kind of link still works**, and is handled where it always was
+  (§ Password management): `main.js` for the app, `landing/landing.js` and
+  `landing/join.js` for the landing pages. Mails already sent keep working,
+  and so the frontend and the templates do not have to change at the same
+  moment. The order is frontend first: a link from the new templates that
+  lands on a copy of the site from before this section does nothing there.
+  Going back is pasting the earlier templates in again.
+- **Staging and production share one Supabase project**, so one set of
+  templates serves both, and a template cannot be tried on staging alone.
+  What makes a trial possible is `{{ .RedirectTo }}`: a mail asked for from
+  staging comes back to staging, provided staging's origin and its paths are
+  on *Redirect URLs*. So the frontend can be on staging and production with
+  the old templates in place, and the moment the templates are switched both
+  sites handle the new links.
+- **What the Supabase project has to have.** *Site URL* is the site's own
+  `https://` address; *Redirect URLs* lists every other copy with its paths;
+  *Email OTP expiration* is what the mails say it is (they say one hour); and
+  the six templates. The steps are in the templates doc.
+- **Tests.** `tests/unit/mailLink.test.mjs` runs the three scripts as shipped
+  over one list of addresses, the reading of a link and of `next` over tables
+  that include every way to name another site, and holds each template in
+  the doc to its rules (a subject that says Breakside, the link and the same
+  address as text, no image, the kind its token is made for).
+  `tests/scenarios/38-mail-links.spec.ts` drives the page in a browser
+  against the stand-in sign-in service: nothing sent before the press, the
+  token in the body of one request and nowhere else, each kind's ending, a
+  refused link, a press that did not get through, the check on, the older
+  kind of link, and a pasted address.
 
 ### User Roles
 
@@ -2906,6 +3040,7 @@ Coaches poll the ping endpoint to maintain role claims and detect other coaches.
 |------|---------|
 | `/` | The PWA. Signed out, `main.js` leaves for `/landing/#from-app` (§ Offline Support, "Signed out, and the landing page out of reach"). (`/app/` was the entry point until 2026-09 and is no longer a route; see docs/dev-notes/password-change.md § Things that bit.) |
 | `/landing/` | Landing page (intro, login, download instructions) |
+| `/landing/confirm.html` | Where a link from a sign-in mail is finished, on the press of a button (§ Sign-in mail links). Reached from whichever page the link came back to, as `?next=<that page>#token_hash=…&type=…`; both are off the address once read |
 | `/?open=mail&team={id}` | Deep link into the signed-in app: the team's Email Lists screen. Minted by the held-mail notice (`mail/relay.py review_url`), read by `utils/deepLink.js` at boot, stashed in sessionStorage across the sign-in round trip, opened by `main.js openPendingDeepLink()` once the team list is up. `open` is an allowlist of screens (only `mail` so far) and `team` must look like an id; anything else is ignored. |
 | `/view/{game-hash}` | Game share link → the PWA in a read-only guest session (no auth); the head shim boots it as `/?share={hash}` |
 | `/join/{code}` | Invite short link → redirects to `/landing/join.html?code={code}` |
