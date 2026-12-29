@@ -1259,8 +1259,10 @@ drop a forward instead (nobody reviews a quarantine for `help@`), the
 `Precedence: bulk` loop check is skipped for forwards (DMARC aggregate
 reports carry it), and the loop guard asks the resolver whether the From
 is a *list* address, so a coach writing to a list from the support
-identity is not a loop. A forward has no team: its only record is the
-journal line, and a bounce of its recipient never suppresses the next one.
+identity is not a loop. A forward has no team and is sent without a record:
+its only trace is the journal line, and a bounce of its recipient, or a
+complaint from them, marks no contact and never suppresses the next one
+(Bounces, below).
 
 **In-app feedback** (`POST /api/feedback`, `mail/feedback.py`, the app
 menu's Give Feedback dialog in `ui/feedbackDialog.js`) delivers to the same
@@ -1269,7 +1271,8 @@ menu's Give Feedback dialog in `ui/feedbackDialog.js`) delivers to the same
 address, Reply-To the signed-in user, and our loop marker. The body is the
 user's text, then their name, email and user ID, then the diagnostics the
 client attached (version, device, team and game IDs, sync state; the dialog
-shows the user the exact list). Nothing is stored. Limits are in memory:
+shows the user the exact list). Nothing is stored, the send included, so a
+bounce of the message marks no contact. Limits are in memory:
 5 per account per hour and 60 server-wide, a failed send gives its slot
 back. Refusals map to 400 / 429 / 503 (no `help=` forward) / 502 (provider),
 and on any of them the dialog keeps the draft and offers a `mailto:` link
@@ -1313,7 +1316,8 @@ app long-polls that queue from a background task started in the lifespan
 which applies policy (`mail/policy.py`), rewrites headers
 (`mail/rewrite.py`) and sends through SES (`mail/transport.py`). Bounce and
 complaint notifications from the SES identity land on the same queue and
-are recorded on the contact; SES's own feedback *emails* are switched off,
+are recorded on the contact when they are about a send this server has on
+record (Bounces, below); SES's own feedback *emails* are switched off,
 because a Delivery Status Notification is addressed to the message's From,
 which for relayed mail is the list address, and would come back through
 the receipt rule as a post. There is no inbound HTTP endpoint and no port
@@ -1405,7 +1409,41 @@ Directories written with the single-address shape
 are normalized on read, so no migration is needed.
 **Bounces.** SES publishes bounce and complaint events to the same queue
 the inbound poller reads (delivery and delay events arrive there too; see
-Delivery tracking below).
+Delivery tracking below). Those two are the sending identity's
+notifications, not the configuration set's (`scripts/setup-mail-aws.sh`
+steps 5 and 6), so one arrives for any mail that leaves from the identity,
+whoever sent it: this server's, and any other sender's that uses the same
+identity (a sign-in service set up to send through it, for one). A notice
+names the SES id of the send it is about, and **it counts only when this
+server has that send on record as having gone to the address it names**
+(`find_mail_send_to`; the same test a delivery event gets, on the `sent`
+lines of Delivery tracking, which are kept about three months and read
+from the files, so the answer does not depend on a restart or on how far
+the log has moved on). For any other notice `record_mail_bounce` writes
+nothing in any team, no mark and no log row, and answers `None`; the
+journal gets one line with the address masked. What that comes to for each
+kind of mail the server sends:
+
+| Mail | Send on record | A bounce of it, or a complaint about it |
+|---|---|---|
+| A list message relayed, or a held one that a coach released | yes | marks the address, as described below |
+| A team's test message (`relay.send_test_message`) | yes | marks the address the same way: it is the team's own mail, sent to the coach who asked for it, and its row shows what became of it |
+| The notice to the coaches that a message was held | no | marks nothing: it goes to the coaches' own addresses, which the lists keep as no contact, and a mark is for mail of the lists |
+| A system forward, Give Feedback | no | marks nothing: no team sent it, and it goes to the one address the forward is configured with |
+| Mail this server did not send | no | marks nothing |
+
+Because the address is asked for as well as the send, a notice that names
+an address the send did not go to marks nobody (a receiving server that
+reports the address it forwarded to, for one), and neither does one that
+arrives after an erasure took the address out of the send's record, or
+after the record has aged out. A relay writes its send down as soon as the
+provider's calls for it have returned, and the poller that relays a message
+is the one loop that reads the notices, so a notice does not get ahead of
+the record of its own send. A held message that a coach releases is sent
+from a request instead, and there a notice could come first while a list
+of more than 50 addresses is still going out in later calls. In each of
+these cases an address that really fails is marked by the next list
+message sent to it. For a send that counts,
 `record_mail_bounce` stamps `bounces[address] = {at, kind, detail}` on every
 contact carrying the address, in every team, keeping only the latest event
 per address, and appends a `bounce` / `complaint` log row. A hard bounce or
@@ -1458,7 +1496,8 @@ come from the SES configuration set (`scripts/setup-mail-aws.sh` step 6:
 `REJECT`, `DELIVERY`, `DELIVERY_DELAY`); a deployment that does not publish
 them shows "waiting for delivery reports" for fifteen minutes and then a
 muted "no delivery reports". `POST /api/mail/dev/event` feeds one event to
-a dev backend.
+a dev backend; a bounce or a complaint has to name a send that backend
+made, like any other.
 **Coaches are never stored** — they are derived from team memberships on
 every use, so the coaches list cannot go stale. `log/{YYYY-MM}.jsonl` records
 every relayed, held, dropped and bounced message; `quarantine/` holds
