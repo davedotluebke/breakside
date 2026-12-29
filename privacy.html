@@ -66,7 +66,7 @@
                 see it, and what you can do about it. It should take about two minutes to read.
             </p>
             <p>
-                <strong>Last updated: 28 Dec 2026.</strong> Breakside is beta software and
+                <strong>Last updated: 29 Dec 2026.</strong> Breakside is beta software and
                 changes often; this page describes it as of that date.
             </p>
         </div>
@@ -291,9 +291,12 @@
                         Synced teams, players, and games are stored as plain JSON files on a server
                         run by the maintainer, hosted on Amazon Web Services in the United States. 
                         The app itself is served from AWS storage and CDN.
-                        The maintainer can read what is stored on the server, and an account
-                        that the maintainer has marked as an administrator's is let in
-                        wherever a team's coach is.
+                        The Breakside maintainer can read what is stored on the server, including
+                        email addresses and names (reminder: <a href="#naming">prefer first names or
+                        nicknames to full names</a>, especially for youth players). A Breakside
+                        administrator (i.e., an account given administrator privileges by the
+                        maintainer) can see information on any team as if they were coach of that
+                        team.
                     </p>
                 </div>
             </article>
@@ -311,7 +314,10 @@
                         <li>
                             <strong>Supabase</strong> — sign-in. Receives your email address and
                             password, or your Google sign-in, and the name you give when you create
-                            an account. No team, player, or game data is ever stored with them.
+                            an account. Supabase also writes the sign-in mail (the message sent to confirm
+                            a new account's email address, and the one sent to reset a password);
+                            Amazon's mail service, below, delivers it. No team, player, or game data is
+                            ever stored with them.
                         </li>
                         <li>
                             <strong>Google</strong> — only if you choose "Sign in with Google", in
@@ -352,11 +358,12 @@
                         </li>
                         <li>
                             <strong>Amazon Web Services</strong> — hosting. Handles every request to
-                            the site and holds the stored data. If your team turns on email lists, AWS's email service (SES) also receives mail sent to the team's list addresses and delivers the relayed copies; the received copy of each message is deleted after 30 days, and what else is kept about a team's mail is listed under <a href="#mail">Team email lists</a>. Messages sent with Give Feedback also go out through SES.
+                            the site and holds the stored data. If your team turns on email lists, AWS's email service (SES) also receives mail sent to the team's list addresses and delivers the relayed copies; the received copy of each message is deleted after 30 days, and what else is kept about a team's mail is listed under <a href="#mail">Team email lists</a>. Messages sent with Give Feedback also go out through SES. So does sign-in mail (the message sent to confirm a new account's email address, and the one sent to reset a password): Supabase writes it and hands it to SES, so Amazon receives the address it is sent to and the message.
                         </li>
                         <li>
                             <strong>Google Fonts</strong> — the home page (where you sign in), the
-                            team invite page, the docs and this page load fonts from Google, which means Google
+                            team invite page, the page that a link in a sign-in mail brings you to, the docs
+                            and this page load fonts from Google, which means Google
                             sees the visitor's IP address and browser on each of those page loads.
                             The app itself, including the public game viewer, serves its own fonts
                             and icons and sends Google nothing for them.
