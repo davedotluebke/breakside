@@ -4,6 +4,7 @@ Game endpoints: sync, retrieval, listing, metadata, deletion, and versions.
 Note: All API routes use /api/ prefix to avoid conflicts with PWA static file
 serving.
 """
+import copy
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +30,7 @@ from ._shared import (
     get_optional_user,
     get_recent_activity,
     get_user_teams,
+    import_server_module,
     is_admin,
     list_all_games,
     list_game_versions,
@@ -48,6 +50,10 @@ from ._shared import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The shape of a game document (document_checks.py): what is refused, and
+# what is cut or left out so that the rest of a sync is kept.
+document_checks = import_server_module("document_checks")
 
 router = APIRouter()
 
@@ -80,6 +86,14 @@ async def sync_game(
     """
     if "team" not in game_data or "opponent" not in game_data:
         raise HTTPException(status_code=400, detail="Invalid game data: missing team or opponent")
+
+    # The document's shape, before anything reads it. A wrong type where the
+    # server reads is a 400. Anything else that is off is repaired in place
+    # and noted, so that a sync is never lost over a long name.
+    try:
+        repairs = document_checks.check_game(game_data)
+    except document_checks.Refused as refused:
+        raise HTTPException(status_code=400, detail=refused.detail)
 
     # A device's base belongs in the X-Base-Play header, never in the stored
     # game: a copy pulled later would carry a token that no longer describes
@@ -117,6 +131,15 @@ async def sync_game(
         stored["first"] = existing is None
         stored["event"] = existing.get("eventId") if isinstance(existing, dict) else None
 
+        # A game may name an event of its own team, or one that is not
+        # stored (yet: an event made off line can arrive after its games).
+        # One that is stored and belongs to another team is left out.
+        named = incoming.get("eventId")
+        if isinstance(named, str) and named and _is_event_of_another_team(named, team_id):
+            incoming.pop("eventId", None)
+            stored["refused_event"] = True
+            repairs.append("eventId named an event of another team and was left out")
+
         # May this caller still record for the team? It can have been
         # deleted since the dependency looked, and their membership with it.
         recheck_game_recorder(user, stored_team_id or team_id)
@@ -150,6 +173,9 @@ async def sync_game(
     except TeamClosed as closed:
         raise team_closed_error(closed)
 
+    if repairs:
+        logger.warning("Game %s was stored with repairs: %s", game_id, "; ".join(repairs))
+
     # Keep the events' lists of games in step with the game as it is stored
     # now. After the save, so that a game that was refused is on no list.
     #
@@ -162,6 +188,9 @@ async def sync_game(
     event_id = game_data.get('eventId') if body_stored else stored.get("event")
     previous_event = stored.get("event")
     listing: Dict[str, Any] = {}
+    if body_stored and stored.get("refused_event"):
+        # The body named an event it may not join: say so, as before.
+        listing = {"eventListed": False}
     if isinstance(event_id, str) and event_id:
         try:
             listing = _list_in_event(game_id, event_id, stored.get("team"))
@@ -193,6 +222,17 @@ async def sync_game(
         **outcome,
         **listing,
     }
+
+
+def _is_event_of_another_team(event_id: str, team_id: Any) -> bool:
+    """Whether ``event_id`` names a stored event that is not ``team_id``'s.
+    An event that is not stored is nobody's, and so not another team's."""
+    try:
+        if not event_exists(event_id):
+            return False
+        return get_event(event_id).get("teamId") != team_id
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def _list_in_event(game_id: str, event_id: str, team_id: Any) -> Dict[str, Any]:
@@ -307,21 +347,22 @@ async def list_games_endpoint(user: Optional[dict] = Depends(get_optional_user))
     if not user:
         return {"games": [], "count": 0}
 
-    all_games = list_all_games()
+    # Whose games: every team's for an administrator, otherwise the caller's
+    # teams', and nothing is read at all for someone who is on no team. Off
+    # the event loop: the first listing after a restart reads every game.
+    if is_admin(user["id"]):
+        games = await run_in_threadpool(list_all_games)
+    else:
+        accessible_teams = set(get_user_teams(user["id"]))
+        if not accessible_teams:
+            return {"games": [], "count": 0}
+        games = await run_in_threadpool(list_all_games, accessible_teams)
 
     # Enrich games with activity info from controller state
-    for game in all_games:
+    for game in games:
         _enrich_game_with_activity(game)
 
-    # Admin sees all
-    if is_admin(user["id"]):
-        return {"games": all_games, "count": len(all_games)}
-
-    # Filter to accessible teams
-    accessible_teams = set(get_user_teams(user["id"]))
-    filtered = [g for g in all_games if g.get("teamId") in accessible_teams]
-
-    return {"games": filtered, "count": len(filtered)}
+    return {"games": games, "count": len(games)}
 
 
 @router.patch("/api/games/{game_id}/phase")
@@ -559,6 +600,15 @@ async def restore_version(game_id: str, timestamp: str, user: dict = Depends(req
 
     try:
         game_data = get_game_version(game_id, timestamp)
+        # A version is written back as it is, so it is only asked whether it
+        # has the shape of a game; the repairs a sync would get are not made.
+        try:
+            document_checks.check_game(copy.deepcopy(game_data))
+        except document_checks.Refused:
+            raise HTTPException(
+                status_code=400,
+                detail="This version does not have the shape of a game and cannot be restored",
+            )
         await run_in_threadpool(
             save_game_version, game_id, game_data,
             merge_pending_lines=False,

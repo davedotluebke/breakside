@@ -8,7 +8,7 @@ import subprocess
 import threading
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 import shutil
 
 from . import tombstones
@@ -844,20 +844,124 @@ def delete_game(game_id: str) -> bool:
     return existed
 
 
-def list_all_games() -> List[Dict[str, Any]]:
+# A game's line in the list of games, remembered with the modification time
+# and size of the file it was read from. A listing then opens only the games
+# that changed since the last one, instead of parsing every stored game each
+# time anyone opens the app. Lost on restart, when the first listing reads
+# everything once. An entry of None is a file no line could be made of.
+_SUMMARY_CACHE: Dict[str, Tuple[Tuple[int, int], Optional[Dict[str, Any]]]] = {}
+_SUMMARY_LOCK = threading.Lock()
+
+
+def _text_or_none(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) else None
+
+
+def _whole_number(value: Any) -> int:
+    """A score as stored, if it is a whole number (and not ``True``)."""
+    return value if type(value) is int else 0
+
+
+def _summarize_game(game_id: str, game_data: Any) -> Optional[Dict[str, Any]]:
+    """One game's line in the list of games, or None for a document that is
+    not a game at all. A stored game is whatever a client once sent, so each
+    field is taken only in the form the list has for it."""
+    if not isinstance(game_data, dict):
+        return None
+    scores = game_data.get("scores")
+    scores = scores if isinstance(scores, dict) else {}
+    points = game_data.get("points")
+    return {
+        "game_id": game_id,
+        "team": _text_or_none(game_data.get("team")) or "Unknown",
+        "teamId": _text_or_none(game_data.get("teamId")),
+        "opponent": _text_or_none(game_data.get("opponent")) or "Unknown",
+        "game_start_timestamp": game_data.get("gameStartTimestamp"),
+        "game_end_timestamp": game_data.get("gameEndTimestamp"),
+        "scores": {
+            "team": _whole_number(scores.get("team")),
+            "opponent": _whole_number(scores.get("opponent")),
+        },
+        "points_count": len(points) if isinstance(points, list) else 0,
+        "eventId": _text_or_none(game_data.get("eventId")),
+        "phase": _text_or_none(game_data.get("phase")),
+        # Intrasquad scrimmage: two games share a scrimmageId, one
+        # per squad. The team list groups them by it, so the summary
+        # has to carry it; null on every ordinary game.
+        "scrimmageId": game_data.get("scrimmageId"),
+        "scrimmageSquad": game_data.get("scrimmageSquad"),
+        "scrimmageName": game_data.get("scrimmageName"),
+    }
+
+
+def _game_summary(game_dir: Path) -> Optional[Dict[str, Any]]:
+    """The remembered line for the game in ``game_dir``, read again only if
+    its current file changed. None when there is no file or no line."""
+    game_id = game_dir.name
+    current_file = game_dir / "current.json"
+    try:
+        info = current_file.stat()
+    except OSError:
+        return None
+    stamp = (info.st_mtime_ns, info.st_size)
+    key = str(current_file)
+    with _SUMMARY_LOCK:
+        cached = _SUMMARY_CACHE.get(key)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    try:
+        with open(current_file, 'r') as f:
+            summary = _summarize_game(game_id, json.load(f))
+    except (OSError, ValueError, RecursionError):
+        summary = None
+    if summary is None:
+        # Said once per change of the file, not on every listing.
+        logger.warning("Game %s is left out of the list: its file does not read as a game", game_id)
+    with _SUMMARY_LOCK:
+        _SUMMARY_CACHE[key] = (stamp, summary)
+    return summary
+
+
+def list_all_games(team_ids: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
     """
-    List all games with metadata.
-    
+    List games with metadata.
+
+    Args:
+        team_ids: Only games of these teams. None lists every game.
+
     Returns:
-        List of dictionaries with game_id and metadata
+        List of dictionaries with game_id and metadata. A stored file that
+        does not read as a game is left out and logged; it does not stop the
+        others from being listed.
     """
     games = []
+    wanted = None if team_ids is None else set(team_ids)
     # Guard like entity_store.list() / index_storage: the dir doesn't exist
     # until the first game is saved (fresh BREAKSIDE_DATA_DIR, or the e2e
     # suite wiping tests/test-data-dir), and iterdir() on a missing dir made
     # GET /api/games 500 with FileNotFoundError.
-    if not GAMES_DIR.exists():
+    if not GAMES_DIR.exists() or (wanted is not None and not wanted):
         return games
+    seen = set()
+    for game_dir in GAMES_DIR.iterdir():
+        if not game_dir.is_dir():
+            continue
+        summary = _game_summary(game_dir)
+        if summary is None:
+            continue
+        seen.add(str(game_dir / "current.json"))
+        if wanted is not None and summary["teamId"] not in wanted:
+            continue
+        # A copy: callers add to what they are given.
+        games.append({**summary, "scores": dict(summary["scores"])})
+
+    # Forget games that are gone, so the memory follows what is stored.
+    with _SUMMARY_LOCK:
+        for key in [k for k in _SUMMARY_CACHE if k not in seen]:
+            if not os.path.exists(key):
+                del _SUMMARY_CACHE[key]
+
+    return games
     for game_dir in GAMES_DIR.iterdir():
         if not game_dir.is_dir():
             continue

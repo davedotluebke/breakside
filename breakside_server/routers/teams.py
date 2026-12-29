@@ -19,7 +19,6 @@ from ._shared import (
     former_player_ids,
     get_current_user,
     game_exists,
-    get_game_current,
     get_optional_user,
     get_team,
     get_team_coaches,
@@ -33,6 +32,7 @@ from ._shared import (
     is_admin,
     is_team_erased,
     is_valid_id,
+    list_all_games,
     list_teams,
     may_claim_team_id,
     player_exists,
@@ -499,28 +499,24 @@ async def get_team_active_game(team_id: str, user: dict = Depends(require_team_a
     if not team_exists(team_id):
         raise HTTPException(status_code=404, detail=f"Team {team_id} not found")
 
-    game_ids = get_team_games(team_id)
     six_hours_ago = datetime.now().timestamp() - (6 * 60 * 60)
 
+    # From the same lines the list of games is made of: each field is in the
+    # form the list has for it whatever the stored game looks like, and a
+    # game is read again only after it changed.
     active_games = []
-    for game_id in game_ids:
-        try:
-            game_data = get_game_current(game_id)
-        except FileNotFoundError:
-            continue
-
+    for line in await run_in_threadpool(list_all_games, [team_id]):
         # Must have at least one point
-        points = game_data.get("points", [])
-        if len(points) == 0:
+        if line["points_count"] == 0:
             continue
 
         # Must not have ended
-        if game_data.get("gameEndTimestamp"):
+        if line["game_end_timestamp"]:
             continue
 
         # Must have started within 6 hours
-        start_ts = game_data.get("gameStartTimestamp")
-        if not start_ts:
+        start_ts = line["game_start_timestamp"]
+        if not isinstance(start_ts, str) or not start_ts:
             continue
         try:
             start_epoch = datetime.fromisoformat(start_ts).timestamp()
@@ -530,13 +526,13 @@ async def get_team_active_game(team_id: str, user: dict = Depends(require_team_a
             continue
 
         summary = {
-            "game_id": game_id,
-            "team": game_data.get("team", "Unknown"),
-            "teamId": game_data.get("teamId"),
-            "opponent": game_data.get("opponent", "Unknown"),
+            "game_id": line["game_id"],
+            "team": line["team"],
+            "teamId": line["teamId"],
+            "opponent": line["opponent"],
             "game_start_timestamp": start_ts,
-            "scores": game_data.get("scores", {}),
-            "points_count": len(points),
+            "scores": line["scores"],
+            "points_count": line["points_count"],
         }
         _enrich_game_with_activity(summary)
         active_games.append(summary)
@@ -545,7 +541,7 @@ async def get_team_active_game(team_id: str, user: dict = Depends(require_team_a
         raise HTTPException(status_code=404, detail=f"No active game found for team {team_id}")
 
     # Return the most recently started game
-    active_games.sort(key=lambda g: g.get("game_start_timestamp", ""), reverse=True)
+    active_games.sort(key=lambda g: g["game_start_timestamp"], reverse=True)
     return active_games[0]
 
 

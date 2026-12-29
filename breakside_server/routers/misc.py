@@ -244,8 +244,13 @@ async def rebuild_index_endpoint(user: dict = Depends(require_admin)):
 
 
 @router.get("/api/index/status")
-async def get_index_status_endpoint():
-    """Get index status and statistics."""
+async def get_index_status_endpoint(user: dict = Depends(require_admin)):
+    """
+    Get index status and statistics.
+
+    Requires: Admin access. The counts say how many teams, players and games
+    the server holds, which is nobody else's to know.
+    """
     return get_index_status()
 
 
