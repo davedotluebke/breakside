@@ -154,6 +154,65 @@ def public_listing_enabled() -> bool:
     return os.getenv("BREAKSIDE_PUBLIC_LISTING", "false").lower() == "true"
 
 # =============================================================================
+# Limits on what a client may send
+# =============================================================================
+# Every number below is one setting: change the default here, or set the
+# environment variable for one server. They are read where they are used
+# (``config.MAX_...``), so a test can change one for its own duration.
+#
+# The rule they follow (document_checks.py): length is never a reason to
+# refuse a document. A value over its limit is cut, and a field the server
+# can do without is left out, because the app re-sends whole documents from
+# its offline queue and gives up on one that keeps being refused. Only the
+# nesting depth and the length of an ID are refused outright.
+
+def _int_setting(name: str, default: int, minimum: int = 1) -> int:
+    """A whole-number setting from the environment. Unset, empty, not a
+    number or below ``minimum``: the default."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+# How deeply a JSON document a client sends may be nested. A game as the app
+# writes it is 8 levels deep (game > points > point > possessions >
+# possession > events > event > a position).
+MAX_JSON_DEPTH = _int_setting("BREAKSIDE_MAX_JSON_DEPTH", 32)
+# Characters in an ID (game, team, player, event). An ID becomes a file or
+# directory name, which a filesystem holds to 255 bytes; the app's own IDs
+# are a name cut to 20 characters plus a suffix, and a game's ID is its date,
+# both team names and a timestamp.
+MAX_ID_CHARS = _int_setting("BREAKSIDE_MAX_ID_CHARS", 200)
+# Characters in a name: a team, an opponent, a player, a nickname, an event,
+# a signed-in user's display name. Longer ones are cut to this.
+MAX_NAME_CHARS = _int_setting("BREAKSIDE_MAX_NAME_CHARS", 100)
+# A team's symbol (the app makes them 4 characters) and a jersey number.
+MAX_SYMBOL_CHARS = _int_setting("BREAKSIDE_MAX_SYMBOL_CHARS", 8)
+MAX_JERSEY_CHARS = _int_setting("BREAKSIDE_MAX_JERSEY_CHARS", 8)
+# A team's icon is an image inlined in the team document. The app keeps
+# them under 256 KB of image, which is about 350,000 characters here.
+MAX_ICON_CHARS = _int_setting("BREAKSIDE_MAX_ICON_CHARS", 400_000)
+# An event's phases ("Pool play", "Bracket"): how many, and how long each.
+MAX_EVENT_PHASES = _int_setting("BREAKSIDE_MAX_EVENT_PHASES", 50)
+MAX_PHASE_CHARS = _int_setting("BREAKSIDE_MAX_PHASE_CHARS", 40)
+# Player IDs one game may put into the index of who played where. The rest
+# of a longer list is left out of the index (the game itself is stored whole).
+MAX_GAME_PLAYER_IDS = _int_setting("BREAKSIDE_MAX_GAME_PLAYER_IDS", 200)
+
+# The team-icon fetcher (POST /api/proxy-image): the most it downloads, the
+# most pixels it decodes, how long one fetch may take from start to finish,
+# and how many run at once (the rest wait their turn).
+IMAGE_FETCH_MAX_BYTES = _int_setting("BREAKSIDE_IMAGE_FETCH_MAX_BYTES", 5 * 1024 * 1024)
+IMAGE_MAX_PIXELS = _int_setting("BREAKSIDE_IMAGE_MAX_PIXELS", 16_000_000)
+IMAGE_FETCH_SECONDS = _int_setting("BREAKSIDE_IMAGE_FETCH_SECONDS", 15)
+IMAGE_FETCH_CONCURRENCY = _int_setting("BREAKSIDE_IMAGE_FETCH_CONCURRENCY", 2)
+
+# =============================================================================
 # AI Narration (speech-to-events)
 # =============================================================================
 # OpenAI is used for the fast pass (Realtime API ephemeral tokens + streaming
