@@ -59,11 +59,11 @@ except ImportError:
     )
 
 try:
-    from narration import parse_body  # type: ignore
+    from narration import MODEL_FAILED, parse_body  # type: ignore
     import narration_limits as limits  # type: ignore
     from narration_limits import SquadKey, SquadName, SquadNames, Transcript  # type: ignore
 except ImportError:
-    from breakside_server.narration import parse_body  # type: ignore
+    from breakside_server.narration import MODEL_FAILED, parse_body  # type: ignore
     from breakside_server import narration_limits as limits  # type: ignore
     from breakside_server.narration_limits import (  # type: ignore
         SquadKey, SquadName, SquadNames, Transcript,
@@ -186,9 +186,10 @@ async def extract_squads(
     Place players on a scrimmage's squads from the coach's spoken narration.
 
     Same error contract as /lineup: 503 without a key, 200 with ``error``
-    set (and the current squads echoed back unchanged) when the model call
-    fails — the client applies nothing that carries an error. And the same
-    refusals: 413 for a prompt over the size bound, 429 past a budget.
+    set to the fixed ``MODEL_FAILED`` (and the current squads echoed back
+    unchanged) when the model call fails — the client applies nothing that
+    carries an error. And the same refusals: 413 for a prompt over the size
+    bound, 429 past a budget.
     """
     anthropic_key = _anthropic_key()
     if not anthropic_key:
@@ -213,9 +214,9 @@ async def extract_squads(
     limits.spend(limits.model_calls, user)
     try:
         result = await _call_claude_squads(anthropic_key, prompt)
-    except Exception as e:  # noqa: BLE001 — degrade to an error payload, never a 500
+    except Exception:  # noqa: BLE001 — degrade to an error payload, never a 500
         logger.exception("Squad extraction LLM call failed")
-        return SquadsResponse(squads=unchanged, error=str(e))
+        return SquadsResponse(squads=unchanged, error=MODEL_FAILED)
 
     d = _derive_squads(result, req)
     # Counts only — no names, no transcript: enough to tell, from the log,

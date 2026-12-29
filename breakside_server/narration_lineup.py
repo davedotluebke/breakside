@@ -58,11 +58,11 @@ except ImportError:
     )
 
 try:
-    from narration import parse_body  # type: ignore
+    from narration import MODEL_FAILED, parse_body  # type: ignore
     import narration_limits as limits  # type: ignore
     from narration_limits import Count, LineupNames, Transcript  # type: ignore
 except ImportError:
-    from breakside_server.narration import parse_body  # type: ignore
+    from breakside_server.narration import MODEL_FAILED, parse_body  # type: ignore
     from breakside_server import narration_limits as limits  # type: ignore
     from breakside_server.narration_limits import (  # type: ignore
         Count, LineupNames, Transcript,
@@ -182,7 +182,9 @@ async def extract_lineup(
     model there is nothing sensible to return — so a missing key is a 503
     (same contract as /token without OPENAI_API_KEY). A failed model call
     returns 200 with `error` set and an empty `players` list; the client
-    must not apply an empty result carrying an error.
+    must not apply an empty result carrying an error. That `error` is the
+    fixed ``MODEL_FAILED``: what went wrong, and anything the provider said,
+    is in the log.
 
     A prompt over the size bound is a 413, and a request past the caller's
     budget or the day's ceiling for all users is a 429 with a fixed sentence
@@ -208,9 +210,9 @@ async def extract_lineup(
     limits.spend(limits.model_calls, user)
     try:
         result = await _call_claude_lineup(anthropic_key, prompt)
-    except Exception as e:  # noqa: BLE001 — degrade to an error payload, never a 500
+    except Exception:  # noqa: BLE001 — degrade to an error payload, never a 500
         logger.exception("Lineup extraction LLM call failed")
-        return LineupResponse(players=[], unmatched=[], note="", error=str(e))
+        return LineupResponse(players=[], unmatched=[], note="", error=MODEL_FAILED)
 
     d = _derive_players(result, req)
     # Counts only — no names, no transcript: enough to tell, from the log,

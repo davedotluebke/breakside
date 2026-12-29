@@ -767,7 +767,9 @@ class TestLineupEndpoint:
         data = resp.json()
         assert resp.status_code == 200
         assert data["players"] == []
-        assert "overloaded" in data["error"]
+        # A fixed sentence: what the provider said stays in the server's log.
+        assert data["error"] == narration_lineup.MODEL_FAILED
+        assert "overloaded" not in resp.text
 
     def test_non_string_entries_are_shaped(self, client, monkeypatch):
         monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")

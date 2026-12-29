@@ -727,7 +727,9 @@ class TestSquadsEndpoint:
         resp = client.post("/api/narration/squads", json=request_body(narration_data["team_id"]))
         assert resp.status_code == 200
         data = resp.json()
-        assert data["error"] == "Anthropic API 500"
+        # A fixed sentence: what the provider said stays in the server's log.
+        assert data["error"] == narration_squads.MODEL_FAILED
+        assert "Anthropic API 500" not in resp.text
         assert data["squads"] == {"X": ["Charlie"], "Y": ["Eve"]}
 
     def test_empty_transcript_is_an_error_payload(self, client, narration_data, monkeypatch):
