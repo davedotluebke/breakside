@@ -316,8 +316,11 @@
                             password, or your Google sign-in, and the name you give when you create
                             an account. Supabase also writes the sign-in mail (the message sent to confirm
                             a new account's email address, and the one sent to reset a password);
-                            Amazon's mail service, below, delivers it. No team, player, or game data is
-                            ever stored with them.
+                            Amazon's mail service, below, delivers it. When you create an account on a
+                            team's invite page, or sign in with Google there, Supabase receives that
+                            page's address as well, which contains the invite code; for a new account,
+                            the link in the confirming message begins with that address. Apart from
+                            that code, no team, player, or game data is ever stored with them.
                         </li>
                         <li>
                             <strong>Google</strong> — only if you choose "Sign in with Google", in
