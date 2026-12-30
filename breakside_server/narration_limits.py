@@ -12,6 +12,9 @@ environment override:
     into a prompt (a name, a jersey number, a squad name, the transcript, a
     count), each with its own bound, and ``check_prompt`` for the prompt
     they add up to;
+  - the WORK one reply of the model can cause: the search for the roster
+    player a misheard name most likely is has a bound per request
+    (``within_name_search``);
   - the NUMBER of requests that reach a provider: a ``Budget`` counts them
     per user and minute, per user and day, and for all users together per
     day, and a route asks it (``spend``) before it sends anything;
@@ -27,10 +30,13 @@ other rate limit of the API.
 """
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Annotated, Dict, List, Literal, NamedTuple, Optional, Set
 
 from fastapi import HTTPException
@@ -83,6 +89,7 @@ SquadKey = Literal["X", "Y"]
 # How many players a request may list: the line or the active roster, and
 # everyone the squad picker shows. A list of names drawn from a roster (the
 # previous lineup, the current selection, a squad) can be no longer than it.
+MAX_NAME_CHARS = config.NARRATION_MAX_NAME_CHARS
 MAX_ROSTER_PLAYERS = config.NARRATION_MAX_ROSTER_PLAYERS
 MAX_SQUAD_ROSTER_PLAYERS = config.NARRATION_MAX_SQUAD_ROSTER_PLAYERS
 MAX_PROVISIONAL_EVENTS = config.NARRATION_MAX_PROVISIONAL_EVENTS
@@ -107,6 +114,86 @@ def check_prompt(prompt: str) -> None:
     """
     if len(prompt.encode("utf-8")) > config.NARRATION_MAX_PROMPT_BYTES:
         raise HTTPException(status_code=413, detail=PROMPT_TOO_LARGE)
+
+
+# =============================================================================
+# How much work one reply of the model can cause
+# =============================================================================
+#
+# The request is bounded field by field, but what the server does next is
+# driven by the model's reply: every name in it that is not on the roster as
+# written is compared with every name on the roster, to find the one player
+# it most likely is (narration_common._closest_roster_name). A reply can
+# hold far more names than a coach says in one breath, and longer ones. So
+# the comparing is measured per request, and a reply that asks for more than
+# NARRATION_MAX_NAME_SEARCH_WORK is not worked out: the route answers as it
+# does for a failed model call.
+#
+# The measure follows the cost. Comparing two strings takes time in
+# proportion to the product of their lengths, with a floor for short ones,
+# so a comparison counts as its two lengths multiplied, each taken as eight
+# at least. Measured on a laptop, one such unit is 0.03 to 0.05
+# microseconds, for names of any length and any letters.
+
+class NameSearchTooLarge(RuntimeError):
+    """A reply asked for more closest-name searching than one request may do."""
+
+
+class NameSearch:
+    """The closest-name searching done so far for one request, in the units
+    described above."""
+
+    def __init__(self):
+        self.work = 0
+
+
+_name_search: ContextVar[Optional[NameSearch]] = ContextVar("narration_name_search", default=None)
+
+
+@contextmanager
+def name_search():
+    """Measure the closest-name searching done inside this block together,
+    from nothing, and stop it at the bound."""
+    search = NameSearch()
+    token = _name_search.set(search)
+    try:
+        yield search
+    finally:
+        _name_search.reset(token)
+
+
+def within_name_search(derive):
+    """Decorator for a route's derivation (the function that turns a reply
+    of the model into the answer): everything it looks up is one request's
+    worth, measured together."""
+    @functools.wraps(derive)
+    def bounded(*args, **kwargs):
+        with name_search():
+            return derive(*args, **kwargs)
+    return bounded
+
+
+def count_name_search(heard_forms, candidates) -> None:
+    """Count, before it is done, the comparing of the forms of one heard
+    name with the names of one player. Outside a ``name_search`` block (a
+    test of one helper) nothing is counted.
+
+    Every form is compared with every candidate, so the sum over the pairs
+    is the product of the two sums. The 64 stands for getting the player's
+    names ready, which costs about one short comparison whatever they are.
+
+    Raises:
+        NameSearchTooLarge: the request is past NARRATION_MAX_NAME_SEARCH_WORK
+    """
+    search = _name_search.get()
+    if search is None:
+        return
+    search.work += 64 + (sum(max(len(form), 8) for form in heard_forms)
+                         * sum(max(len(name), 8) for name in candidates))
+    if search.work > config.NARRATION_MAX_NAME_SEARCH_WORK:
+        raise NameSearchTooLarge(
+            f"more closest-name searching than one reply may ask for "
+            f"({config.NARRATION_MAX_NAME_SEARCH_WORK})")
 
 
 # =============================================================================

@@ -228,6 +228,22 @@ NARRATION_MAX_EVENT_SUMMARY_CHARS = _int_setting(
 # are each inside their own bound can still add up to more, and that request
 # is refused too.
 NARRATION_MAX_PROMPT_BYTES = _int_setting("NARRATION_MAX_PROMPT_BYTES", 32768, minimum=1)
+# What the server does with one reply of the model. A name in a reply that
+# is not on the roster as written is compared with every name, every word of
+# a name and every nickname on it, to find the one player it most likely is.
+# How many names a reply holds and how long they are is the model's doing,
+# not the coach's, so that comparing is measured and bounded per request.
+# The measure is what a comparison costs, characters times characters (each
+# side counted as eight at least), summed; one such unit took 0.03 to 0.05
+# microseconds on the laptop it was measured on. A recording with a few
+# misheard names on a roster of sixteen comes to between 30,000 and 40,000;
+# twenty two-word names that were all misheard, on the largest roster a
+# request may carry, to between 2,000,000 and 2,500,000. A reply that asks
+# for more than this is answered as a failed model call, and nothing is
+# applied; by then the search has run for about a tenth of a second on that
+# laptop.
+NARRATION_MAX_NAME_SEARCH_WORK = _int_setting(
+    "NARRATION_MAX_NAME_SEARCH_WORK", 3_000_000, minimum=1)
 
 # -----------------------------------------------------------------------------
 # How many narration requests reach a provider

@@ -44,6 +44,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
@@ -214,7 +215,15 @@ async def extract_lineup(
         logger.exception("Lineup extraction LLM call failed")
         return LineupResponse(players=[], unmatched=[], note="", error=MODEL_FAILED)
 
-    d = _derive_players(result, req)
+    try:
+        # In a worker thread: how long this takes follows the model's reply,
+        # and the event loop serves every other request meanwhile.
+        d = await run_in_threadpool(_derive_players, result, req)
+    except limits.NameSearchTooLarge:
+        # A reply that names far more people than a coach says in one
+        # recording: not worked out, and answered as a failed model call.
+        logger.warning("Lineup: the reply asks for more name searching than one request may do")
+        return LineupResponse(players=[], unmatched=[], note="", error=MODEL_FAILED)
     # Counts only — no names, no transcript: enough to tell, from the log,
     # whether a "that didn't work" was the recognizer, the model or a guard.
     logger.info(
@@ -254,6 +263,7 @@ class LineupDerivation:
         self.dropped: List[str] = []       # what a guard refused, for the log
 
 
+@limits.within_name_search
 def _derive_players(result: Dict[str, Any], req: LineupRequest) -> LineupDerivation:
     """The COMPLETE post-model derivation, in one place so the endpoint and
     the offline eval harness cannot drift: defensive shaping, names resolved

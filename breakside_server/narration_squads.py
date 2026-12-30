@@ -45,6 +45,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
@@ -218,7 +219,15 @@ async def extract_squads(
         logger.exception("Squad extraction LLM call failed")
         return SquadsResponse(squads=unchanged, error=MODEL_FAILED)
 
-    d = _derive_squads(result, req)
+    try:
+        # In a worker thread: how long this takes follows the model's reply,
+        # and the event loop serves every other request meanwhile.
+        d = await run_in_threadpool(_derive_squads, result, req)
+    except limits.NameSearchTooLarge:
+        # A reply that names far more people than a coach says in one
+        # recording: not worked out, and answered as a failed model call.
+        logger.warning("Squads: the reply asks for more name searching than one request may do")
+        return SquadsResponse(squads=unchanged, error=MODEL_FAILED)
     # Counts only — no names, no transcript: enough to tell, from the log,
     # whether a "that didn't work" was the recognizer, the model or a guard.
     logger.info(
@@ -324,6 +333,7 @@ class SquadDerivation:
         self.dropped: List[str] = []       # what a guard refused, for the log
 
 
+@limits.within_name_search
 def _derive_squads(result: Dict[str, Any], req: SquadsRequest) -> SquadDerivation:
     """The complete post-model derivation for /squads, in one place (the
     same reason as _derive_players): shape the reply defensively, resolve

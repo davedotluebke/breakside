@@ -40,9 +40,11 @@ logger = logging.getLogger(__name__)
 # Dual-import pattern, mirroring narration.py / the rest of the backend.
 try:
     from narration import _last_json_object  # type: ignore
+    import narration_limits as limits  # type: ignore
     from narration_limits import GenderGroup, JerseyNumber, PlayerName  # type: ignore
 except ImportError:
     from breakside_server.narration import _last_json_object  # type: ignore
+    from breakside_server import narration_limits as limits  # type: ignore
     from breakside_server.narration_limits import (  # type: ignore
         GenderGroup, JerseyNumber, PlayerName,
     )
@@ -410,7 +412,9 @@ def _closest_roster_name(heard: str, roster) -> Optional[str]:
     """
     norm = _normalize_name(heard)
     forms = {norm} | {t for t in norm.split() if len(t) >= 3}
-    forms = {f for f in forms if len(f) >= 3}
+    # Nothing longer than a roster name can be is anybody's name, and the
+    # length keeps one comparison small.
+    forms = {f for f in forms if 3 <= len(f) <= limits.MAX_NAME_CHARS}
     if not forms:
         return None
     scored = []
@@ -421,6 +425,10 @@ def _closest_roster_name(heard: str, roster) -> Optional[str]:
             if n:
                 cands.add(n)
                 cands.update(n.split())
+        # Measured per request and refused past the request's bound
+        # (narration_limits.py): how much of this a reply asks for is the
+        # model's doing, not the coach's.
+        limits.count_name_search(forms, cands)
         best = max((_name_similarity(f, c) for f in forms for c in cands), default=0.0)
         scored.append((best, p.name))
     scored.sort(key=lambda t: t[0], reverse=True)
