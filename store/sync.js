@@ -22,6 +22,7 @@ import { showControllerToast } from '../game/controllerState.js';
 import { mergePendingNextLine } from './pendingLineLogic.js';
 import { newerSquadDefinition, applySquadDefinition, squadDefinition } from './scrimmage.js';
 import { makeAuthFetch } from './authFetchLogic.js';
+import { syncAnswer, makeQueuePause } from './syncQueuePolicy.js';
 import { log } from '../utils/logger.js';
 import { resolveApiOverride } from '../utils/apiOrigin.js';
 import { newIdTable, toIdTable } from '../utils/idTable.js';
@@ -221,6 +222,16 @@ let isOnline = navigator.onLine;
 let isSyncing = false;
 let syncQueue = loadSyncQueue();
 
+// The queue sends nothing before this moment, on the performance.now() clock.
+// Set when a server asks for a wait (holdSyncQueueAsAsked); 0, or in the
+// past, the rest of the time.
+let syncNotBefore = 0;
+// The one timer for the queue's next pass (scheduleSyncPass).
+let syncPassTimer = null;
+// The run of answers that asked for a wait, and how long each one holds the
+// queue off (store/syncQueuePolicy.js).
+const queuePause = makeQueuePause();
+
 // Local entity caches (for offline-created entities)
 let localPlayers = loadLocalPlayers();
 let localTeams = loadLocalTeams();
@@ -371,12 +382,68 @@ function quarantineSyncItem(item) {
 }
 
 /**
+ * Set the queue's next pass. There is one timer: setting it again moves it.
+ * @param {number} ms - from now
+ */
+function scheduleSyncPass(ms) {
+    clearTimeout(syncPassTimer);
+    syncPassTimer = setTimeout(() => {
+        syncPassTimer = null;
+        processSyncQueue();
+    }, Math.max(0, ms));
+}
+
+/**
+ * A server answered a change with a request to wait (429, 502, 503 or 504;
+ * store/syncQueuePolicy.js). Hold the queue off for as long as the answer
+ * asks: its Retry-After header, or without one a pause that doubles with each
+ * such answer in a row. A wait already in force is not cut short.
+ *
+ * The answer says nothing about the change, so its queued item keeps its
+ * place and its tries. What happened is noted on it for the pending-sync
+ * dialog (teams/syncStatusUI.js), which shows `lastError` and counts only
+ * `retryCount` as failed attempts.
+ *
+ * @param {number} status - the answer's status
+ * @param {string|null} retryAfter - its Retry-After header, if it had one
+ * @param {string} type - the queued item's entity type
+ * @param {string} id - the queued item's entity id
+ */
+function holdSyncQueueAsAsked(status, retryAfter, type, id) {
+    const pause = queuePause.next(retryAfter);
+    syncNotBefore = Math.max(syncNotBefore, performance.now() + pause);
+
+    const queueItem = syncQueue.find(q => q.type === type && q.id === id);
+    if (queueItem) {
+        queueItem.lastError = `Server returned ${status} and asks to wait; next try in ${Math.round(pause / 1000)} s`;
+        queueItem.lastAttemptAt = Date.now();
+        saveSyncQueue();
+    }
+    log(`⏳ Server returned ${status} and asks to wait: the sync queue holds off for ${pause} ms`);
+}
+
+/**
  * Process the sync queue in dependency order: players → teams → games
+ *
+ * Anything may call this at any time (a new item, the `online` event, a
+ * refresh, the queue's own timer). A call while a pass is running, or before
+ * a wait a server asked for is over, returns without sending anything.
  */
 async function processSyncQueue() {
     if (isSyncing || syncQueue.length === 0 || !isOnline) return;
-    
+
+    // A server asked for a wait and it is not over. Whoever is asking, nothing
+    // is sent (a new item waits with the rest); the pass comes when it is.
+    const stillToWait = syncNotBefore - performance.now();
+    if (stillToWait > 0) {
+        scheduleSyncPass(stillToWait);
+        return;
+    }
+
     isSyncing = true;
+    // This is the pass a pending timer was set for.
+    clearTimeout(syncPassTimer);
+    syncPassTimer = null;
     log(`🔄 Processing ${syncQueue.length} items in sync queue...`);
     
     // Sort queue by type (players first, then teams, then events, then games)
@@ -398,6 +465,10 @@ async function processSyncQueue() {
         try {
             await syncQueueItem(item);
 
+            // The server is storing changes: the next answer that asks for a
+            // wait is the first of its run.
+            queuePause.reset();
+
             // Remove THIS item on success, not every item for the entity. A
             // save made while it was in flight replaced it in the queue with
             // a newer snapshot (addToSyncQueue), and removing by type and id
@@ -413,6 +484,17 @@ async function processSyncQueue() {
             if (!superseded) clearLocalOnlyFlag(item.type, item.id);
 
         } catch (error) {
+            // The server, or the proxy in front of it, answered with a request
+            // to wait: a server that asks a client to slow down, or one that
+            // is restarting. Not the item's fault, and not the network's: the
+            // item keeps its tries and the app stays online. Stop here (the
+            // next item would meet the same answer) and hold the queue off
+            // for as long as the answer asks.
+            if (typeof error.status === 'number' && syncAnswer(error.status) === 'wait') {
+                holdSyncQueueAsAsked(error.status, error.retryAfter, item.type, item.id);
+                break;
+            }
+
             console.error(`❌ Failed to sync ${item.type} ${item.id}:`, error);
 
             // A connectivity failure isn't the item's fault — stop processing
@@ -470,11 +552,12 @@ async function processSyncQueue() {
     }
     
     isSyncing = false;
-    
+
     // What is left: an item that failed is retried after a delay; anything
     // queued while this pass was running has not been tried yet and goes now.
+    // Neither comes before a wait a server asked for is over.
     if (syncQueue.length > 0 && isOnline) {
-        setTimeout(processSyncQueue, failed ? 5000 : 0);
+        scheduleSyncPass(Math.max(failed ? 5000 : 0, syncNotBefore - performance.now()));
     }
 }
 
@@ -582,9 +665,14 @@ async function syncQueueItem(item) {
     
     if (!response.ok) {
         const errorText = await response.text();
-        throw new Error(`Server returned ${response.status}: ${errorText}`);
+        const error = new Error(`Server returned ${response.status}: ${errorText}`);
+        // What the answer was, for processSyncQueue: not every answer is
+        // about the item (store/syncQueuePolicy.js).
+        error.status = response.status;
+        error.retryAfter = response.headers.get('Retry-After');
+        throw error;
     }
-    
+
     const result = await response.json();
     log(`✅ Synced ${type} ${id}:`, result);
 
@@ -1982,12 +2070,14 @@ function adoptServerSquadDefinition(game, gameData) {
  * gets the stored definition back (the server may re-stamp the snapshot);
  * when the request cannot reach the server it goes on the sync queue under
  * its own type, so an edit made at a field with no signal lands when the
- * signal returns. The local game cache is updated either way, so a half
- * loaded before its first sync landed shows the new squad too.
+ * signal returns. The same when the server asks to wait (a 429 among the
+ * 4xx; store/syncQueuePolicy.js) or is unwell: queued, and the queue holds
+ * off for as long as the answer asks. The local game cache is updated either
+ * way, so a half loaded before its first sync landed shows the new squad too.
  * @param {string} gameId
  * @param {{rosterSnapshot: object, team: string, opponent: string, scrimmageName: string|null}} definition
  * @returns {Promise<object|null>} the stored definition, or null when queued
- * @throws when the server rejects the edit (a 4xx): the caller reports it
+ * @throws when the server rejects the edit (any other 4xx): the caller reports it
  */
 async function patchScrimmageGame(gameId, definition) {
     if (!gameId || !definition) return null;
@@ -1996,6 +2086,9 @@ async function patchScrimmageGame(gameId, definition) {
         Object.assign(localGames[gameId], definition);
         saveLocalGames();
     }
+
+    // The answer, when it was a request to wait.
+    let askedToWait = null;
 
     if (isOnline) {
         try {
@@ -2007,16 +2100,22 @@ async function patchScrimmageGame(gameId, definition) {
                 log(`📤 Squads updated on the server for ${gameId}`);
                 return await response.json();
             }
-            if (response.status >= 400 && response.status < 500) {
+            if (syncAnswer(response.status) === 'wait') {
+                askedToWait = response;
+            } else if (response.status >= 400 && response.status < 500) {
                 throw new Error(`Server returned ${response.status}: ${await response.text()}`);
             }
-            // 5xx: the server is there but unwell — queue and retry below.
+            // Asked to wait, or another 5xx (the server is there but unwell):
+            // queue and retry below.
         } catch (error) {
             if (!isOfflineError(error)) throw error;
         }
     }
 
     addToSyncQueue('squad', 'patch', gameId, definition);
+    if (askedToWait) {
+        holdSyncQueueAsAsked(askedToWait.status, askedToWait.headers.get('Retry-After'), 'squad', gameId);
+    }
     if (isOnline) processSyncQueue();
     return null;
 }
@@ -2029,8 +2128,10 @@ async function patchScrimmageGame(gameId, definition) {
  * The server keeps the first end it is given, and its merge keeps the stamp
  * through the tracking coach's next full sync; that coach's phone leaves the
  * game screen on its next refresh, as when another coach ends the game from
- * inside. Online: sent now (a 4xx is thrown for the caller to report).
- * Offline, or the server unwell: queued as an 'end' item and retried.
+ * inside. Online: sent now (a 4xx is thrown for the caller to report, but
+ * for a 404 and a 429). Offline, the server unwell, or the server asking to
+ * wait (a 429 among the 4xx; store/syncQueuePolicy.js): queued as an 'end'
+ * item and retried, after as long as the answer asks.
  * @param {string} gameId
  * @param {string} gameEndTimestamp - ISO
  * @returns {Promise<string|null>} the stamp the server stored, or null when queued
@@ -2043,6 +2144,9 @@ async function endGameOnCloud(gameId, gameEndTimestamp) {
         localGames[gameId].gameEndTimestamp = gameEndTimestamp;
         saveLocalGames();
     }
+
+    // The answer, when it was a request to wait.
+    let askedToWait = null;
 
     if (isOnline) {
         try {
@@ -2061,16 +2165,21 @@ async function endGameOnCloud(gameId, gameEndTimestamp) {
                 // first sync (the in-game End Game ends both halves). Queue
                 // the end; it lands right after the create does.
                 log(`📤 Game ${gameId} is not on the server yet — queueing its end`);
+            } else if (syncAnswer(response.status) === 'wait') {
+                askedToWait = response;
             } else if (response.status >= 400 && response.status < 500) {
                 throw new Error(`Server returned ${response.status}: ${await response.text()}`);
             }
-            // 404 or 5xx: queue and retry below.
+            // 404, asked to wait, or another 5xx: queue and retry below.
         } catch (error) {
             if (!isOfflineError(error)) throw error;
         }
     }
 
     addToSyncQueue('end', 'patch', gameId, body);
+    if (askedToWait) {
+        holdSyncQueueAsAsked(askedToWait.status, askedToWait.headers.get('Retry-After'), 'end', gameId);
+    }
     if (isOnline) processSyncQueue();
     return null;
 }
