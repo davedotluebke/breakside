@@ -495,15 +495,15 @@ class TestPlayersAnAccountAdds:
 class TestPicturesFetched:
     @pytest.fixture
     def fetches(self, monkeypatch):
-        """The fetch itself, replaced: the addresses it was asked for."""
+        """The errand itself, replaced: the addresses it was sent to."""
         from routers import misc
         asked = []
 
-        async def icon_from(url):
+        async def icon_from(url, who):
             asked.append(url)
             return "data:image/png;base64,AAAA"
 
-        monkeypatch.setattr(misc.image_fetch, "icon_from", icon_from)
+        monkeypatch.setattr(misc.image_errand, "icon_from", icon_from)
         return asked
 
     def fetch(self, client, n=1):

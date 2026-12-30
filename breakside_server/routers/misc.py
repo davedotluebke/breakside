@@ -82,7 +82,8 @@ async def proxy_image(body: dict = Body(...), user: dict = Depends(get_current_u
     address that is not allowed or gave no usable picture, 504 when it took
     too long, 503 (with Retry-After) when the server is busy fetching others
     or the caller's last one is still under way, 503 when the server cannot
-    process pictures.
+    process pictures. 429 (with Retry-After) when the caller has had its
+    pictures for this minute or this day (quotas.py).
     """
     url = body.get("url") if isinstance(body, dict) else None
     if not url:
