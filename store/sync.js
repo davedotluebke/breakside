@@ -340,9 +340,11 @@ function noteStored(type, id) {
  * Whether the server's answer to a question asked at `askedAt`
  * (performance.now()) can be from before a change to the entity made on this
  * device. It can, unless this device knew by then that the change was stored:
- * the change may be waiting still, or its upload and the question crossed. For
- * a team the `updatedAt` in the answer does not tell, because a change leaves
- * the one on this device at its old value (syncTeamToCloud).
+ * the change may be waiting still, or its upload and the question crossed. The
+ * `updatedAt` in the answer does not tell. A change to a team leaves the one
+ * on this device at its old value (syncTeamToCloud). And the server writes its
+ * times without a time zone, which are read as local ones here: to a device
+ * west of the server, they look hours newer than they are.
  */
 function answerMayPredateChange(type, id, askedAt) {
     return hasPendingSync(type, id) || (lastStoredAt.get(`${type}:${id}`) ?? -Infinity) >= askedAt;
@@ -2330,8 +2332,8 @@ async function deleteGameFromCloud(gameId) {
 /**
  * Sync teams the user has access to from the server.
  * Called after login to pull down any teams the user is a member of.
- * Also syncs players for each team. What this device changed on a team is not
- * undone by an answer from before the change (answerMayPredateChange).
+ * Also syncs players for each team. A change made on this device is not undone
+ * by an answer from before it (answerMayPredateChange).
  * @returns {Promise<object>} Result with synced teams count
  */
 async function syncUserTeams() {
@@ -2540,7 +2542,8 @@ async function syncUserTeams() {
                                     const serverPlayerUpdated = new Date(serverPlayer.updatedAt || 0);
                                     const localPlayerUpdated = new Date(existingPlayer.updatedAt || 0);
                                     
-                                    if (serverPlayerUpdated > localPlayerUpdated) {
+                                    if (serverPlayerUpdated > localPlayerUpdated
+                                            && !answerMayPredateChange('player', serverPlayer.id, playersAskedAt)) {
                                         // Preserve local stats that aren't synced
                                         const localStats = {
                                             totalPointsPlayed: existingPlayer.totalPointsPlayed,

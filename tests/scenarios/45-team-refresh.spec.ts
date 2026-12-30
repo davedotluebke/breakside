@@ -28,6 +28,7 @@ function coach() {
 }
 
 const TEAM_UPLOADS = /\/api\/teams$/;
+const PLAYER_UPLOADS = /\/api\/players$/;
 const TEAMS_LIST = /\/api\/auth\/teams$/;
 const PLAYERS_LIST = /\/api\/teams\/[^/]+\/players$/;
 
@@ -98,6 +99,14 @@ async function takeOff(page: Page, name: string) {
   await page.locator('#rosterList').getByText(name).click();
   await page.click('#editPlayerDeleteBtn');
   await expect(page.locator('#rosterList').getByText(name)).toHaveCount(0);
+}
+
+/** Give a player another number, as a coach does it. */
+async function giveNumber(page: Page, name: string, number: string) {
+  await page.locator('#rosterList').getByText(name).click();
+  await page.fill('#editPlayerNumber', number);
+  await page.click('#editPlayerConfirmBtn');
+  await expect(page.locator('#editPlayerDialog')).toBeHidden();
 }
 
 /** Erase a player for good, as a coach does it. */
@@ -296,6 +305,38 @@ test.describe('a refresh of the teams', () => {
 
     expect((await refreshed).success).toBe(true);
     expect(await keptHere(page, teamId)).toBe('[]');
+  });
+
+  // The server writes its times without a time zone, and the app reads them as
+  // local ones. To a coach west of the server, a stored player looks hours
+  // newer than an edit made a moment ago.
+  test.describe('for a coach west of the server', () => {
+    test.use({ timezoneId: 'Pacific/Honolulu' });
+
+    test('leaves a player alone while an edit of them is waiting', async ({ page }) => {
+      const teamId = await teamWithAlice(page);
+      const upload = await holdUploads(page, PLAYER_UPLOADS);
+
+      await giveNumber(page, 'Alice', '8');
+      expect((await refresh(page)).success).toBe(true);
+      expect(await rosterHere(page, teamId)).toEqual(['Alice 8']);
+      upload.open();
+      await everythingStored(page);
+    });
+
+    test('does not take over a player from an answer from before the edit', async ({ page }) => {
+      const teamId = await teamWithAlice(page);
+      const answers = await holdAnswers(page, PLAYERS_LIST);
+
+      const refreshed = refresh(page);
+      await answers.answered;
+      await giveNumber(page, 'Alice', '8');
+      await everythingStored(page);
+      answers.release();
+
+      expect((await refreshed).success).toBe(true);
+      expect(await rosterHere(page, teamId)).toEqual(['Alice 8']);
+    });
   });
 
   test('still takes over what another coach changed', async ({ page }) => {
