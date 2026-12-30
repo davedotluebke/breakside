@@ -66,7 +66,7 @@
                 see it, and what you can do about it. It should take about two minutes to read.
             </p>
             <p>
-                <strong>Last updated: 29 Dec 2026.</strong> Breakside is beta software and
+                <strong>Last updated: 30 Dec 2026.</strong> Breakside is beta software and
                 changes often; this page describes it as of that date.
             </p>
         </div>
@@ -621,17 +621,23 @@
                             deleted after 30 days.
                         </li>
                         <li>
-                            <strong>A held message.</strong> A message is held for a coach to look
-                            at, and not passed on, when for instance its sender is neither a
+                            <strong>A held message.</strong> A message can be held for a coach to
+                            look at, and not passed on: when for instance its sender is neither a
                             coach nor an active contact of the team, the list's settings do not
-                            let that sender write to it, or it fails the checks that it comes
-                            from the sender it names.
-                            The team's coaches are usually told by email, in a notice that gives
-                            the sender's name and address, the subject and the opening of the
-                            message (about 300 characters). A held message is removed once it is
-                            14 days old, at the first of these to come: a coach opens the team's
+                            let that sender write to it, the checks made when it arrives do not
+                            confirm that it comes from the sender it names, or the team's lists
+                            have sent as much mail as they may for the time being. The team's
+                            coaches are usually told by email, in a notice that gives the
+                            sender's name and address, the subject and the opening of the
+                            message (about 300 characters). A held message stays until a coach
+                            delivers or discards it. One that is still there after 14 days is
+                            removed at the first of these to come: a coach opens the team's
                             email lists, another message is held for the team, one of the
-                            team's players is erased, or the server is restarted.
+                            team's players is erased, or the server is restarted. When there is
+                            no room for more held messages, older ones are discarded before
+                            their time to make room, or the new one is not kept. The activity
+                            log says so, unless hundreds of messages came in that day, and the
+                            coaches are usually told by email, about once a day at most.
                         </li>
                         <li>
                             <strong>The activity log.</strong> For each of the team's list
@@ -640,17 +646,19 @@
                             is, the subject, the list, when, what happened to the message, to how
                             many addresses it went (for a player's address, how many of those
                             copies were the player's, the parents' and the coaches'), and the
-                            message's technical marks (its ids, how it reached the server, and
-                            the results of the spam and sender checks). The log is kept until
-                            the team is erased.
+                            message's technical marks (its ids, how it reached the server, which
+                            mail service it came from, and the results of the spam and sender
+                            checks). When hundreds of messages are held or not kept within a
+                            day, the later ones may get no line. The log is kept until the team
+                            is erased.
                         </li>
                         <li>
-                            <strong>Delivery records.</strong> Which addresses each relayed
-                            message went to, a coach's among them, for which of the team's lists,
-                            and what became of it at each, is recorded too. A record of that kind
-                            is deleted once it is three to
-                            four months old, the next time a message goes out through the team's
-                            lists; a team that sends nothing more keeps what it has.
+                            <strong>Delivery records.</strong> Which message went to which
+                            addresses, a coach's among them, for which of the team's lists, and
+                            what became of it at each, is recorded too. A record of that kind
+                            is deleted once it is three to four months old, the next time a
+                            message goes out through the team's lists; a team that sends nothing
+                            more keeps what it has.
                         </li>
                     </ul>
                 </div>
@@ -662,31 +670,33 @@
                     <p>
                         When a message cannot be delivered to an address, or the person who
                         received it reports it as unwanted, the address is marked wherever it
-                        stands in a contact list, in every team that has it and not only the
-                        team whose message it was. The mark holds when, what kind of failure or
-                        report it was, up to 200 characters of the reason the receiving mail
-                        service gave, and, where that is known, which message it was. Each of
-                        those teams' logs keeps a line for it as well, naming the address.
+                        stands among the contacts of the team whose message it was, those on
+                        the list for a tournament or trip included. Since 30 December 2026
+                        nothing is marked in other teams. The mark holds when, what kind of
+                        failure or report it was, up to 200 characters of the reason the
+                        receiving mail service gave, and, where that is known, which message it
+                        was. The team's activity log keeps a line for it as well, naming the
+                        address.
                     </p>
                     <p>
-                        While a mark records a permanent failure or a report, list mail does not
-                        go to that address by way of that contact. A mark belongs to the entry
-                        it was put on, so the address can still get list mail another way. A
-                        team's coaches get its list mail as members of the team, and that way
-                        looks at no marks, so an address that is also a coach's goes on
-                        receiving it. And the same address entered again afterwards (as another
-                        kind of contact, on the list for a tournament or trip, or in the same
-                        contact after it had been taken out) starts without a mark.
+                        While a mark records a permanent failure or a report, none of that
+                        team's list mail goes to the address, whichever contact it stands on. A
+                        contact entered later with the same address gets none either. Nor does
+                        a coach whose own address is marked, because it is a contact's address
+                        too, and such a coach is not sent the notices of held messages. A
+                        temporary failure stops nothing.
                     </p>
                     <p>
-                        A mark stays until a coach clears it, the address or its contact is
-                        removed, or a later failure or report for the same address takes its
-                        place, whatever kind either is: a temporary failure recorded later
-                        takes the place of a permanent one or of a report, and list mail goes
-                        to the address again. A coach's address is taken from the team's
-                        members and not from a contact list, so it gets a mark and a line of
-                        this kind only where a coach has also entered it as a contact, for
-                        instance as a parent.
+                        A mark stays until a coach clears it, which clears it on every contact
+                        of the team that has the address, or until the address or its contact is
+                        removed; an address entered again after that starts without one, unless
+                        it still stands, marked, on another of the team's contacts. A later
+                        failure or report for the same address takes the place of a mark only if
+                        it is as serious or more so: a temporary failure does not replace a
+                        permanent one, and only another report replaces a report. A coach's
+                        address is taken from the team's members and not from the contacts, so
+                        it gets a mark and a line of this kind only where a coach has also
+                        entered it as a contact, for instance as a parent.
                     </p>
                 </div>
             </article>
@@ -753,10 +763,11 @@
                             a message that is being held. Nothing in it is changed. One that was
                             sent to the player's list address, or came from the player's or that
                             parent's email addresses, is removed (above); any other stays until
-                            a coach deals with it or it is 14 days old. Breakside tells you
-                            before you confirm how many there are and, where the player's name
-                            or nickname is two words or more, how many of them spell it out in
-                            the subject; a single word is not looked for in a held message;
+                            a coach deals with it, it is 14 days old, or it makes room for
+                            another. Breakside tells you before you confirm how many there are
+                            and, where the player's name or nickname is two words or more, how
+                            many of them spell it out in the subject; a single word is not
+                            looked for in a held message;
                         </li>
                         <li>
                             mail that arrives afterwards. A message sent to the erased player's
@@ -876,7 +887,8 @@
                             look at is removed once it is 14 days old, at the first of these to
                             come: a coach opens the team's email lists, another message is held
                             for the team, one of the team's players is erased, or the server is
-                            restarted. The record of where each relayed message was
+                            restarted. It can go sooner, when there is no room for more held
+                            messages. The record of where each relayed message was
                             delivered is deleted once it is three to four months old, the next
                             time a message goes out through the team's lists. The team's activity
                             log is kept until the team is erased. What each of these holds, what
@@ -890,14 +902,16 @@
                             page the request came from where the browser names one, and the web
                             address that was asked for. That address can contain the internal ID
                             of a team, a player, a game or an event (IDs are built from names), an
-                            invite code or a share link's code, and, when a coach looks up an
-                            email address in a team's email lists, that email address in full. The
-                            server also notes what it does as it works, such as a line for a
-                            message relayed to a team's email list, with the list's address and
-                            the sender's address shortened to its first letter or two and its
-                            domain. Nothing in this log is kept longer than 30 days. An erasure
-                            does not reach it, so the internal ID of an erased player, or an email
-                            address that was looked up, can stand there for up to 30 days.
+                            invite code or a share link's code, and, with an older version of the
+                            app, an email address in full: one that a coach looks up in a team's
+                            email lists. The current version keeps it out of the web address, and
+                            so out of this log. The server also notes what it does as it works,
+                            such as a line for a message relayed to a team's email list, with the
+                            list's address and the sender's address shortened to its first letter
+                            or two and its domain. Nothing in this log is kept longer than 30
+                            days. An erasure does not reach it, so the internal ID of an erased
+                            player, or an email address that was looked up with an older version,
+                            can stand there for up to 30 days.
                         </li>
                         <li>
                             <strong>What is remembered of a deletion.</strong> A note of each

@@ -1891,6 +1891,9 @@ Bigger asks, deferred until current themes settle.
 - [ ] Bulk invite (upload CSV of emails)
 - [ ] Team admin role (separate from coach)
 - [ ] Invite analytics dashboard
+- [ ] Email Lists: discard several held messages at once, and show the ones
+      from people in the directory first. The other open items of the lists
+      are in TODO.Comms.md § Phase 0
 
 ### Player Features
 - [ ] Player ↔ User account linking

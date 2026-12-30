@@ -277,8 +277,11 @@ test('the other id-keyed tables of the screens are made the same way', () => {
     assert.match(source('teams/eventRoster.js'), /eventRosterOverrides = newIdTable\(\)/);
     assert.ok(!/eventRosterOverrides = \{\}/.test(source('teams/eventRoster.js')));
     assert.match(source('teams/teamMail.js'), /const byPlayer = newIdTable\(\)/);
-    for (const table of ['KIND_LABELS', 'LIST_LABELS', 'LIST_BLURBS', 'REASON_LABELS']) {
+    for (const table of ['KIND_LABELS', 'LIST_LABELS', 'LIST_BLURBS']) {
         assert.match(source('teams/teamMail.js'), new RegExp(`const ${table} = toIdTable\\(\\{`), table);
+    }
+    for (const table of ['REASON_LABELS', 'HELD_ADVICE']) {
+        assert.match(source('teams/mailReasons.js'), new RegExp(`const ${table} = toIdTable\\(\\{`), table);
     }
 });
 

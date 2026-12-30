@@ -16,15 +16,17 @@ import { showTeamSettingsScreen, getTeamSettingsReturnScreen } from './teamSetti
 import { parseEmailList } from './mailAddressInput.js';
 import { matches, contactFields, playerFields, highlight, looksLikeAddress, joinLabels, tokens } from './mailSearch.js';
 import { deliverySummary, recipientStatus, recipientWho } from './mailDelivery.js';
+import { reasonLabel, heldReason, mayAddSender } from './mailReasons.js';
 // One escaper for text and for attribute values (utils/escapeHtml.js); the
 // two names say which position a value is going into.
 import { escapeHtml as esc, escapeAttr as escAttr, safeNumber } from '../utils/escapeHtml.js';
 import { newIdTable, toIdTable } from '../utils/idTable.js';
 
 // The label tables are looked up with a word from a server reply (a contact's
-// kind, a list's kind, the reason a message was held), so they are tables
-// without a prototype (utils/idTable.js): a word they do not hold has no
-// label, and the caller shows the word itself, as text.
+// kind, a list's kind), so they are tables without a prototype
+// (utils/idTable.js): a word they do not hold has no label, and the caller
+// shows the word itself, as text. The words for a reason (why a message was
+// held or dropped) are in teams/mailReasons.js.
 const KIND_LABELS = toIdTable({
     coach: 'Coach', guardian: 'Parent / guardian', player: 'Player', manager: 'Team manager', other: 'Other',
 });
@@ -40,25 +42,6 @@ const LIST_BLURBS = toIdTable({
     player: 'One address per player: the player (if they have an address), all of their guardians, and every coach.',
 });
 const POSTER_KINDS = ['coach', 'manager', 'guardian', 'player', 'other'];
-const REASON_LABELS = toIdTable({
-    'unknown-sender': 'Sender not in the directory',
-    'not-allowed-to-post': 'Sender may not post to this list',
-    'not-on-event': 'Sender is not on this event\'s list',
-    'dmarc-fail': 'Possible spoof (sender domain check failed)',
-    'auth-fail': 'Possible spoof (both sender checks failed)',
-    'list-disabled': 'List is turned off',
-    'unknown-alias': 'No player has this address',
-    'too-many-recipients': 'Too many recipients',
-    'loop-own-header': 'Already relayed by Breakside (loop)',
-    'loop-precedence': 'Bulk or list mail',
-    'loop-auto-submitted': 'Auto-generated mail',
-    'loop-auto-reply': 'Auto-reply',
-    'loop-own-address': 'Sent from a list address',
-    'auto-delivery-report': 'Delivery report from a mail server (the bounce is noted on the contact)',
-    'auto-report': 'Automated report from a mail server',
-    'auto-mailer-daemon': 'Automated mail from a mail server',
-    'auto-null-sender': 'Automated mail (no sender address)',
-});
 
 let state = null;          // last /mail payload
 let busy = false;
@@ -71,6 +54,8 @@ let directorySort = loadDirectorySort();
 // place (a full re-render would steal the focus mid-tab), so the set only
 // matters when something structural re-renders the screen.
 const openEditors = new Set();
+// Held messages as their rows were last drawn, by id: `{ item, html }`.
+const heldRows = new Map();
 // Directory search (teams/mailSearch.js). One box above the Directory and
 // Player addresses cards filters both; a query that is an address also asks
 // the server what the relay would do with mail from it (the lookup banner).
@@ -227,7 +212,7 @@ function renderAddresses() {
     return `
         <div class="settings-section">
             <h3>Addresses</h3>
-            <p class="section-description">Mail sent to these addresses from anyone in the directory is relayed to the people on that list. Mail from anyone else is held for your review.</p>
+            <p class="section-description">Mail sent to these addresses from anyone who is active in the directory is relayed to the people on that list.${(state.events || []).length ? ' Pickup players and their parents can write to the list of their own event.' : ''} Mail from anyone else is held for your review. Mail that names someone in the directory can be held too, for instance when it cannot be confirmed who sent it.</p>
             ${row('Everyone', a.all, 'all')}
             ${a.apex && a.apex !== a.all ? row('Short form', a.apex) : ''}
             ${row('Parents', a.parents, 'parents')}
@@ -252,7 +237,7 @@ function renderQuarantine() {
     return `
         <div class="settings-section" id="mailQuarantineSection">
             <h3>Held messages${n ? ` <span class="mail-badge">${n}</span>` : ''}</h3>
-            <p class="section-description">Messages from addresses that are not in the directory, or that a list's policy does not allow. Release delivers the message; add the sender first if they belong on the team. Held messages are discarded after 14 days.</p>
+            <p class="section-description">Messages that wait for a coach, each with the reason it was held. Deliver sends one on to its list; Add &amp; deliver puts its sender in the directory as well. A held message is discarded after 14 days, or sooner when there is no room for more.</p>
             <div id="mailQuarantineList">${n ? '<p class="loading-message">Loading…</p>' : '<p class="info-message">Nothing held.</p>'}</div>
         </div>`;
 }
@@ -331,7 +316,9 @@ function matchCount(shown, total, noun) {
  * The lookup banner: when the query is an address, ask the server who
  * carries it and what the relay would do with mail from it. Debounced
  * while typing; immediate after a full render (the DOM was rebuilt) or
- * when the answer is already cached.
+ * when the answer is already cached. A question, but asked by POST: the
+ * address goes in the request's body and in no URL, because a log of
+ * requests keeps the URL.
  */
 function updateLookup(immediate = false) {
     clearTimeout(lookupTimer);
@@ -348,7 +335,7 @@ function updateLookup(immediate = false) {
         let r = lookupCache.get(q);
         try {
             if (!r) {
-                r = await api(`/lookup?email=${encodeURIComponent(q)}`);
+                r = await api('/lookup', { method: 'POST', body: JSON.stringify({ email: q }) });
                 lookupCache.set(q, r);
             }
         } catch (error) {
@@ -965,7 +952,8 @@ async function loadLog() {
     try {
         if (state.quarantineCount && qlist) {
             const q = await api('/quarantine');
-            qlist.innerHTML = q.items.length ? q.items.map(renderHeld).join('') : '<p class="info-message">Nothing held.</p>';
+            heldRows.clear();
+            qlist.innerHTML = q.items.length ? q.items.map(drawHeld).join('') : '<p class="info-message">Nothing held.</p>';
         }
         if (list) {
             const data = await api('/log?limit=40');
@@ -977,24 +965,59 @@ async function loadLog() {
     }
 }
 
+/** Who has an address in the directory as it is now, somebody active first; null when nobody has. */
+function contactWith(email) {
+    const address = String(email || '').trim().toLowerCase();
+    if (!address) return null;
+    const found = (state.contacts || []).filter(c => contactEmails(c).some(e => e.toLowerCase() === address));
+    return found.find(c => (c.status || 'active') === 'active') || found[0] || null;
+}
+
 function renderHeld(item) {
+    const contact = contactWith(item.from);
+    const why = heldReason(item, contact);
     return `
         <div class="member-item mail-held" data-held-id="${escAttr(item.id)}">
             <div class="member-info">
                 <div class="member-details">
                     <span class="member-name">${esc(item.subject || '(no subject)')}</span>
                     <span class="member-email">From ${senderLink(item.fromName, item.from)} to <code>${esc(item.list)}</code> · ${esc(fmtDate(item.at))}</span>
-                    <span class="member-email mail-reason">${esc(REASON_LABELS[item.reason] || item.reason || '')}</span>
+                    <span class="member-email mail-reason">${esc(why.label)}</span>
+                    ${why.advice ? `<span class="member-email mail-held-advice">${esc(why.advice)}</span>` : ''}
                     <div class="mail-held-preview" hidden></div>
                 </div>
             </div>
             <div class="mail-contact-actions">
                 <button class="icon-button" data-action="preview-held" data-id="${escAttr(item.id)}" title="Show the message"><i class="fas fa-eye"></i></button>
-                ${item.reason === 'unknown-sender' && item.from ? `<button class="invite-btn viewer-invite" data-action="release-add" data-id="${escAttr(item.id)}" data-from="${escAttr(item.from)}" data-name="${escAttr(item.fromName || '')}" title="Add the sender to the directory, then deliver"><i class="fas fa-user-plus"></i> Add &amp; deliver</button>` : ''}
+                ${mayAddSender(item, contact) ? `<button class="invite-btn viewer-invite" data-action="release-add" data-id="${escAttr(item.id)}" data-from="${escAttr(item.from)}" data-name="${escAttr(item.fromName || '')}" title="Add the sender to the directory, then deliver"><i class="fas fa-user-plus"></i> Add &amp; deliver</button>` : ''}
                 <button class="invite-btn coach-invite" data-action="release" data-id="${escAttr(item.id)}" title="Deliver this message"><i class="fas fa-paper-plane"></i> Deliver</button>
                 <button class="icon-button remove-member-btn" data-action="discard" data-id="${escAttr(item.id)}" title="Discard"><i class="fas fa-trash"></i></button>
             </div>
         </div>`;
+}
+
+/** A held message's markup, kept to tell later whether a change to the directory changes it. */
+function drawHeld(item) {
+    const html = renderHeld(item);
+    heldRows.set(item.id, { item, html });
+    return html;
+}
+
+/**
+ * A held message's row says how its sender stands in the directory, and an
+ * address that is saved in place can change that. Only the rows it changes
+ * are drawn again, so that a button being pressed in another one stays where
+ * it is, and a message that is being read stays open.
+ */
+function redrawHeld() {
+    for (const { item, html } of [...heldRows.values()]) {
+        const find = () => document.querySelector(`[data-held-id="${CSS.escape(item.id)}"]`);
+        const row = find();
+        if (!row || renderHeld(item) === html) continue;
+        const preview = row.querySelector('.mail-held-preview');
+        row.outerHTML = drawHeld(item);
+        find().querySelector('.mail-held-preview').replaceWith(preview);
+    }
 }
 
 /** A sender's name as a button that looks them up in the directory search (plain text when the address is unknown). */
@@ -1030,7 +1053,7 @@ function renderLogRow(e) {
             : `${e.reason || ''} bounce${e.reason === 'soft' ? ' (still delivering)' : ' (delivery stopped)'}`;
         title = e.detail || '';
     } else {
-        what = REASON_LABELS[e.reason] || e.reason || e.action;
+        what = reasonLabel(e.reason) || e.action;
     }
     return `<tr${bounced.length ? ' class="mail-log-warn"' : ''}><td>${icon}</td><td>${esc(fmtDate(e.at))}</td><td><code>${esc(e.list || '')}</code></td><td>${senderLink(e.fromName, e.from)}</td><td>${esc(e.subject || '')}</td><td title="${escAttr(title)}">${esc(what)}${delivery}</td></tr>`;
 }
@@ -1151,6 +1174,10 @@ async function onContentClick(event) {
             reportRelease(r);
             await refreshQuiet();
         } else if (action === 'release-add') {
+            // This press may have left a field that this very address was
+            // typed into. Once that is saved, the row says who has it.
+            await pendingSave;
+            if (contactWith(button.dataset.from)) return;
             const kind = prompt(`Add ${button.dataset.from} to the directory as which role?\n\nType: parent, manager or other`, 'parent');
             if (kind === null) return;
             const kinds = { parent: 'guardian', guardian: 'guardian', manager: 'manager', other: 'other' };
@@ -1205,7 +1232,7 @@ function reportRelease(r) {
     const first = r?.results?.[0];
     if (!first) return;
     if (first.action !== 'relay') {
-        alert(`The message was not delivered: ${REASON_LABELS[first.reason] || first.reason || first.action}.`);
+        alert(`The message was not delivered: ${reasonLabel(first.reason) || first.action}.`);
     }
 }
 
@@ -1480,13 +1507,14 @@ async function saveField(input) {
     }
 }
 
-/** Reflect a saved contact in `state` and in the row's summary, without re-rendering. */
+/** Reflect a saved contact in `state`, in the row's summary and in the held messages, without re-rendering. */
 function applyContactUpdate(contact, form) {
     const eventId = form?.dataset.event;
     const ev = eventId ? (state?.events || []).find(e => e.id === eventId) : null;
     const list = ev ? (ev.contacts || []) : (state?.contacts || []);
     const at = list.findIndex(c => c.id === contact.id);
     if (at >= 0) list[at] = { ...list[at], ...contact };
+    redrawHeld();
     const row = form?.closest('[data-contact-id]');
     if (!row) return;
     if (ev) {
