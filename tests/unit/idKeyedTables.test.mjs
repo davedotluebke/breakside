@@ -298,7 +298,7 @@ test('where a screen has no stats yet, the stand-in is a table without a prototy
         ['teams/eventRoster.js', /let eventPlayerStats = newIdTable\(\)/, /eventPlayerStats = \{\}/],
         ['teams/gameSummary.js', /\? getGamePlayerStats\(game\) : newIdTable\(\)/, /getGamePlayerStats\(game\) : \{\}/],
         ['teams/rosterManagement.js', /\? getGamePlayerStats\(currentGame\(\)\) : newIdTable\(\)/, /getGamePlayerStats\(currentGame\(\)\) : \{\}/],
-        ['teams/rosterManagement.js', /renderRosterTable\(scope, newIdTable\(\), true\)/, /renderRosterTable\(scope, \{\}, true\)/],
+        ['teams/rosterManagement.js', /renderRosterTable\(scope, newIdTable\(\), true\b/, /renderRosterTable\(scope, \{\}, true\b/],
         ['teams/rosterManagement.js', /_rosterStatsCache = \{ key: null, byId: newIdTable\(\) \}/, /byId: \{\}/],
     ];
     for (const [path, wanted, unwanted] of cases) {
