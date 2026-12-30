@@ -45,6 +45,7 @@ inbound_mod = import_server_module("mail.inbound")
 relay = import_server_module("mail.relay")
 rewrite = import_server_module("mail.rewrite")
 transport_mod = import_server_module("mail.transport")
+mail_storage = import_server_module("storage.mail_storage")
 
 logger = logging.getLogger(__name__)
 
@@ -93,14 +94,21 @@ async def configure_team_mail(
 
     Creating also gives every roster player an alias address."""
     _require_team(team_id)
-    try:
-        clean_slug = addresses.validate_slug(slug)
-    except addresses.AddressError as exc:
-        raise _bad_request(exc)
     existing = get_mail_directory(team_id)
+    clean_slug = addresses.normalize_slug(slug)
+    try:
+        # The name a team already has is not judged again, so a team keeps a
+        # name that a rule added since would refuse; a new one meets them all.
+        if existing is None or clean_slug != existing["slug"]:
+            clean_slug = addresses.validate_slug(slug)
+        if displayName is not None:
+            displayName = mail_storage.clean_display_name(displayName)
+    except ValueError as exc:  # AddressError is one
+        raise _bad_request(exc)
     try:
         if existing is None:
-            name = displayName if displayName is not None else get_team(team_id).get("name", clean_slug)
+            name = displayName if displayName is not None else mail_storage.clean_display_name(
+                get_team(team_id).get("name") or clean_slug, cut=True)
             create_mail_directory(team_id, clean_slug, name)
             directory_mod.ensure_player_aliases(team_id)
         else:

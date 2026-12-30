@@ -81,6 +81,26 @@ RESERVED = frozenset({
     "guardian", "guardians", "manager", "managers", "captain", "captains",
 })
 
+# Words no team's address name may carry, whole, between its hyphens:
+# ``billing``, ``teama-billing`` and ``billing-office`` are all refused. A
+# team's name is what a recipient reads first in the From line of its mail
+# (``team@<name>.<base>``), so it may not read as the service itself, as one
+# of a team's own lists, or as an office that asks for money or a password.
+# Only a team's name is held to this list; a player's or an event's address
+# name is held to RESERVED alone. One list, easy to change, and a name it
+# refuses by mistake can be written without the hyphen (``moralsupport``).
+SLUG_WORDS = frozenset({
+    "breakside",
+    "parent", "parents", "coach", "coaches", "staff", "player", "players",
+    "guardian", "guardians", "manager", "managers",
+    "admin", "administrator", "support", "helpdesk", "help", "info",
+    "noreply", "postmaster", "abuse", "official",
+    "security", "secure", "login", "signin", "password", "verify",
+    "verification", "confirm", "confirmation",
+    "account", "accounts", "billing", "invoice", "invoices",
+    "payment", "payments", "refund", "refunds",
+})
+
 SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SLUG_MIN, SLUG_MAX = 2, 24
 ALIAS_MIN, ALIAS_MAX = 1, 24
@@ -96,6 +116,27 @@ def _fold(text: str) -> str:
     return "".join(c for c in decomposed if not unicodedata.combining(c)).lower()
 
 
+_CONTROL_RUN_RE = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029]+")
+
+
+def one_line(text) -> str:
+    """``text`` as one line: every run of control characters (a line break of
+    any kind, a tab, a NUL) becomes one space, and the ends are trimmed.
+
+    Whatever goes into a header of an outgoing message passes through here:
+    a team's display name, a list's subject tag, a contact's or an event's
+    name, and the subject and the sender's name of the message being
+    relayed, where an encoded word can decode to a line break. The mail
+    library refuses to build a header from text that has one, so without
+    this a single name could stop every relay it appears in.
+    """
+    text = str(text or "")
+    cleaned = _CONTROL_RUN_RE.sub(" ", text)
+    if cleaned != text:
+        cleaned = re.sub(r" {2,}", " ", cleaned)
+    return cleaned.strip()
+
+
 def normalize_email(address: str) -> str:
     """Canonical form for comparing addresses: trimmed and lowercased.
 
@@ -106,9 +147,29 @@ def normalize_email(address: str) -> str:
     return (address or "").strip().lower()
 
 
+def normalize_slug(slug: str) -> str:
+    """``slug`` as it would be stored: trimmed, lowercased, accents stripped.
+    Says nothing about whether it may be used (``validate_slug``)."""
+    return _fold((slug or "").strip())
+
+
+def slugs_clash(a: str, b: str) -> bool:
+    """Whether two teams could not both hold these address names.
+
+    A team's name ends every one of its addresses in the list spelling
+    (``parents-teama@``, ``alice-teama@``) and inbound mail goes to the
+    longest name an address ends with. So when one name is the other with
+    something in front (``alice-teama`` and ``teama``), the longer one is
+    itself an address of the shorter (the player ``alice``) and takes every
+    address that ends with it. Storage refuses the pair, whichever name
+    comes second. The same name twice is not a clash: that is "taken".
+    """
+    return a != b and (a.endswith(f"-{b}") or b.endswith(f"-{a}"))
+
+
 def validate_slug(slug: str) -> str:
     """Return ``slug`` lowercased and stripped, or raise AddressError."""
-    slug = _fold((slug or "").strip())
+    slug = normalize_slug(slug)
     if not slug:
         raise AddressError("Team address name is required.")
     if len(slug) < SLUG_MIN or len(slug) > SLUG_MAX:
@@ -128,6 +189,11 @@ def validate_slug(slug: str) -> str:
             f"Team address name may not start with \"{head}-\"; that prefix "
             "is used for the team's lists."
         )
+    for word in slug.split("-"):
+        if word in SLUG_WORDS:
+            raise AddressError(
+                f"Team address name may not contain the word \"{word}\"; pick another name."
+            )
     return slug
 
 

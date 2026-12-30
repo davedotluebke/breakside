@@ -66,6 +66,10 @@ EVENT_CONTACT_KINDS = ("player", "guardian")
 
 QUARANTINE_TTL_DAYS = 14
 
+# A team's display name is the "via <name>" of every From line and the start
+# of every default subject tag.
+DISPLAY_NAME_MAX = 60
+
 _slugs = JsonIndex(
     path_getter=lambda: Path(MAIL_DIR) / "_slugs.json",
     lock_key="mail-slugs",
@@ -120,6 +124,15 @@ def _claim_slug(index: Dict[str, Any], slug: str, team_id: str) -> None:
     owner = index["bySlug"].get(slug)
     if owner and owner != team_id:
         raise ValueError(f"The address name \"{slug}\" is already in use by another team.")
+    # No two teams' names where one ends the other (``alice-teama`` beside
+    # ``teama``): the longer would be read as an address of the shorter.
+    # The team's own present name does not count; it is given up below.
+    for other, other_team in index["bySlug"].items():
+        if other_team != team_id and _addresses.slugs_clash(slug, other):
+            raise ValueError(
+                f"The address name \"{slug}\" is too close to another team's address name "
+                "(one would end with the other); pick another name."
+            )
     event_owner = (index.get("events") or {}).get(slug)
     if event_owner and event_owner.get("team") != team_id:
         raise ValueError(f"The address name \"{slug}\" is already in use by another team's event list.")
@@ -176,6 +189,19 @@ def _check_event_local(index: Dict[str, Any], local: str, team_id: str) -> None:
 # ==========================================================================
 # Directory
 # ==========================================================================
+
+def clean_display_name(value: Any, *, cut: bool = False) -> str:
+    """A display name as it is stored: one line, at most DISPLAY_NAME_MAX
+    characters. A longer one is refused, or with ``cut`` shortened: that is
+    for the default taken from the team's own name, which nobody typed here.
+    """
+    name = _addresses.one_line(value)
+    if len(name) > DISPLAY_NAME_MAX:
+        if not cut:
+            raise ValueError(f"Display name is too long ({DISPLAY_NAME_MAX} characters max).")
+        name = name[:DISPLAY_NAME_MAX].rstrip()
+    return name
+
 
 def default_lists(display_name: str) -> Dict[str, Dict[str, Any]]:
     """Per-list defaults for a new directory. See TODO.Comms.md § Phase 0.
@@ -262,6 +288,7 @@ def create_mail_directory(team_id: str, slug: str, display_name: str) -> Dict[st
     Raises:
         ValueError: slug already taken by another team, or directory exists.
     """
+    display_name = clean_display_name(display_name)
     with entity_lock(f"mail:{team_id}"):
         if _directory_file(team_id).exists():
             raise ValueError("Mail is already configured for this team.")
@@ -270,7 +297,7 @@ def create_mail_directory(team_id: str, slug: str, display_name: str) -> Dict[st
         directory = {
             "teamId": team_id,
             "slug": slug,
-            "displayName": display_name.strip() or slug,
+            "displayName": display_name or slug,
             "createdAt": _now(),
             "updatedAt": _now(),
             "lists": default_lists(display_name),
@@ -288,6 +315,8 @@ def update_mail_settings(team_id: str, *, slug: Optional[str] = None,
         FileNotFoundError: no directory for the team.
         ValueError: the new slug is taken.
     """
+    if display_name is not None:
+        display_name = clean_display_name(display_name)
     with entity_lock(f"mail:{team_id}"):
         directory = get_mail_directory(team_id)
         if directory is None:
@@ -305,7 +334,7 @@ def update_mail_settings(team_id: str, *, slug: Optional[str] = None,
                 _sync_event_locals(index, team_id, slug, [e["slug"] for e in directory.get("events", [])])
             directory["slug"] = slug
         if display_name is not None:
-            directory["displayName"] = display_name.strip() or directory["slug"]
+            directory["displayName"] = display_name or directory["slug"]
         _save_directory(directory)
         return directory
 
@@ -401,7 +430,7 @@ def update_mail_list(team_id: str, kind: str, updates: Dict[str, Any]) -> Dict[s
                         raise ValueError(f"Unknown poster kind(s): {', '.join(bad)}")
                     current["postPolicy"] = kinds
             elif field == "subjectTag":
-                tag = str(value or "").strip()
+                tag = _addresses.one_line(value)
                 if len(tag) > 40:
                     raise ValueError("Subject tag is too long (40 characters max).")
                 current["subjectTag"] = tag
@@ -454,7 +483,7 @@ def _clean_contact_updates(updates: Dict[str, Any]) -> Dict[str, Any]:
             raise ValueError(f"kind must be one of {', '.join(CONTACT_KINDS)}.")
         clean["kind"] = updates["kind"]
     if "name" in updates:
-        name = str(updates["name"] or "").strip()
+        name = _addresses.one_line(updates["name"])
         if not name:
             raise ValueError("Name is required.")
         if len(name) > 80:
@@ -713,7 +742,7 @@ def _clean_event_updates(updates: Dict[str, Any]) -> Dict[str, Any]:
     if "slug" in updates:
         clean["slug"] = _addresses.validate_event_slug(str(updates["slug"] or ""))
     if "name" in updates:
-        name = str(updates["name"] or "").strip()
+        name = _addresses.one_line(updates["name"])
         if not name:
             raise ValueError("Event name is required.")
         if len(name) > 60:
@@ -747,7 +776,7 @@ def _clean_event_updates(updates: Dict[str, Any]) -> Dict[str, Any]:
                     raise ValueError(f"Unknown poster kind(s): {', '.join(bad)}")
                 clean["postPolicy"] = kinds
         elif field == "subjectTag":
-            tag = str(value or "").strip()
+            tag = _addresses.one_line(value)
             if len(tag) > 40:
                 raise ValueError("Subject tag is too long (40 characters max).")
             clean["subjectTag"] = tag
