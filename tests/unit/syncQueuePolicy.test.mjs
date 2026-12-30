@@ -3,7 +3,7 @@
  * the queued change it answers, how a Retry-After header is read, and how
  * long the sync queue holds off after an answer that was not about the
  * change. store/sync.js applies these to the queue; the browser side is
- * tests/scenarios/39-sync-queue-waits.spec.ts.
+ * tests/scenarios/42-sync-queue-waits.spec.ts.
  *
  * Run: node --test 'tests/unit/*.test.mjs'
  */
