@@ -5,7 +5,7 @@
  */
 import {
     API_BASE_URL, getSyncStatus, processSyncQueue, syncUserTeams, pullFromCloud,
-    getSyncQueueItems, clearSyncQueue,
+    getSyncQueueItems, clearSyncQueue, getDeadLetterCount,
 } from '../store/sync.js';
 import { populateCloudTeamsAndGames } from './teamList.js';
 import { showControllerToast } from '../game/controllerState.js';
@@ -135,11 +135,40 @@ function resetSignOutButton() {
 }
 
 /**
+ * What this device holds that the cloud does not: changes waiting to be sent,
+ * and changes the queue gave up on and set aside after repeated errors
+ * (store/sync.js). A sign-out erases both.
+ */
+function unsyncedChanges() {
+    return { waiting: getSyncStatus().pendingCount || 0, setAside: getDeadLetterCount() };
+}
+
+/**
+ * Why there are unsynced changes, and what would help, for the question
+ * below. A change that was set aside is in no list the app shows and is not
+ * sent again, so neither a better connection nor a look at the list is
+ * offered for it.
+ */
+function whyUnsynced({ waiting, setAside }, isOnline) {
+    const aboutWaiting = isOnline
+        ? 'Syncing them just now didn\'t clear them — tap the Online status and use "View / Clear…" to see why.'
+        : 'You\'re offline. Reconnecting first would let them sync.';
+    if (setAside === 0) return aboutWaiting;
+
+    const one = setAside === 1;
+    if (waiting === 0) {
+        return `${one ? 'It was' : 'They were'} set aside after repeated errors and will not be sent again.`;
+    }
+    return `${setAside} of them ${one ? 'was' : 'were'} set aside after repeated errors and will not be sent again. `
+        + `About the rest: ${aboutWaiting}`;
+}
+
+/**
  * Gate sign-out on not silently destroying unsynced work.
  *
- * signOut() → clearLocalData() wipes teamsData and the sync queue, so a coach
- * who recorded a tournament with no signal and then tapped Sign Out lost the
- * games *and* the queue that would have uploaded them — no prompt, no warning.
+ * signOut() wipes teamsData and the sync queue, so a coach who recorded a
+ * tournament with no signal and then tapped Sign Out lost the games *and* the
+ * queue that would have uploaded them — no prompt, no warning.
  * (docs/offline-no-account-audit.md § 6.)
  *
  * When items are pending we first try to drain the queue, which is what the
@@ -150,19 +179,20 @@ function resetSignOutButton() {
  * @returns {Promise<boolean>} true if it's safe to proceed with signing out.
  */
 async function confirmSignOutWithPending() {
-    let pending = getSyncStatus().pendingCount || 0;
-    if (pending === 0) return true;
+    let unsynced = unsyncedChanges();
+    if (unsynced.waiting + unsynced.setAside === 0) return true;
 
     const isOnline = navigator.onLine;
 
     // Online: push first. processSyncQueue() attempts every queued item once
     // before returning (its 5s timer only re-tries what's left), so the count
-    // immediately after is an honest "what's genuinely stuck".
-    if (isOnline) {
+    // immediately after is an honest "what's genuinely stuck". It may be the
+    // try after which an item is set aside, so both are counted again.
+    if (isOnline && unsynced.waiting > 0) {
         const btn = document.getElementById('signOutBtn');
         if (btn) {
             btn.disabled = true;
-            btn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Syncing ${safeNumber(pending)}...`;
+            btn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Syncing ${safeNumber(unsynced.waiting)}...`;
         }
         try {
             await processSyncQueue();
@@ -171,18 +201,15 @@ async function confirmSignOutWithPending() {
         }
         resetSignOutButton();
 
-        pending = getSyncStatus().pendingCount || 0;
-        if (pending === 0) return true;
+        unsynced = unsyncedChanges();
     }
 
-    const noun = pending === 1 ? 'change has' : 'changes have';
-    const reason = isOnline
-        ? 'Syncing them just now didn\'t clear them — tap the Online status and use "View / Clear…" to see why.'
-        : 'You\'re offline. Reconnecting first would let them sync.';
+    const total = unsynced.waiting + unsynced.setAside;
+    if (total === 0) return true;
 
     return confirm(
-        `${pending} ${noun} not synced to the cloud yet.\n\n` +
-        `${reason}\n\n` +
+        `${total} ${total === 1 ? 'change has' : 'changes have'} not synced to the cloud yet.\n\n` +
+        `${whyUnsynced(unsynced, isOnline)}\n\n` +
         'Signing out erases all local data on this device, including these ' +
         'unsynced changes. This cannot be undone.\n\n' +
         'Sign out anyway?'

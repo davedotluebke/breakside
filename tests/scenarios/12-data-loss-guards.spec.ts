@@ -79,6 +79,47 @@ test.describe('sign-out guard', () => {
     await page.context().setOffline(false);
   });
 
+  test('asks about changes that were set aside after errors, and Cancel keeps them', async ({ page }) => {
+    await seedStorage(page, {
+      syncDeadLetter: [{ ...stuckGame('g1'), retryCount: 5, quarantinedAt: '2026-12-01T10:00:00.000Z' }],
+    });
+    await goToApp(page);
+    await expect(page.locator('#signOutBtn')).toBeVisible();
+
+    const dialogs = captureDialogs(page, false);
+    await page.click('#signOutBtn');
+    await expect.poll(() => dialogs.length, { timeout: 8_000 }).toBe(1);
+    expect(dialogs[0]).toContain('1 change has not synced to the cloud yet.');
+    expect(dialogs[0]).toContain('set aside after repeated errors');
+    expect(dialogs[0]).toContain('cannot be undone');
+    // Not a queue that a better connection would send, nor one to look at.
+    expect(dialogs[0]).not.toContain('Reconnecting');
+    expect(dialogs[0]).not.toContain('View / Clear');
+
+    await expect(page.locator('#signOutBtn')).toBeEnabled();
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('syncDeadLetter') || '[]').length)).toBe(1);
+  });
+
+  test('asks about one that is set aside by the last try before signing out', async ({ page }) => {
+    // The server refuses the change for good, but only once the app gets
+    // through to it: with Sign Out, which tries the queue once more.
+    let reachable = false;
+    await page.route('**/api/games/g1/**', route => (reachable
+      ? route.fulfill({ status: 400, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: '{"detail":"no"}' })
+      : route.abort()));
+    await seedStorage(page, { breakside_sync_queue: [{ ...stuckGame('g1'), retryCount: 4 }] });
+    await goToApp(page);
+    await expect(page.locator('#signOutBtn')).toBeVisible();
+
+    const dialogs = captureDialogs(page, false);
+    reachable = true;
+    await page.click('#signOutBtn');
+    await expect.poll(() => dialogs.length, { timeout: 8_000 }).toBe(1);
+    expect(dialogs[0]).toContain('1 change has not synced to the cloud yet.');
+    expect(dialogs[0]).toContain('set aside after repeated errors');
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('syncDeadLetter') || '[]').length)).toBe(1);
+  });
+
   test('does not prompt when nothing is pending', async ({ page }) => {
     await goToApp(page);
     await expect(page.locator('#signOutBtn')).toBeVisible();
