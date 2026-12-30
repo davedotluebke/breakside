@@ -35,7 +35,8 @@ import narration
 import narration_limits
 import narration_lineup
 from narration_limits import (
-    CLOSED_FOR_THE_DAY, DAY, DAY_REACHED, MINUTE, TOO_FAST, model_calls, speech_tokens,
+    CLOSED_FOR_THE_DAY, DAY, DAY_REACHED, MINUTE, TOO_FAST, TURNED_OFF, model_calls,
+    speech_tokens,
 )
 
 from conftest import (
@@ -255,7 +256,8 @@ class TestTheMintBudget:
         allow(everyone=0)
         resp = mint(client)
         assert resp.status_code == 429
-        assert resp.json() == {"detail": CLOSED_FOR_THE_DAY}
+        assert resp.json() == {"detail": TURNED_OFF}
+        assert "retry-after" not in resp.headers
         assert speech.requests == []
 
     def test_tokens_and_model_calls_are_counted_apart(self, client, speech, clock, allow,
@@ -299,11 +301,21 @@ class TestNoTokenWithoutAModelCallToFollow:
 
     def test_narration_closed_for_the_day_mints_nothing(self, client, speech, clock, allow,
                                                         allow_model_calls):
-        allow_model_calls(everyone=0)
+        allow_model_calls(everyone=1)
+        assert model_calls.take(NARRATION_OTHER_COACH["id"]) is None
         resp = mint(client)
         assert resp.status_code == 429
         assert resp.json() == {"detail": CLOSED_FOR_THE_DAY}
         assert resp.headers["retry-after"] == str(15 * 3600)
+        assert speech.requests == []
+
+    def test_a_model_side_that_is_turned_off_mints_nothing(self, client, speech, clock, allow,
+                                                           allow_model_calls):
+        allow_model_calls(everyone=0)
+        resp = mint(client)
+        assert resp.status_code == 429
+        assert resp.json() == {"detail": TURNED_OFF}
+        assert "retry-after" not in resp.headers
         assert speech.requests == []
 
     def test_the_callers_own_day_of_model_calls_mints_nothing(self, client, speech, clock,

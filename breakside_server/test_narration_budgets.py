@@ -25,7 +25,8 @@ import narration_limits
 import narration_lineup
 import narration_squads
 from narration_limits import (
-    CLOSED_FOR_THE_DAY, DAY, DAY_REACHED, MINUTE, PROMPT_TOO_LARGE, TOO_FAST, model_calls,
+    CLOSED_FOR_THE_DAY, DAY, DAY_REACHED, MINUTE, PROMPT_TOO_LARGE, TOO_FAST, TURNED_OFF,
+    model_calls,
 )
 
 from conftest import (
@@ -175,9 +176,18 @@ class TestTheCeiling:
         clock.t = MIDNIGHT + DAY
         assert take("bob") == [None]
 
-    def test_zero_closes_narration(self, clock, allow):
-        allow(everyone=0)
-        assert model_calls.take("alice").detail == CLOSED_FOR_THE_DAY
+    @pytest.mark.parametrize("limit", ["minute", "day", "everyone"])
+    def test_a_limit_of_zero_turns_narration_off(self, clock, allow, limit):
+        """Nothing was used up and no hour ends it, so the sentence promises
+        none and there is no time to come back at."""
+        allow(**{limit: 0})
+        for user in ("alice", "bob"):
+            refusal = model_calls.take(user)
+            assert (refusal.limit, refusal.detail) == ("off", TURNED_OFF)
+            assert refusal.retry_after is None
+        assert "UTC" not in TURNED_OFF
+        clock.t = MIDNIGHT + DAY
+        assert model_calls.take("alice").limit == "off"
 
     def test_the_most_lasting_reason_is_the_one_given(self, clock, allow):
         """Closed for everyone outlasts this account's day, which outlasts
@@ -262,6 +272,15 @@ class TestTheLog:
         messages = [r.getMessage() for r in caplog.records]
         assert len([m for m in messages if "8 of the 10 allowed" in m]) == 1
         assert len([m for m in messages if "reached the daily limit for all users" in m]) == 1
+
+
+    def test_a_limit_of_zero_is_said_once_a_day_with_its_setting(self, clock, allow, caplog):
+        allow(everyone=0)
+        with caplog.at_level("INFO", logger="narration_limits"):
+            for i in range(5):
+                model_calls.take(f"user-{i}")
+        assert [r.getMessage() for r in caplog.records] == [
+            "narration: model calls are turned off: NARRATION_MODEL_CALLS_PER_DAY is 0"]
 
 
 class TestTheDefaults:
@@ -469,7 +488,8 @@ class TestTheCeilingFailsClosed:
         allow(everyone=0)
         resp = send(client, narration_data, route)
         assert resp.status_code == 429
-        assert resp.json() == {"detail": CLOSED_FOR_THE_DAY}
+        assert resp.json() == {"detail": TURNED_OFF}
+        assert "retry-after" not in resp.headers
         assert model.prompts == []
 
     def test_it_opens_again_with_the_next_utc_day(self, client, narration_data, model,

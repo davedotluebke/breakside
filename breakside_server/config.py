@@ -263,7 +263,8 @@ NARRATION_DERIVATIONS_AT_ONCE = _int_setting("NARRATION_DERIVATIONS_AT_ONCE", 2,
 # -----------------------------------------------------------------------------
 # Counted in memory by narration_limits.py, which reads these on every
 # request. Past a limit the route answers 429 with a fixed sentence and sends
-# nothing to the provider. A day is a UTC day and a minute a clock minute.
+# nothing to the provider. A day is a UTC day and a minute a clock minute. A
+# limit of 0 turns that kind of request off, and the sentence says so.
 #
 # How the defaults were sized: the app makes one speech-token request and at
 # most one model call per recording. A coach who narrates every line (two

@@ -24,7 +24,8 @@ environment override:
 A request over a bound is refused, never cut to fit: a client that overruns
 one has a bug worth seeing, and a shortened roster or transcript would be
 answered as if it were the whole one. A request past a budget is refused
-with a fixed sentence and a Retry-After, and nothing is sent.
+with a fixed sentence and a Retry-After, and nothing is sent. A budget with
+a limit of 0 refuses every request, with a sentence that promises no hour.
 
 This module is narration's own. It shares no state and no code with any
 other rate limit of the API.
@@ -267,11 +268,11 @@ async def work_out(derive, *args):
 # The last is the ceiling, and it fails closed: once it is reached the route
 # answers with a refusal and sends nothing, whoever asks.
 #
-# The counts are kept in memory and nowhere else. The API runs as one
-# process, so one set of counts is the whole truth; a restart forgets them,
-# which can only make the server more generous, and only for the minute and
-# the day in progress. (Run more than one worker and each keeps its own
-# counts: every limit is then multiplied by the number of workers.)
+# The counts are kept in memory and nowhere else, so they are the counts of
+# one process. The API runs with one worker by default, and then they are the
+# whole truth; started with more, each worker keeps its own and every limit
+# is multiplied by their number. A restart forgets them, which can only make
+# the server more generous, and only for the minute and the day in progress.
 #
 # Windows are cut from the clock: a minute is a clock minute and a day is a
 # UTC day, and a new one starts from nothing. That keeps one number per user
@@ -299,6 +300,8 @@ DAY_REACHED = (
 CLOSED_FOR_THE_DAY = (
     "Narration has reached its limit for the day for all users. It is back at 00:00 UTC."
 )
+# A limit of 0 is no limit that was reached, and no hour ends it.
+TURNED_OFF = "Narration is turned off on the server."
 
 
 def _now() -> float:
@@ -308,9 +311,9 @@ def _now() -> float:
 
 
 class Refusal(NamedTuple):
-    limit: str        # "all-day" | "user-day" | "user-minute"
-    detail: str       # the fixed sentence for the caller
-    retry_after: int  # seconds until that count starts again
+    limit: str                  # "off" | "all-day" | "user-day" | "user-minute"
+    detail: str                 # the fixed sentence for the caller
+    retry_after: Optional[int]  # seconds until that count starts again; None when none will
 
 
 class _Window:
@@ -378,9 +381,15 @@ class Budget:
 
     def _refusal(self, user_id: str, now: float) -> Optional[Refusal]:
         """Why a request by this user is refused right now, or None. The most
-        lasting reason is the one given: closed for everyone, then this
-        account's day, then its minute."""
-        per_minute, per_user_day, per_day = (getattr(config, name) for name in self._settings)
+        lasting reason is the one given: turned off, closed for everyone,
+        then this account's day, then its minute."""
+        limits = [getattr(config, name) for name in self._settings]
+        if 0 in limits:
+            if self._all_day.first_time("off", now):
+                logger.warning("narration: %s are turned off: %s is 0",
+                               self.what, self._settings[limits.index(0)])
+            return Refusal("off", TURNED_OFF, None)
+        per_minute, per_user_day, per_day = limits
         if self._all_day.count(self._ALL, now) >= per_day:
             if self._all_day.first_time("closed", now):
                 logger.warning(
@@ -431,8 +440,8 @@ def _user_id(user: Optional[dict]) -> str:
 
 
 def _too_many(refusal: Refusal) -> HTTPException:
-    return HTTPException(status_code=429, detail=refusal.detail,
-                         headers={"Retry-After": str(refusal.retry_after)})
+    headers = None if refusal.retry_after is None else {"Retry-After": str(refusal.retry_after)}
+    return HTTPException(status_code=429, detail=refusal.detail, headers=headers)
 
 
 def spend(budget: Budget, user: Optional[dict]) -> None:
@@ -440,7 +449,8 @@ def spend(budget: Budget, user: Optional[dict]) -> None:
     refuse it. Call it last, when nothing else can stop the request.
 
     Raises:
-        HTTPException 429: a limit of ``budget`` is reached; nothing was counted
+        HTTPException 429: a limit of ``budget`` is reached, or is 0; nothing
+            was counted
     """
     refusal = budget.take(_user_id(user))
     if refusal is not None:
@@ -452,7 +462,7 @@ def require_room(budget: Budget, user: Optional[dict]) -> None:
     now, without counting one.
 
     Raises:
-        HTTPException 429: a limit of ``budget`` is reached
+        HTTPException 429: a limit of ``budget`` is reached, or is 0
     """
     refusal = budget.refusal(_user_id(user))
     if refusal is not None:
