@@ -24,6 +24,9 @@ SAFETY
       (otherwise they run as a dry run).
     - `group` refuses to move a game that is already in a *different* event
       unless you pass --force (which also takes it off the old event).
+    - The script and a running server do not share locks. Use --yes while the
+      server is quiet: what a coach changes at the same moment, a new share
+      link of any team included, can be lost.
 
 USAGE
     # always run from inside the breakside_server/ directory, or anywhere with

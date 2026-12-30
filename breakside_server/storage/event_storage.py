@@ -109,8 +109,9 @@ def delete_event(event_id: str) -> bool:
 
     The links go first. A delete that fails in between then leaves an event,
     which can be deleted again. The other way round it would leave links to
-    an event that is gone, out of reach: a request about an event starts from
-    the stored event, and a new event gets an ID of its own.
+    an event that is gone, and only erasing the team would take those: a
+    request about an event starts from the stored event, and a new event gets
+    an ID of its own.
 
     Returns:
         True if the event was deleted, False if it didn't exist (links that

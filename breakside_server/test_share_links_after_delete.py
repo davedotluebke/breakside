@@ -570,6 +570,22 @@ class TestTakingAGamesLinks:
                          "byGame": {GAME_B1: [links["b1"]["id"]]}, "byEvent": {}}
         assert answer(client, links["b1"]) == 200
 
+    def test_a_team_erase_takes_links_whose_game_or_event_is_not_stored(self, world, links):
+        """No delete of a game or an event comes past those."""
+        from storage import erasure, share_storage
+        share_storage.create_share_link(
+            "2026-09-12_Team-A_vs_Team-G_1789000000009", TEAM_A, COACH_A["id"])
+        share_storage.create_event_share_link("Winter-Cup-0a1b", TEAM_A, COACH_A["id"])
+        previewed = erasure.erase_team(TEAM_A, dry_run=True)["counts"]["shares"]
+
+        erased = erasure.erase_team(TEAM_A)
+
+        assert previewed == erased["counts"]["shares"] == 6
+        assert list(share_records(world["root"])) == [links["b1"]["id"]]
+        assert comparable(share_index(world["root"])) == {
+            "byHash": {links["b1"]["hash"]: links["b1"]["id"]},
+            "byGame": {GAME_B1: [links["b1"]["id"]]}, "byEvent": {}}
+
     def test_links_with_no_game_go_when_that_game_is_deleted(self, client, world, links):
         """A game that has links and no folder (a folder removed by hand,
         say) is not there to delete, and deleting it still takes the links."""
@@ -764,7 +780,7 @@ class TestBesideOtherWork:
         assert entries_naming(share_index(world["root"]), links["event"]) == []
 
     def test_a_link_changed_while_it_is_deleted_by_itself_stays_deleted(self, world, links, change):
-        """The link to an event, in a team erase."""
+        """As a team erase deletes a link whose game or event is not stored."""
         from storage import share_storage
 
         change(links["event"], lambda: share_storage.delete_share(links["event"]["id"]))
@@ -1107,6 +1123,23 @@ class TestDeletingAnEvent:
         assert not (world["root"] / "events" / f"{world['event']}.json").exists()
         assert list((world["root"] / "shares").iterdir()) == []
 
+    def test_it_is_never_stored_again_under_its_id(self, client, world, event_links):
+        """A device that still has a deleted game stores it again under its
+        ID, and links left there are taken then. There is no such second
+        chance for an event's: sent again, it is a new event."""
+        from storage import event_storage
+        document = event_storage.get_event(world["event"])
+        assert delete_event_as(client, COACH_A, world["event"]).status_code == 200
+
+        act_as(COACH_A)
+        assert client.put(f"/api/events/{world['event']}", json=document).status_code == 404
+        made = client.post("/api/events", json=dict(document, event_id=world["event"]))
+        assert made.status_code == 200
+        assert made.json()["event_id"] != world["event"]
+        assert client.get(f"/api/events/{made.json()['event_id']}/shares").json()["count"] == 0
+        act_as(None)
+        assert not event_storage.event_exists(world["event"])
+
     def test_a_team_that_deletes_its_only_shared_event_can_be_deleted(self, client, world):
         """A team that has share links is not deleted, only erased (409). One
         whose shared event is gone has none."""
@@ -1178,9 +1211,9 @@ class TestTakingAnEventsLinks:
 
     def test_an_event_whose_links_cannot_be_taken_can_be_deleted_again(
             self, client, world, event_links, monkeypatch):
-        """The links go first. Links that outlived their event would be out of
-        reach: a request about an event starts from the stored event. An
-        event that is still there can be deleted again."""
+        """The links go first. An event that is still there can be deleted
+        again. Links that outlived their event could not be taken that way: a
+        request about an event starts from the stored event."""
         from storage import event_storage, share_storage
 
         def refuse(index):

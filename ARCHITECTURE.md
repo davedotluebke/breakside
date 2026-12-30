@@ -3778,19 +3778,22 @@ then on it is a 404, whatever state it was in: nothing is kept about it.
   it in the same way (`share_storage.delete_event_shares`, called by
   `event_storage.delete_event`, so a team erase does it for each of the team's
   events). The event's games stay, and so do the links to them. Here the links
-  go first and the event after them. A delete that fails in between then leaves
-  an event, which can be deleted again, and not links to an event that is gone,
-  which no request could reach: unlike a game, an event is never stored again
-  under its old ID.
+  go first and the event after them, so that a delete which fails in between
+  leaves an event, which can be deleted again. The other way round it would
+  leave links to an event that is gone, and only erasing the team would take
+  those: deleting the event again is a 404, and unlike a game, an event is
+  never stored again under its old ID.
 
 Which links are a game's or an event's is read from the records themselves,
 since the look-up file is worked out from them; a record that cannot be read
 goes by where the look-up file has it. The records go before their entries, so
 a delete that stops between the two leaves entries that lead nowhere and not a
-link that opens something. Whatever changes or deletes a stored record holds
-one lock from reading it to writing it (`share_storage.records_lock`), so a
-record that is being changed (a link turned off, a deleted account's ID taken
-out) while its game or its event is deleted is not written back.
+link that opens something. Whatever in the server changes or deletes a stored
+record holds one lock from reading it to writing it
+(`share_storage.records_lock`), so a record that is being changed (a link
+turned off, a deleted account's ID taken out) while its game or its event is
+deleted is not written back. `admin_group_games.py` is a process of its own
+and does not hold that lock.
 `test_share_links_after_delete.py` pins all of this.
 
 **Public listing exists but is disabled (2026-09-07).** The share flow once
