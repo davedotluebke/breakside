@@ -154,32 +154,40 @@ IDS = {"game_id", "teamId"}
 def unbounded(schema):
     """Paths of the values in a model's JSON schema that carry no bound: a
     string without a maximum length, a list without a maximum size, a number
-    without a range."""
+    without a range, an object that takes any key (shown as ``{*}``), and a
+    value of no stated type, which can be anything."""
     defs = schema.get("$defs", {})
     found = []
 
     def walk(node, path):
         if "$ref" in node:
             return walk(defs[node["$ref"].rsplit("/", 1)[1]], path)
-        for option in node.get("anyOf", []):
-            walk(option, path)
+        if "enum" in node or "const" in node:
+            return
+        if "anyOf" in node:
+            for option in node["anyOf"]:
+                walk(option, path)
+            return
         kind = node.get("type")
-        if kind == "string" and "maxLength" not in node and "enum" not in node:
-            found.append(path)
-        if kind == "integer" and not ("minimum" in node and "maximum" in node):
-            found.append(path)
-        if kind == "array":
+        if kind == "object":
+            for name, prop in node.get("properties", {}).items():
+                if path or name not in IDS:
+                    walk(prop, f"{path}.{name}" if path else name)
+            # The keys a model does not name: refused or dropped unless the
+            # schema lets them in, and an object with no fields lets in all.
+            extra = node.get("additionalProperties", "properties" not in node)
+            if extra and "enum" not in node.get("propertyNames", {}):
+                found.append(path + "{*}")
+            if isinstance(extra, dict):
+                walk(extra, path + "{}")
+        elif kind == "array":
             if "maxItems" not in node:
                 found.append(path)
             walk(node.get("items", {}), path + "[]")
-        if kind == "object":
-            for name, prop in node.get("properties", {}).items():
-                if not path and name in IDS:
-                    continue
-                walk(prop, f"{path}.{name}" if path else name)
-            extra = node.get("additionalProperties")
-            if isinstance(extra, dict):
-                walk(extra, path + "{}")
+        elif not (kind in ("null", "boolean")
+                  or kind == "string" and "maxLength" in node
+                  or kind in ("integer", "number") and "minimum" in node and "maximum" in node):
+            found.append(path)
 
     walk(schema, "")
     return found
@@ -192,8 +200,8 @@ class TestEveryFieldIsBounded:
 
     def test_the_walk_sees_an_unbounded_field(self):
         """The check above is only worth something if it can fail."""
-        from typing import Dict, List, Optional
-        from pydantic import BaseModel
+        from typing import Any, Dict, List, Literal, Optional
+        from pydantic import BaseModel, Field
 
         class Inner(BaseModel):
             label: str
@@ -205,10 +213,27 @@ class TestEveryFieldIsBounded:
             size: int = 0
             inner: Inner
             squads: Dict[str, List[str]] = {}
+            ratio: float = 0.0
+            anything: Any = None
+            few: List[Any] = Field(default=[], max_length=5)
+            blob: Optional[dict] = None
+            by_name: Dict[str, narration_limits.PlayerName] = {}
 
         assert sorted(unbounded(Loose.model_json_schema())) == [
-            "inner.label", "names", "size", "squads{}", "squads{}[]", "words",
+            "anything", "blob{*}", "by_name{*}", "few[]", "inner.label", "names", "ratio", "size",
+            "squads{*}", "squads{}", "squads{}[]", "words",
         ]
+
+        class Tight(BaseModel):
+            teamId: str
+            words: Optional[narration_limits.PlayerName] = None
+            share: float = Field(default=0.0, ge=0, le=1)
+            here: bool = True
+            side: Literal["X", "Y"] = "X"
+            kind: Literal["line"] = "line"
+            squads: Dict[narration_limits.SquadKey, narration_limits.SquadNames] = {}
+
+        assert unbounded(Tight.model_json_schema()) == []
 
 
 # =============================================================================
