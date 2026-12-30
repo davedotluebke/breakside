@@ -976,11 +976,11 @@ mostly earns that; the app *shell* does not. Four problems, roughly by severity:
       the server, and the old ones read as being in the server's zone.
 
 - [ ] **A player added during a game can take another coach's off the team.**
-      Only the teams screen refreshes during a game (`autoSyncOnce()` and
-      `pollRosterOnce()` rest), and an upload stores the whole team. When two
-      coaches each add somebody while a game is on, the stored team has only
-      the one who was added last, until the next change from the other device
-      brings theirs back. A change made without a connection, or right after a
+      During a game the teams are refreshed only on the teams screen and at the
+      start of the app (`autoSyncOnce()` and `pollRosterOnce()` rest), and an
+      upload stores the whole team. When two coaches each add somebody while a
+      game is on, the stored team has only the one who was added last, until
+      the next change from the other device brings theirs back. A change made without a connection, or right after a
       game, can do the same. The upload could ask for the stored team first and
       keep whoever is on it and was not taken off here (`takenOffHere`,
       `store/sync.js`). A line made during a game stays on the device for this

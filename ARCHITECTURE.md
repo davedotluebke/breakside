@@ -2498,7 +2498,7 @@ The players' list only ever adds to a roster and updates it:
 - A player who was taken off here is not added again from an answer that can be from before that (`notePlayerTakenOff`). An erase counts as such a change to every team, stored already, and a team that was erased here is passed over for good (`teamsErasedHere`).
 - A player whom another coach took off stays on this device's copy, and its next change to the team puts them back on the stored one.
 
-An upload replaces the stored team as a whole, so of two coaches who change one team at the same moment, the later upload wins. Every change to a team has to be uploaded where it is made (`syncTeamToCloud`), or the next refresh undoes it. A line made during a game stays on the device all the same (`storeLines`, `teams/rosterManagement.js`): only the teams screen refreshes then, so this device's copy of the team can be as old as the game, and an upload would undo what another coach has changed since.
+An upload replaces the stored team as a whole, so of two coaches who change one team at the same moment, the later upload wins. Every change to a team has to be uploaded where it is made (`syncTeamToCloud`), or the next refresh undoes it. A line made during a game stays on the device all the same (`storeLines`, `teams/rosterManagement.js`): the teams are refreshed then only on the teams screen and at the start of the app, so this device's copy can be as old as the game, and an upload would undo what another coach has changed since.
 
 What a coach is in the middle of on a screen outlives a refresh:
 
