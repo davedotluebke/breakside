@@ -14,7 +14,7 @@
  * is still taken over, if need be by the next refresh.
  *
  * Nor does a refresh take away what the coach is in the middle of on a screen:
- * the ticks for a new line.
+ * the ticks for a new line, an icon that waits for Save.
  */
 import { test, expect, Page } from '@playwright/test';
 import { TEST_PARAMS, BACKEND_URL } from '../helpers/constants';
@@ -141,6 +141,27 @@ async function createLine(page: Page, name: string) {
 function linesHere(page: Page, teamId: string): Promise<string[]> {
   return page.evaluate(id => (window as any).teams.find((t: any) => t.id === id)
     .lines.map((line: any) => `${line.name}: ${line.players.join(', ')}`), teamId);
+}
+
+/** From any screen of the team to its settings. */
+async function openTeamSettings(page: Page) {
+  await page.click('#appMenuBtn');
+  await page.click('#menuAppTeamSettings');
+  await expect(page.locator('#teamSettingsScreen')).toBeVisible();
+}
+
+/** Load an icon in the team's settings; the picture comes at once. */
+async function loadIcon(page: Page, icon: string) {
+  await page.route('**/api/proxy-image', route => route.fulfill({ json: { dataUrl: icon } }));
+  await page.fill('#teamIconUrlInput', 'https://icons.example/team.png');
+  await page.click('#fetchIconBtn');
+  await expect(page.locator('#iconStatus')).toContainText('Icon loaded');
+}
+
+/** Press Save under the team's short name and icon, and wait until it is stored. */
+async function saveIdentity(page: Page) {
+  await page.click('#saveIdentityBtn');
+  await everythingStored(page);
 }
 
 const refresh = (page: Page) => page.evaluate(() => (window as any).syncUserTeams());
@@ -538,5 +559,63 @@ test.describe('a refresh of the teams', () => {
 
     await refresh(page);
     expect(await linesHere(page, teamId)).toEqual([]);
+  });
+
+  test.describe('while the settings of a team are open', () => {
+    // Two pictures of one pixel.
+    const RED = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mO4IycHAALyARlNudhnAAAAAElFTkSuQmCC';
+    const BLUE = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mOQs7kDAAGyATfBjyy7AAAAAElFTkSuQmCC';
+
+    test('leaves a new icon to be saved', async ({ page }) => {
+      const teamId = await teamWithAlice(page);
+      await openTeamSettings(page);
+      await loadIcon(page, RED);
+      await makeStoredTeamNewer(page, teamId);
+
+      await refresh(page);
+      await saveIdentity(page);
+      expect((await storedTeam(page, teamId)).iconUrl).toBe(RED);
+    });
+
+    test('leaves a removed icon to be saved', async ({ page }) => {
+      const teamId = await teamWithAlice(page);
+      await storeElsewhere(page, teamId, [], { iconUrl: RED });
+      await refresh(page);
+      await openTeamSettings(page);
+      await page.click('#clearIconBtn');
+      await expect(page.locator('#iconStatus')).toHaveText('Icon removed');
+
+      await refresh(page);
+      await saveIdentity(page);
+      expect((await storedTeam(page, teamId)).iconUrl).toBeNull();
+    });
+
+    // An icon is saved once. After that the stored one counts again.
+    test("does not put a saved icon over another coach's with the next save", async ({ page }) => {
+      const teamId = await teamWithAlice(page);
+      await openTeamSettings(page);
+      await loadIcon(page, RED);
+      await saveIdentity(page);
+      await storeElsewhere(page, teamId, [], { iconUrl: BLUE });
+
+      await refresh(page);
+      await page.fill('#teamSymbolInput', 'RTT');
+      await saveIdentity(page);
+      expect(await storedTeam(page, teamId)).toMatchObject({ teamSymbol: 'RTT', iconUrl: BLUE });
+    });
+
+    test('does not keep an icon that was not saved for the next visit', async ({ page }) => {
+      const teamId = await teamWithAlice(page);
+      await openTeamSettings(page);
+      await loadIcon(page, RED);
+      await page.click('#backFromSettingsBtn');
+      await storeElsewhere(page, teamId, [], { iconUrl: BLUE });
+
+      await refresh(page);
+      await openTeamSettings(page);
+      await page.fill('#teamSymbolInput', 'RTT');
+      await saveIdentity(page);
+      expect(await storedTeam(page, teamId)).toMatchObject({ teamSymbol: 'RTT', iconUrl: BLUE });
+    });
   });
 });

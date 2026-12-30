@@ -950,7 +950,16 @@ function saveSquadNames() {
     }
 }
 
+/**
+ * The icon that the settings show and have not saved: a data URL, null for
+ * "removed", undefined if there is none to save. It is on the team as well,
+ * but a refresh can put the stored one back there before Save is pressed.
+ */
+let unsavedIcon;
+
 function loadTeamIdentity() {
+    unsavedIcon = undefined;
+
     const symbolInput = document.getElementById('teamSymbolInput');
     const iconUrlInput = document.getElementById('teamIconUrlInput');
     const iconPreviewContainer = document.getElementById('iconPreviewContainer');
@@ -1086,6 +1095,7 @@ async function fetchAndCacheIcon() {
 
             // Save to team and update preview
             currentTeam.iconUrl = dataUrl;
+            unsavedIcon = dataUrl;
             const saved = saveOriginalIconUrl(currentTeam.id, url);
 
             if (iconPreview) {
@@ -1126,6 +1136,7 @@ function clearTeamIcon() {
     const iconStatus = document.getElementById('iconStatus');
     
     currentTeam.iconUrl = null;
+    unsavedIcon = null;
     
     // Clear the cached original URL
     const cache = readIconCache();
@@ -1165,7 +1176,10 @@ function saveTeamIdentity() {
         symbolInput.value = symbol;
     }
     
-    // Icon is already saved when fetched, just update timestamp
+    if (unsavedIcon !== undefined) {
+        currentTeam.iconUrl = unsavedIcon;
+        unsavedIcon = undefined;
+    }
     currentTeam.updatedAt = new Date().toISOString();
     
     // Save to local storage
