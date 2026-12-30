@@ -2408,6 +2408,9 @@ narration/
 │                          # MediaStream + AudioContext + ScriptProcessorNode.
 ├── transcriptItems.js     # Pure: the transcript kept per committed item, and
 │                          # the "is it all in?" answer stop() waits on.
+├── refusalWords.js        # Pure: the server's own sentence out of a refused
+│                          # request (token, /finalize, /lineup, /squads), or
+│                          # nothing when the answer carries none.
 ├── narrationEngine.js     # Orchestrator. Builds the system prompt, opens the
 │                          # session, mirrors its transcript, runs the slow pass,
 │                          # applies returned ops via the same applyThrow/etc.
