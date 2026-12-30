@@ -136,12 +136,22 @@ class TestAnAllowance:
         allowance.check("alice", 100)
         allowance.add("alice", 90)
         allowance.check("alice", 100)          # 90 of 100 used: still allowed
+        # Asking counts nothing.
+        assert allowance.used("alice") == 90
         allowance.add("alice", 90)             # and this piece goes past the limit
         assert allowance.used("alice") == 180
         with pytest.raises(HTTPException) as refused:
             allowance.check("alice", 100)
         assert refused.value.status_code == 429
         assert refused.value.headers["Retry-After"].isdigit()
+
+    def test_exactly_the_limit_is_used_up(self, clock):
+        allowance = quotas.Allowance(quotas.DAY, "Tomorrow")
+        allowance.add("alice", 99)
+        allowance.check("alice", 100)
+        allowance.add("alice", 1)
+        with pytest.raises(HTTPException):
+            allowance.check("alice", 100)
 
     def test_adding_nothing_counts_nothing(self, clock):
         allowance = quotas.Allowance(quotas.DAY, "Tomorrow")
@@ -150,10 +160,23 @@ class TestAnAllowance:
         assert allowance.used("alice") == 0
 
 
+class TestTheAllowancesOfTheServer:
+    def test_each_is_for_a_day_except_the_minute_of_pictures(self):
+        for allowance in quotas._ALL:
+            minute = allowance is quotas.IMAGE_FETCHES_A_MINUTE
+            assert allowance.seconds == (60 if minute else 86400), allowance.sentence
+            # The sentence tells the user when it is over.
+            assert ("in a minute" if minute else "midnight UTC") in allowance.sentence
+
+    def test_every_one_of_them_is_in_the_list_that_clears_them(self):
+        assert {id(a) for a in vars(quotas).values() if isinstance(a, quotas.Allowance)} \
+            == {id(a) for a in quotas._ALL}
+
+
 class TestClearing:
     def test_clear_all_starts_every_count_again(self, clock):
-        quotas.NEW_GAMES.take("Team-A-aaaa", 5)
+        quotas.NEW_GAMES.take("alice", 5)
         quotas.GAME_BYTES.add("alice", 1000)
         quotas.clear_all()
-        assert quotas.NEW_GAMES.used("Team-A-aaaa") == 0
+        assert quotas.NEW_GAMES.used("alice") == 0
         assert quotas.GAME_BYTES.used("alice") == 0

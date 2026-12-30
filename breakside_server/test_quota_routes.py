@@ -14,7 +14,13 @@ The numbers here are small on purpose; the real ones are in config.py.
 
 Run: pytest breakside_server/test_quota_routes.py
 """
+import functools
+import time
+from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import config
@@ -118,8 +124,10 @@ def refused_for_good(response, number):
 # =============================================================================
 
 def new_team(client, n):
+    """The n-th new team: Team C, Team D and so on."""
+    letter = "CDEFGHI"[n - 1]
     return client.post("/api/teams", json={
-        "id": f"Team-{n}-new{n}", "name": f"Team {n}", "playerIds": [], "lines": []})
+        "id": f"Team-{letter}-new{n}", "name": f"Team {letter}", "playerIds": [], "lines": []})
 
 
 class TestTeamsAnAccountCoaches:
@@ -129,7 +137,7 @@ class TestTeamsAnAccountCoaches:
         assert new_team(client, 1).status_code == 200
         assert new_team(client, 2).status_code == 200
         refused_for_good(new_team(client, 3), 3)
-        assert not team_storage.team_exists("Team-3-new3")
+        assert not team_storage.team_exists("Team-E-new3")
 
     def test_a_team_that_exists_can_still_be_written_at_the_limit(self, client, monkeypatch):
         limit(monkeypatch, MAX_TEAMS_PER_USER=1)
@@ -175,15 +183,38 @@ class TestTeamsAnAccountCoaches:
             refused_for_good(new_team(client, n), 1)
         assert quotas.NEW_TEAMS.used(COACH_A["id"]) == 0
 
+    def test_an_id_that_may_not_be_used_is_answered_as_that_and_counts_nothing(
+            self, client, monkeypatch):
+        """What is wrong with the ID is said first: that the team was erased,
+        or that somebody else's games are still stored under it."""
+        from storage import tombstones
+        limit(monkeypatch, NEW_TEAMS_PER_USER_PER_DAY=1)
+        tombstones.record_team_erasure("Team-H-gone")
+        erased = client.post("/api/teams", json={"id": "Team-H-gone", "name": "Team H"})
+        assert erased.status_code == 410
+
+        act_as(COACH_B)
+        assert sync(client, 1, TEAM_B, "Team-B").status_code == 200
+        (config.TEAMS_DIR / f"{TEAM_B}.json").unlink()
+        act_as(COACH_A)
+        taken = client.post("/api/teams", json={"id": TEAM_B, "name": "Team B"})
+        assert taken.status_code == 409
+
+        assert quotas.NEW_TEAMS.used(COACH_A["id"]) == 0
+        assert new_team(client, 1).status_code == 200
+        # The same at the limit: neither becomes "come back tomorrow".
+        assert client.post("/api/teams", json={"id": "Team-H-gone", "name": "Team H"}).status_code == 410
+        assert client.post("/api/teams", json={"id": TEAM_B, "name": "Team B"}).status_code == 409
+
 
 # =============================================================================
 # Games
 # =============================================================================
 
-class TestGamesATeamStarts:
+class TestGamesThatAreStarted:
     def test_a_days_allowance_of_new_games(self, client, clock, monkeypatch):
         from storage import game_storage
-        limit(monkeypatch, NEW_GAMES_PER_TEAM_PER_DAY=2)
+        limit(monkeypatch, NEW_GAMES_PER_USER_PER_DAY=2)
         assert sync(client, 1).status_code == 200
         assert sync(client, 2).status_code == 200
         refused_for_the_day(sync(client, 3))
@@ -193,25 +224,57 @@ class TestGamesATeamStarts:
         # A game that is stored is synced as before.
         assert sync(client, 1, scores={"team": 3, "opponent": 1}).status_code == 200
         assert game_storage.get_game_current(game_id(1))["scores"]["team"] == 3
-        # The next day the team can start games again.
+        # The next day the account can start games again.
         clock.now += 86400
         assert sync(client, 3).status_code == 200
 
-    def test_the_allowance_is_each_teams_own(self, client, monkeypatch):
-        limit(monkeypatch, NEW_GAMES_PER_TEAM_PER_DAY=1)
+    def test_the_allowance_is_each_accounts_own_whatever_the_team(self, client, monkeypatch):
+        """Nobody can use up what the others who record for the team need."""
+        from storage import membership_storage
+        membership_storage.create_membership(TEAM_A, COACH_B["id"], "coach")
+        membership_storage.create_membership(TEAM_B, COACH_A["id"], "coach")
+        limit(monkeypatch, NEW_GAMES_PER_USER_PER_DAY=1)
         assert sync(client, 1).status_code == 200
         refused_for_the_day(sync(client, 2))
+        refused_for_the_day(sync(client, 3, TEAM_B, "Team-B"))
         act_as(COACH_B)
-        assert sync(client, 3, TEAM_B, "Team-B").status_code == 200
+        assert sync(client, 2).status_code == 200
 
-    def test_a_game_the_caller_may_not_record_uses_none_of_the_teams_allowance(self, client, monkeypatch):
-        limit(monkeypatch, NEW_GAMES_PER_TEAM_PER_DAY=1)
+    def test_a_game_the_caller_may_not_record_counts_nothing(self, client, monkeypatch):
+        limit(monkeypatch, NEW_GAMES_PER_USER_PER_DAY=1)
         act_as(COACH_B)                               # not on Team A
         for n in range(1, 4):
             assert sync(client, n).status_code == 403
-        assert quotas.NEW_GAMES.used(TEAM_A) == 0
-        act_as(COACH_A)
-        assert sync(client, 1).status_code == 200
+        assert quotas.NEW_GAMES.used(COACH_B["id"]) == 0
+        assert sync(client, 4, TEAM_B, "Team-B").status_code == 200
+
+    def test_nor_does_one_that_is_refused_only_at_the_write(self, client, monkeypatch):
+        """Somebody who was taken off the team while the request was under way."""
+        from routers import games
+
+        def no_longer_on_the_team(user, team_id):
+            raise HTTPException(status_code=403, detail="Not on this team")
+
+        monkeypatch.setattr(games, "recheck_game_recorder", no_longer_on_the_team)
+        assert sync(client, 1).status_code == 403
+        assert quotas.NEW_GAMES.used(COACH_A["id"]) == 0
+
+    def test_first_syncs_that_arrive_together_do_not_pass_on_the_same_count(
+            self, client, monkeypatch):
+        from routers import games
+        limit(monkeypatch, MAX_GAMES_PER_TEAM=3)
+        real = games.get_team_games
+
+        def slowly(team_id):
+            found = real(team_id)
+            time.sleep(0.03)
+            return found
+
+        monkeypatch.setattr(games, "get_team_games", slowly)
+        with ThreadPoolExecutor(8) as pool:
+            answers = list(pool.map(lambda n: sync(client, n).status_code, range(1, 9)))
+        assert sorted(answers) == [200] * 3 + [403] * 5
+        assert len(real(TEAM_A)) == 3
 
     def test_how_many_games_a_team_can_have(self, client, monkeypatch):
         from storage import game_storage
@@ -230,16 +293,40 @@ class TestGamesATeamStarts:
         assert sync(client, 3).status_code == 200
 
     def test_a_game_the_count_refuses_uses_none_of_the_days_allowance(self, client, monkeypatch):
-        limit(monkeypatch, MAX_GAMES_PER_TEAM=1, NEW_GAMES_PER_TEAM_PER_DAY=5)
+        limit(monkeypatch, MAX_GAMES_PER_TEAM=1, NEW_GAMES_PER_USER_PER_DAY=5)
         assert sync(client, 1).status_code == 200
         for n in range(2, 5):
             refused_for_good(sync(client, n), 1)
-        assert quotas.NEW_GAMES.used(TEAM_A) == 1
+        assert quotas.NEW_GAMES.used(COACH_A["id"]) == 1
 
 
-class TestGameDataAnAccountStores:
+def on_the_disk(n=1):
+    """The bytes a game's folder holds: the game, its versions, its conflict backups."""
+    return sum(f.stat().st_size for f in (config.GAMES_DIR / game_id(n)).rglob("*") if f.is_file())
+
+
+def used():
+    return quotas.GAME_BYTES.used(COACH_A["id"])
+
+
+def point_at(minute):
+    return {"players": ["Alice-7f3a"], "winner": "team",
+            "startTimestamp": f"2026-10-03T10:{minute:02d}:00Z",
+            "endTimestamp": f"2026-10-03T10:{minute + 1:02d}:00Z", "possessions": []}
+
+
+def sync_a_copy_that_diverged(client, base, *minutes):
+    """A sync from a device that had ``base`` when it went off line."""
+    return client.post(f"/api/games/{game_id(1)}/sync", headers={"X-Base-Play": base},
+                       json=game_body(points=[point_at(minute) for minute in minutes]))
+
+
+class TestGameDataAnAccountAdds:
     def versions(self, n=1):
         return sorted((config.GAMES_DIR / game_id(n) / "versions").glob("*.json"))
+
+    def backups(self):
+        return list((config.GAMES_DIR / game_id(1) / "conflicts").glob("*.json"))
 
     def test_what_is_stored_is_counted_and_the_next_write_after_the_limit_is_refused(
             self, client, clock, monkeypatch):
@@ -249,27 +336,68 @@ class TestGameDataAnAccountStores:
         assert sync(client, 1).status_code == 200
         stored = self.versions()
         assert len(stored) == 1
-        assert quotas.GAME_BYTES.used(COACH_A["id"]) == stored[0].stat().st_size > 1
+        assert used() == on_the_disk() > stored[0].stat().st_size
+        counted = used()
         before = game_storage.get_game_current(game_id(1))
 
         refused_for_the_day(sync(client, 1, scores={"team": 9, "opponent": 9}))
         # The refused write stored nothing: no version, and the game as it was.
         assert self.versions() == stored
         assert game_storage.get_game_current(game_id(1)) == before
-        assert quotas.GAME_BYTES.used(COACH_A["id"]) == stored[0].stat().st_size
+        assert used() == counted
 
         # The next day it is stored.
         clock.now += 86400
         assert sync(client, 1, scores={"team": 9, "opponent": 9}).status_code == 200
         assert game_storage.get_game_current(game_id(1))["scores"]["team"] == 9
 
-    def test_every_stored_version_adds_its_own_size(self, client, monkeypatch):
-        limit(monkeypatch, GAME_BYTES_PER_USER_PER_DAY=10**9)
+    def test_what_counts_is_what_the_games_folder_grew_by(self, client, monkeypatch):
         for score in range(3):
             assert sync(client, 1, scores={"team": score, "opponent": 0}).status_code == 200
-        sizes = [version.stat().st_size for version in self.versions()]
-        assert len(sizes) == 3
-        assert quotas.GAME_BYTES.used(COACH_A["id"]) == sum(sizes)
+            assert used() == on_the_disk()
+        assert len(self.versions()) == 3
+        assert sync(client, 2).status_code == 200
+        assert used() == on_the_disk(1) + on_the_disk(2)
+
+    def test_a_save_that_adds_no_more_than_pruning_removes_counts_nothing(self, client, monkeypatch):
+        """A game keeps its newest versions and one a day of the older ones:
+        from there on a long game's saves replace, and do not add."""
+        from storage import game_storage
+        monkeypatch.setattr(game_storage, "_prune_versions", functools.partial(
+            game_storage._prune_versions, max_versions=3))
+        for _ in range(12):
+            assert sync(client, 1).status_code == 200
+        assert len(self.versions()) == 4                 # three, and one for the day
+        assert used() == on_the_disk()
+        # A longer game replaces a shorter version: the difference counts.
+        before = used()
+        assert sync(client, 1, note="x" * 1000).status_code == 200
+        assert 1000 < used() - before < 3000
+        # And one that shrank again gives nothing back.
+        before = used()
+        for _ in range(4):
+            assert sync(client, 1).status_code == 200
+        assert used() == before > on_the_disk()
+
+    def test_the_backup_of_a_losing_copy_counts_too(self, client):
+        base = sync(client, 1, points=[point_at(0)]).json()["play"]
+        assert sync(client, 1, points=[point_at(0), point_at(10)]).status_code == 200
+        answer = sync_a_copy_that_diverged(client, base, 0, 11).json()
+        assert answer["kept"] == "incoming"
+        assert len(self.backups()) == 1
+        assert used() == on_the_disk()
+        # What was counted is the server's business and not in the answer.
+        assert "grew" not in answer
+
+    def test_and_one_that_replaces_an_older_backup_counts_the_difference(self, client, monkeypatch):
+        from storage import game_storage
+        monkeypatch.setattr(game_storage, "MAX_CONFLICT_BACKUPS", 1)
+        base = sync(client, 1, points=[point_at(0)]).json()["play"]
+        assert sync(client, 1, points=[point_at(0), point_at(10)]).status_code == 200
+        for minute in range(11, 16):
+            assert sync_a_copy_that_diverged(client, base, 0, minute).json()["kept"] == "incoming"
+        assert len(self.backups()) == 1
+        assert used() == on_the_disk()
 
     def test_the_allowance_is_each_accounts_own(self, client, monkeypatch):
         from storage import membership_storage
@@ -284,12 +412,10 @@ class TestGameDataAnAccountStores:
         limit(monkeypatch, GAME_BYTES_PER_USER_PER_DAY=10**9)
         assert sync(client, 1).status_code == 200
         first = self.versions()[0]
-        used = quotas.GAME_BYTES.used(COACH_A["id"])
         assert client.post(f"/api/games/{game_id(1)}/restore/{first.stem}").status_code == 200
         stored = self.versions()
         assert len(stored) == 2
-        newest = max(stored, key=lambda version: version.stat().st_mtime_ns)
-        assert quotas.GAME_BYTES.used(COACH_A["id"]) == used + newest.stat().st_size
+        assert used() == on_the_disk()
 
         limit(monkeypatch, GAME_BYTES_PER_USER_PER_DAY=1)
         refused_for_the_day(client.post(f"/api/games/{game_id(1)}/restore/{first.stem}"))
@@ -341,6 +467,31 @@ class TestEventsOfATeam:
         act_as(COACH_B)
         assert new_event(client, "Fall Cup", TEAM_B).status_code == 200
 
+    def test_a_days_allowance_of_new_events_whatever_became_of_them(self, client, clock, monkeypatch):
+        limit(monkeypatch, NEW_EVENTS_PER_USER_PER_DAY=2)
+        made = new_event(client, "Fall Cup").json()["event_id"]
+        assert client.delete(f"/api/events/{made}").status_code == 200
+        second = new_event(client, "Winter Cup").json()["event_id"]
+        refused_for_the_day(new_event(client, "Spring Cup"))
+        # Changing one is not creating one, and somebody else's day is their own.
+        assert client.put(f"/api/events/{second}",
+                          json={"name": "Winter Cup 2026", "teamId": TEAM_A}).status_code == 200
+        act_as(COACH_B)
+        assert new_event(client, "Fall Cup", TEAM_B).status_code == 200
+        act_as(COACH_A)
+        clock.now += 86400
+        assert new_event(client, "Spring Cup").status_code == 200
+
+    def test_an_event_that_is_refused_for_another_reason_uses_none_of_the_days_allowance(
+            self, client, monkeypatch):
+        limit(monkeypatch, MAX_EVENTS_PER_TEAM=1, NEW_EVENTS_PER_USER_PER_DAY=5)
+        assert new_event(client, "Fall Cup", TEAM_B).status_code == 403    # not their team
+        assert quotas.NEW_EVENTS.used(COACH_A["id"]) == 0
+        assert new_event(client, "Fall Cup").status_code == 200
+        for _ in range(3):
+            refused_for_good(new_event(client, "Winter Cup"), 1)
+        assert quotas.NEW_EVENTS.used(COACH_A["id"]) == 1
+
 
 # =============================================================================
 # Share links
@@ -359,27 +510,30 @@ class TestShareLinks:
     def share(self, client, target):
         return client.post(f"/api/{target}/share")
 
-    def test_working_links_of_one_game(self, client, game, monkeypatch):
+    @pytest.mark.parametrize("kind", ["games", "events"])
+    def test_only_links_that_work_count(self, client, game, event, kind, monkeypatch):
         from storage import share_storage
         from storage.file_utils import atomic_write_json
+        target = f"games/{game}" if kind == "games" else f"events/{event}"
+        links = share_storage.list_game_shares if kind == "games" else share_storage.list_event_shares
         limit(monkeypatch, MAX_SHARE_LINKS_PER_TARGET=2)
-        first = self.share(client, f"games/{game}")
+        first = self.share(client, target)
         assert first.status_code == 200
-        assert self.share(client, f"games/{game}").status_code == 200
-        refused_for_good(self.share(client, f"games/{game}"), 2)
-        assert len(share_storage.list_game_shares(game)) == 2
+        assert self.share(client, target).status_code == 200
+        refused_for_good(self.share(client, target), 2)
+        assert len(links(target.split("/")[1])) == 2
 
         # A revoked link no longer counts.
         assert client.delete(f"/api/shares/{first.json()['share']['id']}").status_code == 200
-        third = self.share(client, f"games/{game}")
+        third = self.share(client, target)
         assert third.status_code == 200
-        refused_for_good(self.share(client, f"games/{game}"), 2)
+        refused_for_good(self.share(client, target), 2)
 
         # Nor does one that has expired.
         share = share_storage.get_share(third.json()["share"]["id"])
         share["expiresAt"] = "2020-01-01T00:00:00+00:00"
         atomic_write_json(share_storage._share_file(share["id"]), share)
-        assert self.share(client, f"games/{game}").status_code == 200
+        assert self.share(client, target).status_code == 200
 
     def test_each_game_and_each_event_has_its_own_count(self, client, game, event, monkeypatch):
         limit(monkeypatch, MAX_SHARE_LINKS_PER_TARGET=1)
@@ -453,8 +607,19 @@ class TestInvites:
         assert client.delete(f"/api/invites/{made.json()['invite']['id']}").status_code == 200
         assert invite(client).status_code == 200
         refused_for_the_day(invite(client))
+        # Somebody else's day is their own.
+        act_as(COACH_B)
+        assert invite(client, team_id=TEAM_B).status_code == 200
+        act_as(COACH_A)
         clock.now += 86400
         assert invite(client).status_code == 200
+
+    def test_an_invite_the_count_refuses_uses_none_of_the_days_allowance(self, client, monkeypatch):
+        limit(monkeypatch, MAX_OPEN_INVITES_PER_TEAM=1, NEW_INVITES_PER_USER_PER_DAY=5)
+        assert invite(client).status_code == 200
+        for _ in range(3):
+            refused_for_good(invite(client), 1)
+        assert quotas.NEW_INVITES.used(COACH_A["id"]) == 1
 
 
 # =============================================================================
@@ -462,7 +627,9 @@ class TestInvites:
 # =============================================================================
 
 def player(client, n, **changes):
-    body = {"id": f"Player{n}-p{n:03d}", "name": f"Player {n}", "teamId": TEAM_A}
+    """The n-th new player: Bob, Charlie and so on."""
+    name = ["Bob", "Charlie", "Dana", "Eve", "Hank", "Iris"][n - 1]
+    body = {"id": f"{name}-p{n:03d}", "name": name, "teamId": TEAM_A}
     body.update(changes)
     return client.post("/api/players", json=body)
 
@@ -474,18 +641,41 @@ class TestPlayersAnAccountAdds:
         assert player(client, 1).status_code == 200
         assert player(client, 2).status_code == 200
         refused_for_the_day(player(client, 3))
-        assert not player_storage.player_exists("Player3-p003")
+        assert not player_storage.player_exists("Dana-p003")
         # A player who has a record can still be changed.
-        changed = player(client, 1, name="Player One")
+        changed = player(client, 1, name="Zoe")
         assert changed.status_code == 200
         assert changed.json()["status"] == "updated"
         # Somebody else's day is their own, and the next day starts the count again.
         act_as(COACH_B)
-        assert client.post("/api/players", json={
-            "id": "Player9-p009", "name": "Player 9", "teamId": TEAM_B}).status_code == 200
+        assert player(client, 4, teamId=TEAM_B).status_code == 200
         act_as(COACH_A)
         clock.now += 86400
         assert player(client, 3).status_code == 200
+
+    def test_a_player_the_caller_may_not_add_counts_nothing(self, client, monkeypatch):
+        limit(monkeypatch, NEW_PLAYERS_PER_USER_PER_DAY=1)
+        act_as(COACH_B)                               # not on Team A
+        for n in range(1, 4):
+            assert player(client, n).status_code == 403
+        assert quotas.NEW_PLAYERS.used(COACH_B["id"]) == 0
+        assert player(client, 1, teamId=TEAM_B).status_code == 200
+
+    def test_a_player_record_has_a_size(self, client, monkeypatch):
+        """Counting records bounds what they take up only if one is bounded."""
+        from storage import player_storage
+        limit(monkeypatch, MAX_PLAYER_BYTES=2000)
+        too_large = player(client, 1, position="x" * 2000)
+        assert too_large.status_code == 400
+        assert "2000 bytes" in too_large.json()["detail"]
+        assert not player_storage.player_exists("Bob-p001")
+        # The record is measured as it would be stored: a long name is cut, not refused.
+        assert player(client, 1, name="Bob" * 1000).status_code == 200
+        # Changing a record is held to the same.
+        grown = {"name": "Bob", "position": "x" * 2000}
+        assert player(client, 1, position="x" * 2000).status_code == 400
+        assert client.put("/api/players/Bob-p001", json=grown).status_code == 400
+        assert "position" not in player_storage.get_player("Bob-p001")
 
 
 # =============================================================================
@@ -520,6 +710,10 @@ class TestPicturesFetched:
         assert "minute" in refused.json()["detail"]
         # Nothing was fetched for the refused request.
         assert fetches == ["https://example.org/1.png", "https://example.org/2.png"]
+        # Somebody else's minute is their own.
+        act_as(COACH_B)
+        assert self.fetch(client, 3).status_code == 200
+        act_as(COACH_A)
         clock.now += 41
         assert self.fetch(client, 3).status_code == 200
 
@@ -535,20 +729,91 @@ class TestPicturesFetched:
         clock.now += 86400
         assert self.fetch(client, 9).status_code == 200
 
+    def test_a_request_that_one_of_them_refuses_uses_none_of_the_other(
+            self, client, fetches, clock, monkeypatch):
+        limit(monkeypatch, IMAGE_FETCHES_PER_USER_PER_MINUTE=2, IMAGE_FETCHES_PER_USER_PER_DAY=3)
+        assert self.fetch(client, 1).status_code == 200
+        assert self.fetch(client, 2).status_code == 200
+        for n in range(4):
+            assert "minute" in self.fetch(client, n).json()["detail"]
+        assert quotas.IMAGE_FETCHES_A_DAY.used(COACH_A["id"]) == 2
+        clock.now += 60
+        assert self.fetch(client, 3).status_code == 200
+        # The day is used up, and the answer keeps saying so.
+        for n in range(4):
+            refused_for_the_day(self.fetch(client, n))
+        assert quotas.IMAGE_FETCHES_A_MINUTE.used(COACH_A["id"]) == 1
+        assert len(fetches) == 3
+
     def test_a_request_without_an_address_is_not_counted(self, client, fetches, monkeypatch):
         limit(monkeypatch, IMAGE_FETCHES_PER_USER_PER_MINUTE=1)
         for _ in range(3):
             assert client.post("/api/proxy-image", json={}).status_code == 400
         assert self.fetch(client).status_code == 200
 
-    def test_an_address_that_is_refused_is_counted_all_the_same(self, client, monkeypatch):
-        """Asking for addresses the server will not fetch is what the brake is for."""
+    def test_an_address_that_gives_no_picture_counts_all_the_same(self, client, monkeypatch):
         limit(monkeypatch, IMAGE_FETCHES_PER_USER_PER_MINUTE=2)
         for _ in range(2):
-            assert client.post(
-                "/api/proxy-image", json={"url": "http://127.0.0.1/x.png"}).status_code == 400
-        assert client.post(
-            "/api/proxy-image", json={"url": "http://127.0.0.1/x.png"}).status_code == 429
+            assert client.post("/api/proxy-image", json={"url": "not an address"}).status_code == 400
+        assert client.post("/api/proxy-image", json={"url": "not an address"}).status_code == 429
+
+
+# =============================================================================
+# Room on the disk
+# =============================================================================
+
+class TestRoomOnTheDisk:
+    """Backups of a game stop before the disk is full, so that the games
+    themselves can still be saved."""
+
+    @pytest.fixture
+    def free(self, monkeypatch):
+        """Say how much is free, for the check alone."""
+        from storage import game_storage
+        usage = namedtuple("usage", "total used free")
+        room = {"free": 10**12}
+        monkeypatch.setattr(game_storage.shutil, "disk_usage",
+                            lambda path: usage(10**12, 0, room["free"]))
+        return room
+
+    def folder(self, kind):
+        return sorted((config.GAMES_DIR / game_id(1) / kind).glob("*.json"))
+
+    def test_with_little_room_a_game_is_saved_without_a_version(
+            self, client, free, monkeypatch, caplog):
+        from storage import game_storage
+        limit(monkeypatch, KEEP_FREE_DISK_BYTES=1000)
+        assert sync(client, 1).status_code == 200
+        assert len(self.folder("versions")) == 1
+        free["free"] = 999
+        saved = sync(client, 1, scores={"team": 7, "opponent": 1})
+        assert saved.status_code == 200
+        assert game_storage.get_game_current(game_id(1))["scores"]["team"] == 7
+        assert len(self.folder("versions")) == 1
+        # Whoever runs the server can read why.
+        assert "VERSION BACKUP FAILED" in caplog.text and "nearly full" in caplog.text
+        assert used() == on_the_disk()
+        # With room again, the next save stores a version again.
+        free["free"] = 1000
+        assert sync(client, 1).status_code == 200
+        assert len(self.folder("versions")) == 2
+
+    def test_nor_is_a_losing_copy_backed_up(self, client, free, monkeypatch):
+        limit(monkeypatch, KEEP_FREE_DISK_BYTES=1000)
+        base = sync(client, 1, points=[point_at(0)]).json()["play"]
+        assert sync(client, 1, points=[point_at(0), point_at(10)]).status_code == 200
+        free["free"] = 999
+        answer = sync_a_copy_that_diverged(client, base, 0, 11)
+        assert answer.status_code == 200
+        assert answer.json()["kept"] == "incoming"
+        assert answer.json()["conflict"]["backup"] is None
+        assert self.folder("conflicts") == []
+
+    def test_nothing_switches_it_off(self, client, free, monkeypatch):
+        limit(monkeypatch, KEEP_FREE_DISK_BYTES=0)
+        free["free"] = 0
+        assert sync(client, 1).status_code == 200
+        assert len(self.folder("versions")) == 1
 
 
 # =============================================================================
@@ -558,26 +823,34 @@ class TestPicturesFetched:
 class TestSwitches:
     def test_a_limit_of_nothing_switches_that_limit_off(self, client, monkeypatch):
         limit(monkeypatch, MAX_TEAMS_PER_USER=0, NEW_TEAMS_PER_USER_PER_DAY=0,
-              MAX_EVENTS_PER_TEAM=0, NEW_GAMES_PER_TEAM_PER_DAY=0, MAX_GAMES_PER_TEAM=0,
+              MAX_EVENTS_PER_TEAM=0, NEW_EVENTS_PER_USER_PER_DAY=0,
+              NEW_GAMES_PER_USER_PER_DAY=0, MAX_GAMES_PER_TEAM=0,
               GAME_BYTES_PER_USER_PER_DAY=0)
         for n in range(1, 6):
             assert new_team(client, n).status_code == 200
             assert new_event(client, f"Cup {n}").status_code == 200
             assert sync(client, n).status_code == 200
         # And nothing is kept for a limit that is off.
-        assert quotas.NEW_TEAMS.used(COACH_A["id"]) == 0
-        assert quotas.NEW_GAMES.used(TEAM_A) == 0
-        assert quotas.GAME_BYTES.used(COACH_A["id"]) == 0
+        for allowance in quotas._ALL:
+            assert not allowance._used
 
     def test_nothing_is_counted_on_a_server_without_sign_in(self, client, monkeypatch):
         """Every request there is the same stand-in user."""
+        from routers import misc
+
+        async def icon_from(url, who):
+            return "data:image/png;base64,AAAA"
+
+        monkeypatch.setattr(misc.image_errand, "icon_from", icon_from)
         monkeypatch.setenv("BREAKSIDE_AUTH_REQUIRED", "false")
         assert not config.auth_required()
         limit(monkeypatch, MAX_TEAMS_PER_USER=1, NEW_TEAMS_PER_USER_PER_DAY=1,
-              MAX_EVENTS_PER_TEAM=1, NEW_GAMES_PER_TEAM_PER_DAY=1, MAX_GAMES_PER_TEAM=1,
+              MAX_EVENTS_PER_TEAM=1, NEW_EVENTS_PER_USER_PER_DAY=1,
+              NEW_GAMES_PER_USER_PER_DAY=1, MAX_GAMES_PER_TEAM=1,
               GAME_BYTES_PER_USER_PER_DAY=1, NEW_PLAYERS_PER_USER_PER_DAY=1,
               MAX_SHARE_LINKS_PER_TARGET=1, NEW_SHARE_LINKS_PER_USER_PER_DAY=1,
-              MAX_OPEN_INVITES_PER_TEAM=1, NEW_INVITES_PER_USER_PER_DAY=1)
+              MAX_OPEN_INVITES_PER_TEAM=1, NEW_INVITES_PER_USER_PER_DAY=1,
+              IMAGE_FETCHES_PER_USER_PER_MINUTE=1, IMAGE_FETCHES_PER_USER_PER_DAY=1)
         for n in range(1, 4):
             assert new_team(client, n).status_code == 200
             assert new_event(client, f"Cup {n}").status_code == 200
@@ -586,17 +859,26 @@ class TestSwitches:
             assert player(client, n).status_code == 200
             assert client.post(f"/api/games/{game_id(1)}/share").status_code == 200
             assert invite(client).status_code == 200
+            assert client.post("/api/proxy-image",
+                               json={"url": f"https://example.org/{n}.png"}).status_code == 200
         for allowance in quotas._ALL:
             assert not allowance._used
 
-    def test_the_real_limits_are_far_above_one_teams_tournament_day(self):
+    def test_the_real_limits_are_far_above_what_coaching_does(self):
         """A reminder next to the numbers: the app's offline queue gives up
         on a write that keeps being refused, so the routes it writes to
-        (games, teams, players, events) must not meet a limit by coaching."""
-        assert config.NEW_GAMES_PER_TEAM_PER_DAY >= 50
+        (games, teams, players) must not meet a limit by coaching. Each
+        figure is the most that one account could honestly come to: one that
+        sets up, or keeps the statistics of, a whole league."""
+        league = 60                                   # teams
+        long_game = 35 * 1024 * 1024                  # what one leaves on the disk
+        assert config.MAX_TEAMS_PER_USER >= 2 * league
+        assert config.NEW_TEAMS_PER_USER_PER_DAY > league
+        assert config.NEW_PLAYERS_PER_USER_PER_DAY >= league * 25
+        assert config.NEW_EVENTS_PER_USER_PER_DAY > league
+        assert config.NEW_INVITES_PER_USER_PER_DAY >= 4 * league
+        assert config.IMAGE_FETCHES_PER_USER_PER_DAY >= 3 * league
+        assert config.NEW_GAMES_PER_USER_PER_DAY >= 200
+        assert config.GAME_BYTES_PER_USER_PER_DAY >= 100 * long_game
         assert config.MAX_GAMES_PER_TEAM >= 1000
-        assert config.GAME_BYTES_PER_USER_PER_DAY >= 500 * 1024 * 1024
-        assert config.NEW_PLAYERS_PER_USER_PER_DAY >= 500
-        assert config.MAX_TEAMS_PER_USER >= 20
-        assert config.NEW_TEAMS_PER_USER_PER_DAY >= 10
         assert config.MAX_EVENTS_PER_TEAM >= 100

@@ -16,7 +16,8 @@ do without.** The app's offline queue re-sends whole documents, tries a few
 times and then sets the change aside, so refusing a game over one long name
 would lose the game. A value over its limit is cut to it; an optional field
 in a form that cannot be used is left out. Each such repair is reported as a
-note for the log, naming the field and the lengths and never the value.
+note for the log, naming the field and the lengths and never the value. The
+one exception is a player record many times the size of any the app writes.
 
 **A value that could not be sent on again is replaced.** JSON as a browser
 writes it has no ``NaN`` and no half of a character pair, but a request can
@@ -27,6 +28,7 @@ The limits are settings (``config.MAX_...``). Nothing in this module touches
 storage or the web framework, so the same code can be run over documents
 that are already stored to see what it would make of them.
 """
+import json
 import math
 import re
 from typing import Any, List, Optional
@@ -464,7 +466,10 @@ def check_player(player: Any, stored: Optional[dict] = None) -> List[str]:
 
     The name follows ``_name_field``. ``nickname`` is text or null. ``number``
     is null, a number, or text cut to the limit. A ``gender`` that is not one
-    of the values the app writes is left out.
+    of the values the app writes is left out. A record that is still larger
+    than ``config.MAX_PLAYER_BYTES`` after that is refused: how many records
+    an account may add (quotas.py) says little about how much it may store
+    unless a record has a size.
     """
     if not isinstance(player, dict):
         raise Refused("A player must be an object")
@@ -482,6 +487,9 @@ def check_player(player: Any, stored: Optional[dict] = None) -> List[str]:
     if "gender" in player and player["gender"] not in PLAYER_GENDERS:
         del player["gender"]
         notes.append("gender was not a known value and was left out")
+
+    if len(json.dumps(player)) > config.MAX_PLAYER_BYTES:
+        raise Refused(f"A player record holds at most {config.MAX_PLAYER_BYTES} bytes")
     return notes
 
 

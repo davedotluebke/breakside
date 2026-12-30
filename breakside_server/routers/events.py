@@ -71,7 +71,8 @@ async def create_event(
     validate_id(event_data['teamId'], "teamId")
 
     repairs = _checked_event(event_data)
-    quotas.may_create_event(lambda: len(list_team_events(event_data['teamId'])))
+    quotas.may_create_event(
+        user.get("id"), lambda: len(list_team_events(event_data['teamId'])))
     event_data['gameIds'] = []
     # A device that has not caught up with an erasure still lists the player.
     strip_erased_from_event(event_data, event_data['teamId'])

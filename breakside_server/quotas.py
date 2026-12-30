@@ -2,15 +2,16 @@
 How much one account or one team may make or use.
 
 There are two kinds of limit, and they are answered differently on purpose
-(ARCHITECTURE.md § How much an account may make or use):
+(ARCHITECTURE.md § How much an account or a team may make or use):
 
 - A **count**: how many of something may exist at once (teams one account
   coaches, events of a team, live share links of a game). Waiting does not
   help, so the answer is 403 with a sentence that names the limit.
-- An **allowance**: how much in a day or a minute (new games of a team, bytes
-  of game writes by one account, picture fetches). Waiting does help, so the
-  answer is 429 with ``Retry-After`` in whole seconds, the time until the
-  window ends.
+- An **allowance**: how much one account may do in a day or a minute (games
+  it starts, game data it adds, pictures it has fetched). Waiting does help,
+  so the answer is 429 with ``Retry-After`` in whole seconds, the time until
+  the window ends. Each account has its own, so that nobody can use up what
+  the others on their team need.
 
 Every number is one setting in config.py, far above what the app does in
 ordinary use: the app's offline queue treats a refusal as a failed write, so
@@ -44,7 +45,7 @@ _lock = threading.Lock()
 def check_count(current: int, limit: int, sentence: str) -> None:
     """Refuse (403) when ``current`` of something already exist and the
     limit is ``limit``. ``sentence`` tells the user which limit it is; the
-    number is added to it. A limit of 0 or less means no limit."""
+    number is added to it. A limit of 0 means no limit."""
     if limit > 0 and current >= limit:
         raise HTTPException(status_code=403, detail=f"{sentence} (the limit is {limit})")
 
@@ -53,8 +54,9 @@ class Allowance:
     """So much per window of the clock, for each key.
 
     Windows are fixed: a day is a UTC day, a minute a minute of the clock.
-    Only the current window is kept, so what is held is one number per key
-    that was used in it.
+    So twice the limit can pass in a short time, half of it on each side of
+    a window's end. Only the current window is kept, so what is held is one
+    number per key that was used in it.
     """
 
     def __init__(self, seconds: int, sentence: str):
@@ -90,8 +92,8 @@ class Allowance:
 
     def take(self, key: Hashable, limit: int, amount: int = 1) -> None:
         """Count ``amount`` against ``key``, or refuse (429) and count
-        nothing when that would pass ``limit``. A limit of 0 or less means
-        no limit, and nothing is counted."""
+        nothing when that would pass ``limit``. A limit of 0 means no limit,
+        and nothing is counted."""
         if limit <= 0:
             return
         with _lock:
@@ -103,9 +105,10 @@ class Allowance:
             self._used[key] = used + amount
 
     def check(self, key: Hashable, limit: int) -> None:
-        """Refuse (429) when ``key`` has already used ``limit`` or more.
-        For what is counted only after the work is done (``add``): the last
-        piece of work may go past the limit, and the next one is refused."""
+        """Refuse (429) when ``key`` has already used ``limit`` or more, and
+        count nothing. For what is counted only after the work is done
+        (``add``): the last piece of work, or several that run at the same
+        time, may go past the limit, and the next one is refused."""
         if limit <= 0:
             return
         with _lock:
@@ -138,7 +141,9 @@ _DAY_ENDS = "The count starts again at midnight UTC."
 GAME_BYTES = Allowance(
     DAY, "This account has stored as much game data as one account may in a day. " + _DAY_ENDS)
 NEW_GAMES = Allowance(
-    DAY, "This team has started as many games as a team may in a day. " + _DAY_ENDS)
+    DAY, "This account has started as many games as one account may in a day. " + _DAY_ENDS)
+NEW_EVENTS = Allowance(
+    DAY, "This account has created as many events as one account may in a day. " + _DAY_ENDS)
 NEW_TEAMS = Allowance(
     DAY, "This account has created as many teams as one account may in a day. " + _DAY_ENDS)
 NEW_PLAYERS = Allowance(
@@ -152,8 +157,8 @@ IMAGE_FETCHES_A_MINUTE = Allowance(
 IMAGE_FETCHES_A_DAY = Allowance(
     DAY, "This account has fetched as many pictures as one account may in a day. " + _DAY_ENDS)
 
-_ALL = (GAME_BYTES, NEW_GAMES, NEW_TEAMS, NEW_PLAYERS, NEW_SHARE_LINKS, NEW_INVITES,
-        IMAGE_FETCHES_A_MINUTE, IMAGE_FETCHES_A_DAY)
+_ALL = (GAME_BYTES, NEW_GAMES, NEW_EVENTS, NEW_TEAMS, NEW_PLAYERS, NEW_SHARE_LINKS,
+        NEW_INVITES, IMAGE_FETCHES_A_MINUTE, IMAGE_FETCHES_A_DAY)
 
 
 def clear_all() -> None:
@@ -181,37 +186,44 @@ def _count(current: Callable[[], int], limit: int, sentence: str) -> None:
 
 
 def may_fetch_picture(user_id: Optional[str]) -> None:
-    """Before a picture is fetched for a team icon."""
+    """Before a picture is fetched for a team icon. The day is asked first
+    and counted last: a request it refuses uses none of the minute, and one
+    that the minute refuses none of the day."""
     if not counting() or not user_id:
         return
+    IMAGE_FETCHES_A_DAY.check(user_id, config.IMAGE_FETCHES_PER_USER_PER_DAY)
     IMAGE_FETCHES_A_MINUTE.take(user_id, config.IMAGE_FETCHES_PER_USER_PER_MINUTE)
     IMAGE_FETCHES_A_DAY.take(user_id, config.IMAGE_FETCHES_PER_USER_PER_DAY)
 
 
 def may_write_game(user_id: Optional[str]) -> None:
-    """Before a version of a game is stored: has this account stored its
-    day's worth? What is stored is counted afterwards (``wrote_game``), so
-    the write that passes the limit is still stored and the next is refused."""
+    """Before a version of a game is stored: has this account added its
+    day's worth? What a save added is counted afterwards (``wrote_game``), so
+    the one that passes the limit is still stored and the next is refused."""
     if not counting() or not user_id:
         return
     GAME_BYTES.check(user_id, config.GAME_BYTES_PER_USER_PER_DAY)
 
 
-def wrote_game(user_id: Optional[str], size: int) -> None:
-    """After a version of a game was stored: ``size`` bytes of it."""
+def wrote_game(user_id: Optional[str], grew: int) -> None:
+    """After a version of a game was stored: the bytes by which the game's
+    folder grew. A game keeps its newest versions and thins out the older
+    ones, so in a long game a save adds little more than it removes; what
+    counts is what stays on the disk, not what was sent."""
     if not counting() or not user_id:
         return
     if config.GAME_BYTES_PER_USER_PER_DAY > 0:
-        GAME_BYTES.add(user_id, size)
+        GAME_BYTES.add(user_id, grew)
 
 
-def may_start_game(team_id: Optional[str], games_of_team: Callable[[], int]) -> None:
-    """Before a game that is not stored yet is stored for ``team_id``."""
-    if not counting() or not team_id:
+def may_start_game(user_id: Optional[str], games_of_team: Callable[[], int]) -> None:
+    """Before a game that is not stored yet is stored for a team."""
+    if not counting():
         return
     _count(games_of_team, config.MAX_GAMES_PER_TEAM,
            "This team has as many games as a team can have; delete one it no longer needs")
-    NEW_GAMES.take(team_id, config.NEW_GAMES_PER_TEAM_PER_DAY)
+    if user_id:
+        NEW_GAMES.take(user_id, config.NEW_GAMES_PER_USER_PER_DAY)
 
 
 def may_add_player(user_id: Optional[str]) -> None:
@@ -230,12 +242,14 @@ def may_create_team(user_id: Optional[str], teams_coached: Callable[[], int]) ->
     NEW_TEAMS.take(user_id, config.NEW_TEAMS_PER_USER_PER_DAY)
 
 
-def may_create_event(events_of_team: Callable[[], int]) -> None:
+def may_create_event(user_id: Optional[str], events_of_team: Callable[[], int]) -> None:
     """Before an event is created for a team."""
     if not counting():
         return
     _count(events_of_team, config.MAX_EVENTS_PER_TEAM,
            "This team has as many events as a team can have; delete one it no longer needs")
+    if user_id:
+        NEW_EVENTS.take(user_id, config.NEW_EVENTS_PER_USER_PER_DAY)
 
 
 def may_create_share_link(user_id: Optional[str], live_links: Callable[[], int]) -> None:

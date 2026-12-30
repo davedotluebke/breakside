@@ -65,15 +65,6 @@ quotas = import_server_module("quotas")
 router = APIRouter()
 
 
-def _stored_bytes(version_file: str) -> int:
-    """The size of the version a save wrote, or 0 when it wrote none (the
-    version backup is best effort: storage/game_storage.py)."""
-    try:
-        return Path(version_file).stat().st_size
-    except OSError:
-        return 0
-
-
 @router.post("/api/games/{game_id}/sync")
 async def sync_game(
     game_id: str,
@@ -165,10 +156,11 @@ async def sync_game(
         recheck_game_recorder(user, stored_team_id or team_id)
 
         # A game that is not stored yet counts against how many its team may
-        # have, and may start in a day. Asked here, with the lock held, so
-        # that two first syncs cannot both pass on the same count.
-        if existing is None and isinstance(team_id, str) and team_id:
-            quotas.may_start_game(team_id, lambda: len(get_team_games(team_id)))
+        # have and how many this account may start in a day. Asked here, with
+        # the lock held, so that two first syncs cannot both pass on the same
+        # count.
+        if existing is None:
+            quotas.may_start_game(user.get("id"), lambda: len(get_team_games(team_id)))
 
         # Erasure guard. This body is a whole game document from a client
         # that may not have synced since a player was erased — its event log
@@ -199,7 +191,7 @@ async def sync_game(
     except TeamClosed as closed:
         raise team_closed_error(closed)
 
-    quotas.wrote_game(user.get("id"), _stored_bytes(version_file))
+    quotas.wrote_game(user.get("id"), outcome.pop("grew", 0))
 
     if repairs:
         logger.warning("Game %s was stored with repairs: %s", game_id, "; ".join(repairs))
@@ -666,11 +658,13 @@ async def restore_version(game_id: str, timestamp: str, user: dict = Depends(req
                 status_code=400,
                 detail="This version does not have the shape of a game and cannot be restored",
             )
-        version_file = await run_in_threadpool(
+        outcome: Dict[str, Any] = {}
+        await run_in_threadpool(
             save_game_version, game_id, game_data,
             merge_pending_lines=False,
+            outcome=outcome,
         )
-        quotas.wrote_game(user.get("id"), _stored_bytes(version_file))
+        quotas.wrote_game(user.get("id"), outcome.get("grew", 0))
         return {"status": "restored", "game_id": game_id, "timestamp": timestamp}
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"Version {timestamp} not found")

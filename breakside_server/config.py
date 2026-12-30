@@ -124,8 +124,8 @@ ENABLE_GIT_VERSIONING = os.getenv("BREAKSIDE_ENABLE_GIT_VERSIONING", "false").lo
 # refuse a document. A value over its limit is cut, and a field the server
 # can do without is left out, because the app re-sends whole documents from
 # its offline queue and gives up on one that keeps being refused. Only the
-# nesting depth, the length of an ID and a roster over its size are refused
-# outright.
+# nesting depth, the length of an ID, and a roster or a player record over its
+# size are refused outright.
 
 def _int_setting(name: str, default: int, minimum: int = 0,
                  maximum: Optional[int] = None) -> int:
@@ -167,6 +167,8 @@ MAX_SYMBOL_CHARS = _int_setting("BREAKSIDE_MAX_SYMBOL_CHARS", 8, minimum=1)
 # A jersey number. The roster takes any text there once the coach confirms
 # it, so this leaves room for more than digits.
 MAX_JERSEY_CHARS = _int_setting("BREAKSIDE_MAX_JERSEY_CHARS", 20, minimum=1)
+# A whole player record. The app's are a few hundred bytes.
+MAX_PLAYER_BYTES = _int_setting("BREAKSIDE_MAX_PLAYER_BYTES", 16 * 1024, minimum=1024)
 # A team's icon is an image inlined in the team document. The app keeps
 # them under 256 KB of image, which is about 350,000 characters here.
 MAX_ICON_CHARS = _int_setting("BREAKSIDE_MAX_ICON_CHARS", 400_000, minimum=1)
@@ -191,18 +193,20 @@ IMAGE_FETCH_CONCURRENCY = _int_setting("BREAKSIDE_IMAGE_FETCH_CONCURRENCY", 2, m
 # =============================================================================
 # How much an account or a team may make or use
 # =============================================================================
-# The rules are in quotas.py; ARCHITECTURE.md § How much an account may make
-# or use has the table. Every number is one setting, and 0 switches that one
-# limit off. They are sized so that coaching never meets one: the app's
-# offline queue gives up on a write that keeps being refused, so a limit on a
-# route the queue writes to (a game, a team, a player, an event) has to be
-# far above anything a team does. Nothing is counted on a server that runs
-# with authentication off: every request there is the same stand-in user.
+# The rules are in quotas.py; ARCHITECTURE.md § How much an account or a team
+# may make or use has the table and says what each number was sized from.
+# Every number is one setting, and 0 switches that one limit off. They are
+# sized so that coaching never meets one: the app's offline queue gives up on
+# a write that keeps being refused, so a limit on a route the queue writes to
+# (a game, a team, a player) has to be far above anything a coach, or one
+# account that serves a whole league, does. Nothing is counted on a server
+# that runs with authentication off: every request there is the same stand-in
+# user.
 #
 # Counts: how many may exist at once. One over is answered 403.
 #
-# Teams one account coaches, and may therefore create.
-MAX_TEAMS_PER_USER = _int_setting("BREAKSIDE_MAX_TEAMS_PER_USER", 50, minimum=0)
+# Teams one account coaches; asked when it creates one.
+MAX_TEAMS_PER_USER = _int_setting("BREAKSIDE_MAX_TEAMS_PER_USER", 200, minimum=0)
 # Events (tournaments, leagues) of one team.
 MAX_EVENTS_PER_TEAM = _int_setting("BREAKSIDE_MAX_EVENTS_PER_TEAM", 200, minimum=0)
 # Games of one team, scrimmages included.
@@ -213,33 +217,42 @@ MAX_SHARE_LINKS_PER_TARGET = _int_setting("BREAKSIDE_MAX_SHARE_LINKS_PER_TARGET"
 # Invites of one team that can still be used.
 MAX_OPEN_INVITES_PER_TEAM = _int_setting("BREAKSIDE_MAX_OPEN_INVITES_PER_TEAM", 200, minimum=0)
 #
-# Allowances: how much in a day (a UTC day) or a minute. Over it is answered
-# 429 with Retry-After, the seconds until the day or minute ends.
+# Allowances: how much one account may do in a day (a UTC day) or a minute.
+# Over it is answered 429 with Retry-After, the seconds until the day or
+# minute ends.
 #
-# Teams one account may create in a day.
-NEW_TEAMS_PER_USER_PER_DAY = _int_setting("BREAKSIDE_NEW_TEAMS_PER_USER_PER_DAY", 20, minimum=0)
-# Games one team may start in a day.
-NEW_GAMES_PER_TEAM_PER_DAY = _int_setting("BREAKSIDE_NEW_GAMES_PER_TEAM_PER_DAY", 100, minimum=0)
-# Bytes of game versions one account may store in a day. Every sync stores a
-# version of the whole game, a few tens of kilobytes; a busy team writes a
-# few tens of megabytes on a tournament day.
+# Teams created in a day: a league set up in one sitting is some 60.
+NEW_TEAMS_PER_USER_PER_DAY = _int_setting("BREAKSIDE_NEW_TEAMS_PER_USER_PER_DAY", 100, minimum=0)
+# Games started in a day. A scrimmage is two.
+NEW_GAMES_PER_USER_PER_DAY = _int_setting("BREAKSIDE_NEW_GAMES_PER_USER_PER_DAY", 300, minimum=0)
+# Bytes by which an account's saves may make the stored games grow in a day.
+# Every sync stores a version of the whole game, and a game keeps its newest
+# 200, so what a game leaves behind is 200 times its size at the end: 11 MB
+# with every throw recorded, 35 MB for a long one with positions as well.
 GAME_BYTES_PER_USER_PER_DAY = _int_setting(
-    "BREAKSIDE_GAME_BYTES_PER_USER_PER_DAY", 2 * 1024 * 1024 * 1024, minimum=0)
-# Player records one account may create in a day: a full roster for every
-# team it may coach.
+    "BREAKSIDE_GAME_BYTES_PER_USER_PER_DAY", 4 * 1024 * 1024 * 1024, minimum=0)
+# Events created in a day.
+NEW_EVENTS_PER_USER_PER_DAY = _int_setting(
+    "BREAKSIDE_NEW_EVENTS_PER_USER_PER_DAY", 100, minimum=0)
+# Player records created in a day.
 NEW_PLAYERS_PER_USER_PER_DAY = _int_setting(
     "BREAKSIDE_NEW_PLAYERS_PER_USER_PER_DAY", 2000, minimum=0)
-# Share links and invites one account may create in a day, whatever became
-# of them since.
+# Share links and invites created in a day, whatever became of them since.
 NEW_SHARE_LINKS_PER_USER_PER_DAY = _int_setting(
     "BREAKSIDE_NEW_SHARE_LINKS_PER_USER_PER_DAY", 200, minimum=0)
 NEW_INVITES_PER_USER_PER_DAY = _int_setting(
-    "BREAKSIDE_NEW_INVITES_PER_USER_PER_DAY", 200, minimum=0)
-# Pictures one account may have fetched for a team icon.
+    "BREAKSIDE_NEW_INVITES_PER_USER_PER_DAY", 500, minimum=0)
+# Pictures fetched for a team icon.
 IMAGE_FETCHES_PER_USER_PER_MINUTE = _int_setting(
-    "BREAKSIDE_IMAGE_FETCHES_PER_USER_PER_MINUTE", 10, minimum=0)
+    "BREAKSIDE_IMAGE_FETCHES_PER_USER_PER_MINUTE", 20, minimum=0)
 IMAGE_FETCHES_PER_USER_PER_DAY = _int_setting(
-    "BREAKSIDE_IMAGE_FETCHES_PER_USER_PER_DAY", 60, minimum=0)
+    "BREAKSIDE_IMAGE_FETCHES_PER_USER_PER_DAY", 200, minimum=0)
+#
+# And one for the whole server: free space, in bytes, that backups of games
+# leave on the disk. With less than this free, a save stores the game but no
+# version of it (and no conflict backup), and logs that. 0 switches it off.
+KEEP_FREE_DISK_BYTES = _int_setting(
+    "BREAKSIDE_KEEP_FREE_DISK_BYTES", 500 * 1024 * 1024, minimum=0)
 
 # =============================================================================
 # Feature flags
