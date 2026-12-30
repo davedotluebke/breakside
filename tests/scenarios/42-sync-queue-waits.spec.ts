@@ -13,7 +13,9 @@
  *
  * The queue is sent for whoever is signed in. A page with no session (the
  * app's own sign-in screen) and a share link's guest view send nothing from
- * it, and a session that comes back starts it again.
+ * it, and a session that comes back starts it again: by a sign-in, or by
+ * the sign-in library renewing one that had run out. Those tests use the
+ * library itself against a stand-in for its service (helpers/authService).
  *
  * The rules are store/syncQueuePolicy.js (tests/unit/syncQueuePolicy.test.mjs);
  * store/sync.js applies them, and this spec watches it do so. See
@@ -100,6 +102,50 @@ function watchWrites(page: Page): string[] {
   });
   return writes;
 }
+
+/** Where the sign-in library keeps its session on the device. */
+async function sessionKey(page: Page): Promise<string> {
+  const config = await (await page.request.get('/auth/config.js')).text();
+  return `sb-${/https:\/\/([a-z0-9]+)\.supabase\.co/.exec(config)![1]}-auth-token`;
+}
+
+/** A session as the library stores one, good for so many seconds more (or run out that long ago). */
+const storedSession = (goodFor: number) => ({
+  access_token: 'stub-access-token',
+  refresh_token: 'stub-refresh-token',
+  token_type: 'bearer',
+  expires_in: 3600,
+  expires_at: Math.floor(Date.now() / 1000) + goodFor,
+  user: sampleUser('sam@example.org'),
+});
+
+/** A team made on this device and never synced, as the queue holds it. */
+const queuedTeam = (id: string, name: string) => {
+  const made = '2026-01-01T00:00:00.000Z';
+  return {
+    type: 'team', action: 'create', id,
+    data: { id, name, playerIds: [], lines: [], createdAt: made, updatedAt: made },
+    timestamp: Date.now(), retryCount: 0,
+  };
+};
+
+/** The Authorization header of each POST /api/teams the page sends. */
+function watchTeamsSentAs(page: Page): (string | undefined)[] {
+  const sentAs: (string | undefined)[] = [];
+  page.on('request', (sent) => {
+    if (sent.method() === 'POST' && sent.url() === `${BACKEND_URL}/api/teams`) sentAs.push(sent.headers()['authorization']);
+  });
+  return sentAs;
+}
+
+/**
+ * The teams screen asks the queue for a pass at every refresh tick. Keep the
+ * ticks from the app, so that whatever sends a change afterwards can only be
+ * what the test is about.
+ */
+const stopRefreshTicks = (page: Page) => page.evaluate(() => {
+  document.addEventListener('breakside:power-tick', event => event.stopImmediatePropagation(), true);
+});
 
 /** A change to a game, as the queue holds one. */
 const queuedGame = (id: string) => ({
@@ -542,71 +588,111 @@ test.describe('the sync queue, when the server asks for a sign-in', () => {
 // ── a page with no one signed in ────────────────────────────────────────
 
 test.describe('the sync queue, with no one signed in', () => {
-  test('the sign-in screen sends nothing from the queue; signing in sends it', async ({ page, request }) => {
+  // Twice: with passes asked for while no one is signed in (none sends
+  // anything), and with nothing asking at all before the sign-in. In the
+  // second the queue has only its own watch on the sign-in module to go by.
+  for (const askedBefore of [true, false]) {
+    const name = askedBefore
+      ? 'the sign-in screen sends nothing from the queue; signing in sends it'
+      : 'signing in sends the queue even when nothing had asked for a pass before';
+    test(name, async ({ page, request }) => {
+      await keepToThisMachine(page);
+      await stubAuthService(page, { accept: ['a-password'] });
+
+      // A team made on this device earlier and never synced.
+      const team = queuedTeam(askedBefore ? 'Team-C-q42c' : 'Team-D-q42d', askedBefore ? 'Team C' : 'Team D');
+      await seedStorage(page, { [QUEUE_KEY]: [team] });
+      const writes = watchWrites(page);
+      const sentAs = watchTeamsSentAs(page);
+
+      await openAppSignInScreen(page);
+      await stopRefreshTicks(page);
+
+      if (askedBefore) {
+        // No one is signed in: asking for a pass sends nothing.
+        await networkIsBack(page);
+        await askForAPass(page);
+      }
+      expect(writes).toEqual([]);
+      const held = await queued(page, 'team', team.id);
+      expect(held, 'the change is still in the queue').toBeTruthy();
+      expect(held.retryCount, 'untried').toBe(0);
+      expect(held.lastError).toBeUndefined();
+      expect(await getSetAside(page)).toEqual([]);
+
+      // Someone signs in, and the queue goes by itself.
+      await page.fill('#loginEmail', 'sam@example.org');
+      await page.fill('#loginPassword', 'a-password');
+      await page.click('#loginForm button[type="submit"]');
+
+      await expect.poll(() => getQueue(page), { message: 'the queue went', timeout: 15_000 }).toEqual([]);
+      expect(sentAs, 'once, as the person who signed in').toEqual(['Bearer stub-access-token']);
+      expect(await getSetAside(page)).toEqual([]);
+
+      // With sign-in switched off the test backend files every request without
+      // a test header under its default user.
+      const stored = await request.get(`${BACKEND_URL}/api/teams/${team.id}`, { headers: coachHeaders('test-user') });
+      expect(stored.ok()).toBeTruthy();
+      expect((await stored.json()).name).toBe(team.data.name);
+    });
+  }
+
+  test('a session that ran out while the device was off line is renewed later, and the queue goes by itself', async ({ page }) => {
+    // The sign-in library takes its time over a session it cannot renew: it
+    // tries for half a minute, then leaves the matter alone for a minute, and
+    // looks again every half minute. Those minutes pass on the test's clock.
+    await page.clock.install();
     await keepToThisMachine(page);
-    await stubAuthService(page, { accept: ['a-password'] });
-
-    // A team made on this device earlier and never synced.
-    const made = '2026-01-01T00:00:00.000Z';
-    const team = { id: 'Team-C-q42c', name: 'Team C', playerIds: [], lines: [], createdAt: made, updatedAt: made };
-    await seedStorage(page, {
-      [QUEUE_KEY]: [{ type: 'team', action: 'create', id: team.id, data: team, timestamp: Date.now(), retryCount: 0 }],
+    await stubAuthService(page);
+    // The sign-in service cannot be reached until the test says so. Then it
+    // renews the session it is asked to renew.
+    let reachable = false;
+    await page.route(/\/auth\/v1\/token\?.*grant_type=refresh_token/, (route) => {
+      if (!reachable) return route.abort('internetdisconnected');
+      return route.fulfill({
+        status: 200, headers: CORS, contentType: 'application/json',
+        body: JSON.stringify({ ...storedSession(3600), access_token: 'renewed-access-token', refresh_token: 'renewed-refresh-token' }),
+      });
     });
+
+    // The device holds a session that ran out an hour ago, and a team made
+    // since.
+    const team = queuedTeam('Team-E-q42e', 'Team E');
+    await seedStorage(page, { [QUEUE_KEY]: [team], [await sessionKey(page)]: storedSession(-3600) });
     const writes = watchWrites(page);
-    const sentAs: (string | undefined)[] = [];
-    page.on('request', (sent) => {
-      if (sent.method() === 'POST' && sent.url() === `${BACKEND_URL}/api/teams`) sentAs.push(sent.headers()['authorization']);
-    });
+    const sentAs = watchTeamsSentAs(page);
 
-    await openAppSignInScreen(page);
-    // The teams screen asks the queue for a pass at every refresh tick. Keep
-    // the ticks from the app, so that whatever sends the change after the
-    // sign-in below can only be the session that came.
-    await page.evaluate(() => {
-      document.addEventListener('breakside:power-tick', event => event.stopImmediatePropagation(), true);
-    });
+    // The app is opened. The session cannot be renewed, and the landing page
+    // could not be had either, so the app stays on its own sign-in screen.
+    await page.route('http://localhost:8000/**', route => route.abort());
+    await page.goto(`/?api=${encodeURIComponent(BACKEND_URL)}#from-app`);
+    await expect.poll(async () => {
+      await page.clock.runFor(13_000);
+      return page.locator('#authScreen').isVisible();
+    }, { message: 'the sign-in screen came up', timeout: 30_000, intervals: [250] }).toBe(true);
+    await stopRefreshTicks(page);
 
-    // No one is signed in: asking for a pass sends nothing.
+    // No one is signed in as far as the app can tell, and nothing is sent.
+    expect(await page.evaluate(() => (window as any).breakside.auth.isAuthenticated())).toBe(false);
     await networkIsBack(page);
     await askForAPass(page);
     expect(writes).toEqual([]);
-    const held = await queued(page, 'team', team.id);
-    expect(held, 'the change is still in the queue').toBeTruthy();
-    expect(held.retryCount, 'untried').toBe(0);
-    expect(held.lastError).toBeUndefined();
+    expect((await queued(page, 'team', team.id)).retryCount).toBe(0);
+
+    // The service can be reached again. The library renews the session at
+    // its next look, and the queue goes by itself, as the renewed session.
+    reachable = true;
+    await expect.poll(async () => {
+      await page.clock.runFor(31_000);
+      return getQueue(page);
+    }, { message: 'the queue went', timeout: 30_000, intervals: [500] }).toEqual([]);
+    expect(sentAs, 'once, with the renewed session').toEqual(['Bearer renewed-access-token']);
     expect(await getSetAside(page)).toEqual([]);
-
-    // Someone signs in, and the queue goes by itself.
-    await page.fill('#loginEmail', 'sam@example.org');
-    await page.fill('#loginPassword', 'a-password');
-    await page.click('#loginForm button[type="submit"]');
-
-    await expect.poll(() => getQueue(page), { message: 'the queue went', timeout: 15_000 }).toEqual([]);
-    expect(sentAs, 'once, as the person who signed in').toEqual(['Bearer stub-access-token']);
-    expect(await getSetAside(page)).toEqual([]);
-
-    // With sign-in switched off the test backend files every request without
-    // a test header under its default user.
-    const stored = await request.get(`${BACKEND_URL}/api/teams/${team.id}`, { headers: coachHeaders('test-user') });
-    expect(stored.ok()).toBeTruthy();
-    expect((await stored.json()).name).toBe('Team C');
   });
 
   test("a share link's guest view sends nothing from the queue, even in a browser a coach is signed in on", async ({ page }) => {
     // A coach's browser: their session, and a change that has not synced yet.
-    const config = await (await page.request.get('/auth/config.js')).text();
-    const project = /https:\/\/([a-z0-9]+)\.supabase\.co/.exec(config)![1];
-    await seedStorage(page, {
-      [QUEUE_KEY]: [queuedGame('guest-g1')],
-      [`sb-${project}-auth-token`]: {
-        access_token: 'stub-access-token',
-        refresh_token: 'stub-refresh-token',
-        token_type: 'bearer',
-        expires_in: 3600,
-        expires_at: Math.floor(Date.now() / 1000) + 3600,
-        user: sampleUser('sam@example.org'),
-      },
-    });
+    await seedStorage(page, { [QUEUE_KEY]: [queuedGame('guest-g1')], [await sessionKey(page)]: storedSession(3600) });
     await keepToThisMachine(page);
     await stubAuthService(page);
     const writes = watchWrites(page);
