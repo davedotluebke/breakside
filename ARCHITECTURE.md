@@ -1559,9 +1559,11 @@ taken out again, so a coach who asked for both gets both or neither.
 and unit-tested, has the words: a label, which a held message and the
 activity log share, and for a held message a second line with what a coach
 should know before delivering it. A message is held for the first reason
-that applies: one that waits because its list is turned off can also be one
-that nothing ties to the person it names. So that line says, whatever the
-reason, when it could not be confirmed who sent the message (`senderCheck`).
+that applies: one that waits because its list is turned off can also be a
+stranger's, or one that nothing ties to the person it names. So that line
+says, whatever the reason, when the sender is not in the directory
+(`knownSender`) and when it could not be confirmed who sent the message
+(`senderCheck`).
 The unit test reads the keys out of `policy.py`, `relay.py` and `limits.py`,
 so one that is added there without words here fails it; a key the app does
 not know, from a server newer than the page, is shown as it is. "Add &
@@ -1649,9 +1651,10 @@ So however much one sender puts there, they replace their own, and a new
 parent's question is still where the coaches find it, with a large photo as
 well as without. It is the new message that is not kept (`MailStoreFull`)
 when it takes up more than any it would replace, or more than there is.
-Either way the message that went leaves a `dropped` row with reason
-`held-mail-full`, the reason it was to be held for (`wouldHold`) and, if it
-was held, its `quarantineId`; and the coaches are told that there is no
+Either way the message that went leaves a `dropped` row (while the day's
+rows last, see the next paragraph) with reason `held-mail-full`, the reason
+it was to be held for (`wouldHold`) and, if it was held, its
+`quarantineId`; and the coaches are told that there is no
 room, once a day, in a notice that says which message it was
 (`relay._notify_full`; when the notice cannot be sent, the next such
 message brings another). A message is held as two files, the message and its
