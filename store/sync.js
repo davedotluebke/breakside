@@ -2505,9 +2505,9 @@ async function syncUserTeams() {
                                 if (existingIndex === -1
                                         && takenOffHere.has(`${serverTeam.id}:${serverPlayer.id}`)
                                         && answerMayPredateChange('team', serverTeam.id, playersAskedAt)) {
-                                    // Not a player this device has yet to
-                                    // learn of: taken off here, and the answer
-                                    // can be from before that.
+                                    // Taken off here, and the answer can be
+                                    // from before that: not somebody another
+                                    // coach has added.
                                     continue;
                                 }
 
@@ -2996,8 +2996,7 @@ export {
     createPlayerOffline, syncPlayerToCloud, loadPlayerFromCloud,
     listCloudPlayers, deletePlayerFromCloud,
     createTeamOffline, syncTeamToCloud, notePlayerTakenOff, loadTeamFromCloud,
-    listCloudTeams,
-    deleteTeamFromCloud,
+    listCloudTeams, deleteTeamFromCloud,
     syncEventToCloud, createEventOnCloud, updateEventOnCloud,
     deleteEventFromCloud, listTeamEvents, getEventFromCloud, updateGamePhase,
     generateGameId, createGameOffline, prepareGameForSync, syncGameToCloud,
