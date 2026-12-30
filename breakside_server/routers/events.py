@@ -126,7 +126,8 @@ async def delete_event_endpoint(
     event_id: str,
     user: dict = Depends(require_event_team_coach)
 ):
-    """Delete an event. Requires coach access to the event's team."""
+    """Delete an event with its share links. Its games stay, with the links
+    of their own. Requires coach access to the event's team."""
     validate_id(event_id, "event_id")
     if not event_exists(event_id):
         raise HTTPException(status_code=404, detail=f"Event {event_id} not found")

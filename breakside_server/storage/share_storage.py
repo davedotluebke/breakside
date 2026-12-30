@@ -25,10 +25,12 @@ An event share covers whichever games the event lists at the time of each
 request, so a game added to the event after the link was made is reachable
 through it, and a game removed from the event is not.
 
-A game share lasts no longer than its game: deleting the game deletes its
+A share lasts no longer than what it opens. Deleting a game deletes its
 shares (``delete_game_shares``, called by ``game_storage.delete_game``), and
-a game that is new to the server starts with none. An event share is the
-event's, and stays when one of the event's games goes.
+a game that is new to the server starts with none. Deleting an event deletes
+the event's (``delete_event_shares``, called by
+``event_storage.delete_event``). Neither touches the other's: an event share
+stays when one of the event's games goes, and a game share when its event does.
 
 "listed" is deliberately separate from the link itself existing: a coach
 sharing a URL with parents is NOT publishing the game. Only listed=true
@@ -393,13 +395,19 @@ def _filed(index: Any, bucket: str) -> Dict[str, Any]:
     return found if isinstance(found, dict) else {}
 
 
-def _records_of_game(game_id: str, filed: List[Any]) -> List[Path]:
-    """The files of the share records that open ``game_id``. The records are
-    asked, and not the index, which is worked out from them and can lack one.
-    A file that does not read as a record cannot say what it opens: it is the
-    game's if it is among ``filed``, what the index has under the game, and
-    is left alone otherwise. Reads every record; there are few (see
-    ``list_all_shares``)."""
+# For each kind of share (``share_kind``): the field of its record that names
+# what it opens, and the map of the index that has it under that name.
+_OPENS = {"game": ("gameId", "byGame"), "event": ("eventId", "byEvent")}
+
+
+def _records_opening(kind: str, subject_id: str, filed: List[Any]) -> List[Path]:
+    """The files of the share records that open the game or the event
+    ``subject_id``. The records are asked, and not the index, which is worked
+    out from them and can lack one. A file that does not read as a record
+    cannot say what it opens: it is taken if it is among ``filed``, what the
+    index has under that ID, and is left alone otherwise. Reads every record;
+    there are few (see ``list_all_shares``)."""
+    field, _ = _OPENS[kind]
     records: List[Path] = []
     if not SHARES_DIR.exists():
         return records
@@ -413,12 +421,47 @@ def _records_of_game(game_id: str, filed: List[Any]) -> List[Path]:
         except (OSError, ValueError):
             pass
         if isinstance(share, dict):
-            of_game = share_kind(share) == "game" and share.get("gameId") == game_id
+            opens_it = share_kind(share) == kind and share.get(field) == subject_id
         else:
-            of_game = share_file.stem in filed
-        if of_game:
+            opens_it = share_file.stem in filed
+        if opens_it:
             records.append(share_file)
     return records
+
+
+def _delete_shares_opening(kind: str, subject_id: str) -> int:
+    """Delete every share link to a game, or to an event: the records, and
+    what the index has under its ID. Returns how many records were deleted.
+
+    The records go first, since it is a record that opens something: stopped
+    in between, this leaves entries of the index that lead nowhere. Writes
+    nothing when there is nothing to take, and does not touch an index file
+    that does not hold an index.
+    """
+    _, bucket = _OPENS[kind]
+    with records_lock():
+        try:
+            index = _index.load()
+        except ValueError:
+            index = None  # Not even text
+        by_hash, by_subject = _filed(index, "byHash"), _filed(index, bucket)
+        filed = by_subject.get(subject_id)
+        filed = filed if isinstance(filed, list) else []
+
+        records = _records_opening(kind, subject_id, filed)
+        for share_file in records:
+            share_file.unlink(missing_ok=True)
+
+        # Entries that lead to no record: those of the records deleted here,
+        # and those the index had under the ID with none behind them.
+        gone = [share_file.stem for share_file in records]
+        gone += [share_id for share_id in filed if not share_exists(share_id)]
+        kept = {hash_: share_id for hash_, share_id in by_hash.items() if share_id not in gone}
+        if subject_id in by_subject or len(kept) != len(by_hash):
+            by_subject.pop(subject_id, None)
+            index["byHash"] = kept
+            _index.save(index)
+    return len(records)
 
 
 def delete_game_shares(game_id: str) -> int:
@@ -436,40 +479,35 @@ def delete_game_shares(game_id: str) -> int:
     Links to the game's event are left. Such a link opens the event, and
     shows the event's games that are stored.
 
-    The records go first, since it is a record that opens something: stopped
-    in between, this leaves entries of the index that lead nowhere. Writes
-    nothing when there is nothing to take, and does not touch an index file
-    that does not hold an index.
-
     Args:
         game_id: The game ID
 
     Returns:
         How many share records were deleted
     """
-    with records_lock():
-        try:
-            index = _index.load()
-        except ValueError:
-            index = None  # Not even text
-        by_hash, by_game = _filed(index, "byHash"), _filed(index, "byGame")
-        filed = by_game.get(game_id)
-        filed = filed if isinstance(filed, list) else []
+    return _delete_shares_opening("game", game_id)
 
-        records = _records_of_game(game_id, filed)
-        for share_file in records:
-            share_file.unlink(missing_ok=True)
 
-        # Entries that lead to no record: those of the records deleted here,
-        # and those the index filed under the game with none behind them.
-        gone = [share_file.stem for share_file in records]
-        gone += [share_id for share_id in filed if not share_exists(share_id)]
-        kept = {hash_: share_id for hash_, share_id in by_hash.items() if share_id not in gone}
-        if game_id in by_game or len(kept) != len(by_hash):
-            by_game.pop(game_id, None)
-            index["byHash"] = kept
-            _index.save(index)
-    return len(records)
+def delete_event_shares(event_id: str) -> int:
+    """
+    Delete every share link to an event: the records, and what the index
+    files under the event. Called by ``event_storage.delete_event``.
+
+    The records are deleted and not marked revoked, as a game's are. The
+    record names the event, by an ID made of its name, and what the record of
+    a revoked link is kept for ends with the event: the list of the event's
+    links (``GET /api/events/{id}/shares``), and the 410.
+
+    Links to the event's games are left. Each opens its game, which stays
+    when its event goes.
+
+    Args:
+        event_id: The event ID
+
+    Returns:
+        How many share records were deleted
+    """
+    return _delete_shares_opening("event", event_id)
 
 
 def delete_leftover_shares(game_id: str) -> int:

@@ -109,6 +109,7 @@ from .share_storage import (
     revoke_share,
     delete_share,
     delete_game_shares,
+    delete_event_shares,
     rebuild_share_index,
 )
 
@@ -360,6 +361,7 @@ __all__ = [
     "revoke_share",
     "delete_share",
     "delete_game_shares",
+    "delete_event_shares",
     "rebuild_share_index",
     # Invite storage
     "invite_exists",

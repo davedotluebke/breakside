@@ -1,8 +1,8 @@
 """
-A game's share links after the game is deleted.
+Share links after the game or the event they open is deleted.
 
-A share link lets anyone who holds it watch a game, with no account. A link
-to a game lasts no longer than the game:
+A share link lets anyone who holds it watch a game, or a whole event, with no
+account. It lasts no longer than what it opens:
 
 - deleting a game deletes its share links, whoever deletes it: the share
   records, and their entries in the look-up file of the share links;
@@ -10,7 +10,9 @@ to a game lasts no longer than the game:
   that still holds a deleted game stores it anew with its next sync): a game
   that is new to the server has no link until a coach makes one;
 - a link to the game's event is a link to the event, and stays. It shows the
-  event's games that are stored, so the deleted game is no longer among them.
+  event's games that are stored, so the deleted game is no longer among them;
+- deleting an event deletes the links to the event in the same way. Its games
+  stay, and so do the links to them.
 
 ``test_index_after_delete.py`` is the same for the index of games.
 
@@ -452,7 +454,7 @@ class TestANewGameStartsWithNoLink:
 
         def not_asked(*args):
             raise AssertionError("every share record was read")
-        monkeypatch.setattr(share_storage, "_records_of_game", not_asked)
+        monkeypatch.setattr(share_storage, "_records_opening", not_asked)
 
         assert share_storage.delete_leftover_shares(GAME_A1_AND_MORE) == 0
 
@@ -753,6 +755,14 @@ class TestBesideOtherWork:
 
         assert not {links["a1"]["id"], links["a1_off"]["id"]} & set(share_records(world["root"]))
 
+    def test_a_link_changed_while_its_event_is_deleted_stays_deleted(self, world, links, change):
+        from storage import share_storage
+
+        change(links["event"], lambda: share_storage.delete_event_shares(world["event"]))
+
+        assert links["event"]["id"] not in share_records(world["root"])
+        assert entries_naming(share_index(world["root"]), links["event"]) == []
+
     def test_a_link_changed_while_it_is_deleted_by_itself_stays_deleted(self, world, links, change):
         """The link to an event, in a team erase."""
         from storage import share_storage
@@ -973,6 +983,340 @@ class TestWhenTheLookUpFileAndTheRecordsDisagree:
             "byHash": {links[name]["hash"]: links[name]["id"] for name in ("a2", "event", "b1")},
             "byGame": {GAME_A2: [links["a2"]["id"]], GAME_B1: [links["b1"]["id"]]},
             "byEvent": {world["event"]: [links["event"]["id"]]}}
+
+
+# =============================================================================
+# Deleting an event that has share links
+# =============================================================================
+
+# What a guest can ask of a link to the event: the event, one of its games,
+# and whether either has changed.
+GUEST_PATHS = ("", "/poll", f"/games/{GAME_A1}", f"/games/{GAME_A1}/poll")
+
+
+def record_of(root, link):
+    return Path(root) / "shares" / f"{link['id']}.json"
+
+
+def delete_event_as(client, user, event_id):
+    """``user`` deletes the event. Later requests are signed out, as a
+    guest's are."""
+    act_as(user)
+    response = client.delete(f"/api/events/{event_id}")
+    act_as(None)
+    return response
+
+
+@pytest.fixture
+def event_links(client, world, links):
+    """Links to Team A's events: three to the one that holds its games, of
+    which one is good, one has been turned off again and one has run out, and
+    a good one to another event, which has no games."""
+    from storage import event_storage, share_storage
+    from storage.file_utils import atomic_write_json
+
+    another = event_storage.save_event({"name": "Spring Cup", "teamId": TEAM_A})
+    made = {
+        "good": links["event"],
+        "off": share_storage.create_event_share_link(world["event"], TEAM_A, COACH_A["id"]),
+        "ran_out": share_storage.create_event_share_link(world["event"], TEAM_A, COACH_A["id"]),
+        "another": share_storage.create_event_share_link(another, TEAM_A, COACH_A["id"]),
+    }
+    assert share_storage.revoke_share(made["off"]["id"], COACH_A["id"])
+    atomic_write_json(record_of(world["root"], made["ran_out"]), dict(made["ran_out"], expiresAt=(
+        datetime.now(timezone.utc) - timedelta(days=1)).isoformat().replace("+00:00", "Z")))
+    return made
+
+
+class TestDeletingAnEvent:
+    def test_the_event_has_three_links(self, client, world, event_links):
+        """What the tests below start from."""
+        for path in GUEST_PATHS:
+            assert answer(client, event_links["good"], path) == 200, path
+            assert answer(client, event_links["off"], path) == 410, path
+            assert answer(client, event_links["ran_out"], path) == 410, path
+        assert answer(client, event_links["another"]) == 200
+        assert comparable(share_index(world["root"]))["byEvent"] == {
+            world["event"]: sorted(event_links[name]["id"] for name in ("good", "off", "ran_out")),
+            event_links["another"]["eventId"]: [event_links["another"]["id"]]}
+
+    def test_its_links_open_nothing(self, client, world, event_links):
+        assert delete_event_as(client, COACH_A, world["event"]).status_code == 200
+
+        for name in ("good", "off", "ran_out"):
+            for path in GUEST_PATHS:
+                assert answer(client, event_links[name], path) == 404, (name, path)
+
+    def test_its_share_records_are_deleted(self, client, world, links, event_links):
+        assert delete_event_as(client, COACH_A, world["event"]).status_code == 200
+
+        assert sorted(share_records(world["root"])) == sorted(
+            [links[name]["id"] for name in ("a1", "a1_off", "a2", "b1")]
+            + [event_links["another"]["id"]])
+
+    def test_the_look_up_file_is_then_what_a_rebuild_would_write(self, client, world, event_links):
+        from storage import share_storage
+        assert delete_event_as(client, COACH_A, world["event"]).status_code == 200
+
+        stored = share_index(world["root"])
+
+        assert world["event"] not in stored["byEvent"]
+        for name in ("good", "off", "ran_out"):
+            assert entries_naming(stored, event_links[name]) == []
+        assert comparable(stored) == comparable(share_storage.rebuild_share_index())
+
+    def test_nothing_about_share_links_names_the_event_afterwards(self, client, world, event_links):
+        """The event's ID is made of its name, and a share record carries it.
+        (Its games keep the ID of the event they were in.)"""
+        shares = world["root"] / "shares"
+        assert len(files_naming(shares, world["event"])) == 4  # The look-up file too
+
+        assert delete_event_as(client, COACH_A, world["event"]).status_code == 200
+
+        assert files_naming(shares, world["event"]) == []
+
+    def test_its_games_stay_with_the_links_of_their_own(self, client, world, links, event_links):
+        others = [links[name] for name in ("a1", "a1_off", "a2", "b1")] + [event_links["another"]]
+        records = [record_of(world["root"], link).read_bytes() for link in others]
+        games = tree(world["root"] / "games")
+        before = comparable(share_index(world["root"]))
+
+        assert delete_event_as(client, COACH_A, world["event"]).status_code == 200
+
+        assert tree(world["root"] / "games") == games
+        assert [record_of(world["root"], link).read_bytes() for link in others] == records
+        assert [answer(client, link) for link in others] == [200, 410, 200, 200, 200]
+        assert comparable(share_index(world["root"])) == {
+            "byHash": {link["hash"]: link["id"] for link in others},
+            "byGame": before["byGame"],
+            "byEvent": {event_links["another"]["eventId"]: [event_links["another"]["id"]]}}
+
+    def test_someone_who_may_not_delete_it_changes_nothing(self, client, world, event_links):
+        before = tree(world["root"])
+        for user, status in ((VIEWER_A, 403), (COACH_B, 403), (NEWCOMER, 403), (None, 401)):
+            assert delete_event_as(client, user, world["event"]).status_code == status
+
+        assert tree(world["root"]) == before
+        assert answer(client, event_links["good"]) == 200
+
+    def test_an_event_that_was_never_shared_is_deleted_as_before(self, client, world):
+        """With no share link anywhere there is no look-up file of them, and
+        deleting an event does not make one."""
+        assert delete_event_as(client, COACH_A, world["event"]).status_code == 200
+
+        assert not (world["root"] / "events" / f"{world['event']}.json").exists()
+        assert list((world["root"] / "shares").iterdir()) == []
+
+    def test_a_team_that_deletes_its_only_shared_event_can_be_deleted(self, client, world):
+        """A team that has share links is not deleted, only erased (409). One
+        whose shared event is gone has none."""
+        from storage import event_storage, membership_storage, share_storage, team_storage
+        team = "Team-C-cccc"
+        team_storage.save_team({"name": "Team C", "playerIds": [], "lines": []}, team)
+        membership_storage.create_membership(team, COACH_B["id"], "coach")
+        event = event_storage.save_event({"name": "Winter Cup", "teamId": team})
+        share_storage.create_event_share_link(event, team, COACH_B["id"])
+
+        def delete_the_team():
+            act_as(COACH_B)
+            response = client.delete(f"/api/teams/{team}")
+            act_as(None)
+            return response.status_code
+
+        assert delete_the_team() == 409
+        assert delete_event_as(client, COACH_B, event).status_code == 200
+        assert delete_the_team() == 200
+
+
+class TestTakingAnEventsLinks:
+    """The storage functions under the delete."""
+
+    def test_deleting_through_storage_does_it_too(self, world, event_links):
+        """Whoever deletes an event deletes it through ``delete_event``: the
+        route, a team erase for each of the team's events, and
+        ``admin_group_games.py``."""
+        from storage import event_storage
+
+        assert event_storage.delete_event(world["event"]) is True
+
+        assert files_naming(world["root"] / "shares", world["event"]) == []
+
+    def test_links_with_no_event_go_when_that_event_is_deleted(self, world, event_links):
+        """An event that has links and no file (removed by hand, say) is not
+        there to delete, and deleting it still takes the links."""
+        from storage import event_storage
+        (world["root"] / "events" / f"{world['event']}.json").unlink()
+
+        assert event_storage.delete_event(world["event"]) is False
+
+        assert files_naming(world["root"] / "shares", world["event"]) == []
+
+    def test_taking_them_says_how_many_and_is_idempotent(self, world, event_links):
+        from storage import share_storage
+
+        assert share_storage.delete_event_shares(world["event"]) == 3
+        once = tree(world["root"])
+        assert share_storage.delete_event_shares(world["event"]) == 0
+
+        assert tree(world["root"]) == once
+
+    def test_an_event_with_no_links_has_none_taken_and_nothing_is_written(self, world, links):
+        from storage import event_storage, share_storage
+        unshared = event_storage.save_event({"name": "Winter Cup", "teamId": TEAM_A})
+        before = tree(world["root"])
+
+        assert share_storage.delete_event_shares(unshared) == 0
+
+        assert tree(world["root"]) == before
+
+    def test_with_no_look_up_file_yet_none_is_written(self, world):
+        from storage import share_storage
+
+        assert share_storage.delete_event_shares(world["event"]) == 0
+
+        assert not (world["root"] / "shares" / "_index.json").exists()
+
+    def test_an_event_whose_links_cannot_be_taken_can_be_deleted_again(
+            self, client, world, event_links, monkeypatch):
+        """The links go first. Links that outlived their event would be out of
+        reach: a request about an event starts from the stored event. An
+        event that is still there can be deleted again."""
+        from storage import event_storage, share_storage
+
+        def refuse(index):
+            raise OSError("a look-up file the server may not write")
+        with monkeypatch.context() as for_the_first_delete:
+            for_the_first_delete.setattr(share_storage._index, "save", refuse)
+            with pytest.raises(OSError):
+                event_storage.delete_event(world["event"])
+        assert event_storage.event_exists(world["event"])
+
+        assert delete_event_as(client, COACH_A, world["event"]).status_code == 200
+
+        assert not event_storage.event_exists(world["event"])
+        assert files_naming(world["root"] / "shares", world["event"]) == []
+
+    def test_an_event_that_outlasts_its_delete_can_be_deleted_again(
+            self, client, world, event_links, monkeypatch):
+        from storage import event_storage
+
+        def refuse(event_id):
+            raise PermissionError("a file the server may not remove")
+        with monkeypatch.context() as for_the_first_delete:
+            for_the_first_delete.setattr(event_storage._store, "delete", refuse)
+            with pytest.raises(PermissionError):
+                event_storage.delete_event(world["event"])
+        assert event_storage.event_exists(world["event"])
+
+        assert delete_event_as(client, COACH_A, world["event"]).status_code == 200
+
+        assert not event_storage.event_exists(world["event"])
+        assert files_naming(world["root"] / "shares", world["event"]) == []
+
+    def test_only_the_event_named_is_meant(self, client, world, event_links):
+        """An event whose ID begins with another event's keeps its links."""
+        from storage import event_storage, share_storage
+        and_more = event_storage.save_event({"name": "Fall Cup", "teamId": TEAM_A},
+                                            world["event"] + "0")
+        its_link = share_storage.create_event_share_link(and_more, TEAM_A, COACH_A["id"])
+
+        assert event_storage.delete_event(world["event"]) is True
+
+        assert answer(client, its_link) == 200
+        assert share_index(world["root"])["byEvent"][and_more] == [its_link["id"]]
+
+    def test_a_team_erase_takes_an_events_link_that_the_look_up_file_does_not_have(
+            self, world, links):
+        """An erase finds the team's share links through the look-up file. An
+        event's own delete reads the records."""
+        from storage import erasure
+        index = share_index(world["root"])
+        del index["byEvent"][world["event"]]
+        del index["byHash"][links["event"]["hash"]]
+        write_share_index(world["root"], index)
+
+        erasure.erase_team(TEAM_A)
+
+        assert list(share_records(world["root"])) == [links["b1"]["id"]]
+
+
+class TestWhenAnEventsLinksAndTheLookUpFileDisagree:
+    """As for a game's links: a link goes by what its record says, and one
+    that cannot be read by where the look-up file has it."""
+
+    def test_a_link_to_something_else_filed_under_the_event_stays(
+            self, client, world, links, event_links):
+        from storage import event_storage
+        index = share_index(world["root"])
+        index["byEvent"][world["event"]] += [event_links["another"]["id"], links["a1"]["id"]]
+        write_share_index(world["root"], index)
+
+        assert event_storage.delete_event(world["event"]) is True
+
+        assert answer(client, event_links["another"]) == 200
+        assert answer(client, links["a1"]) == 200
+        assert world["event"] not in share_index(world["root"])["byEvent"]
+
+    def test_a_game_link_that_names_the_event_as_well_is_the_games(self, client, world, links):
+        from storage import event_storage
+        record = record_of(world["root"], links["a1"])
+        record.write_text(json.dumps(dict(json.loads(record.read_text()), eventId=world["event"])))
+
+        assert event_storage.delete_event(world["event"]) is True
+
+        assert answer(client, links["a1"]) == 200
+
+    def test_a_record_that_does_not_say_its_kind_is_the_events_if_it_names_it(self, world, links):
+        from storage import event_storage
+        record = record_of(world["root"], links["event"])
+        stored = json.loads(record.read_text())
+        del stored["kind"]
+        record.write_text(json.dumps(stored))
+
+        assert event_storage.delete_event(world["event"]) is True
+
+        assert not record.exists()
+
+    @pytest.mark.parametrize("spoil", [
+        lambda record: record.chmod(0),
+        lambda record: record.write_text("{ not a share record"),
+        lambda record: record.write_text("[]"),
+    ], ids=["may not be read", "is not JSON", "is no record"])
+    def test_a_record_that_cannot_be_read_goes_by_the_look_up_file(self, client, world, links, spoil):
+        record = record_of(world["root"], links["event"])
+        spoil(record)
+
+        assert delete_event_as(client, COACH_A, world["event"]).status_code == 200
+
+        assert not record.exists()
+        assert entries_naming(share_index(world["root"]), links["event"]) == []
+
+    def test_a_look_up_file_with_no_place_for_events_loses_the_link_all_the_same(self, world, links):
+        """One written before there were links to events."""
+        from storage import event_storage
+        index = share_index(world["root"])
+        del index["byEvent"]
+        write_share_index(world["root"], index)
+
+        assert event_storage.delete_event(world["event"]) is True
+
+        assert links["event"]["id"] not in share_records(world["root"])
+        assert entries_naming(share_index(world["root"]), links["event"]) == []
+
+    @pytest.mark.parametrize("content", [b"[]", b"{ torn", b"\xff\xfe\x00", b"{}"])
+    def test_a_look_up_file_that_holds_no_index_does_not_stop_a_delete(
+            self, client, world, links, content):
+        from storage import share_storage
+        look_up_file = world["root"] / "shares" / "_index.json"
+        look_up_file.write_bytes(content)
+
+        assert delete_event_as(client, COACH_A, world["event"]).status_code == 200
+
+        assert look_up_file.read_bytes() == content
+        assert not (world["root"] / "events" / f"{world['event']}.json").exists()
+        share_storage.rebuild_share_index()
+        assert answer(client, links["event"]) == 404
+        assert answer(client, links["a1"]) == 200
 
 
 def test_storage_that_no_fixture_redirects_is_not_the_checkouts():

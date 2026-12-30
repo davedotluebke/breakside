@@ -390,7 +390,7 @@ def cmd_unlink(args):
     for gid in targets:
         print(f"    {gid}")
     if args.delete_event:
-        print("Then DELETE the event.")
+        print("Then DELETE the event, and the share links to it.")
 
     if not args.yes:
         print("\nDry run — no changes written. Re-run with --yes to apply.")
