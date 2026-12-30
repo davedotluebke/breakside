@@ -3,6 +3,7 @@ Game storage using JSON files with versioning support.
 """
 import json
 import logging
+import math
 import os
 import subprocess
 import threading
@@ -74,11 +75,13 @@ def _ts(value) -> float:
     """
     if value is None:
         return 0.0
-    if isinstance(value, (int, float)):
-        return float(value)
     try:
+        if isinstance(value, (int, float)):
+            number = float(value)
+            return number if math.isfinite(number) else 0.0
         return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
-    except ValueError:
+    except (ValueError, OverflowError):
+        # Not a time, or a number no clock holds.
         return 0.0
 
 
@@ -852,12 +855,31 @@ def delete_game(game_id: str) -> bool:
 # that changed since the last one, instead of parsing every stored game each
 # time anyone opens the app. Lost on restart, when the first listing reads
 # everything once. An entry of None is a file no line could be made of.
-_SUMMARY_CACHE: Dict[str, Tuple[Tuple[int, int], Optional[Dict[str, Any]]]] = {}
+_SUMMARY_CACHE: Dict[str, Tuple[Tuple[int, int, int], Optional[Dict[str, Any]]]] = {}
 _SUMMARY_LOCK = threading.Lock()
 
 
-def _text_or_none(value: Any) -> Optional[str]:
-    return value if isinstance(value, str) else None
+# The longest a time written as text gets, with room to spare, and the
+# longest word the app picks from a fixed list (which squad of a scrimmage).
+_TIME_CHARS = 40
+_WORD_CHARS = 40
+
+
+def _line_text(value: Any, limit: int) -> Optional[str]:
+    """``value`` if it is text, cut to ``limit`` characters; else None."""
+    return value[:limit] if isinstance(value, str) else None
+
+
+def _line_time(value: Any) -> Any:
+    """A time as the list carries it: text, or a number a clock could hold.
+    Anything else, a number that is not finite among them, is None."""
+    if isinstance(value, str):
+        return value[:_TIME_CHARS]
+    if type(value) is int:
+        return value if abs(value) < 10 ** 15 else None
+    if type(value) is float:
+        return value if math.isfinite(value) and abs(value) < 1e15 else None
+    return None
 
 
 def _whole_number(value: Any) -> int:
@@ -868,7 +890,8 @@ def _whole_number(value: Any) -> int:
 def _summarize_game(game_id: str, game_data: Any) -> Optional[Dict[str, Any]]:
     """One game's line in the list of games, or None for a document that is
     not a game at all. A stored game is whatever a client once sent, so each
-    field is taken only in the form the list has for it."""
+    field is taken only in the form, and up to the length, the list has for
+    it: one odd value must not make the list unreadable for a whole team."""
     if not isinstance(game_data, dict):
         return None
     scores = game_data.get("scores")
@@ -876,24 +899,24 @@ def _summarize_game(game_id: str, game_data: Any) -> Optional[Dict[str, Any]]:
     points = game_data.get("points")
     return {
         "game_id": game_id,
-        "team": _text_or_none(game_data.get("team")) or "Unknown",
-        "teamId": _text_or_none(game_data.get("teamId")),
-        "opponent": _text_or_none(game_data.get("opponent")) or "Unknown",
-        "game_start_timestamp": game_data.get("gameStartTimestamp"),
-        "game_end_timestamp": game_data.get("gameEndTimestamp"),
+        "team": _line_text(game_data.get("team"), config.MAX_NAME_CHARS) or "Unknown",
+        "teamId": _line_text(game_data.get("teamId"), config.MAX_ID_CHARS),
+        "opponent": _line_text(game_data.get("opponent"), config.MAX_NAME_CHARS) or "Unknown",
+        "game_start_timestamp": _line_time(game_data.get("gameStartTimestamp")),
+        "game_end_timestamp": _line_time(game_data.get("gameEndTimestamp")),
         "scores": {
             "team": _whole_number(scores.get("team")),
             "opponent": _whole_number(scores.get("opponent")),
         },
         "points_count": len(points) if isinstance(points, list) else 0,
-        "eventId": _text_or_none(game_data.get("eventId")),
-        "phase": _text_or_none(game_data.get("phase")),
+        "eventId": _line_text(game_data.get("eventId"), config.MAX_ID_CHARS),
+        "phase": _line_text(game_data.get("phase"), config.MAX_PHASE_CHARS),
         # Intrasquad scrimmage: two games share a scrimmageId, one
         # per squad. The team list groups them by it, so the summary
         # has to carry it; null on every ordinary game.
-        "scrimmageId": game_data.get("scrimmageId"),
-        "scrimmageSquad": game_data.get("scrimmageSquad"),
-        "scrimmageName": game_data.get("scrimmageName"),
+        "scrimmageId": _line_text(game_data.get("scrimmageId"), config.MAX_ID_CHARS),
+        "scrimmageSquad": _line_text(game_data.get("scrimmageSquad"), _WORD_CHARS),
+        "scrimmageName": _line_text(game_data.get("scrimmageName"), config.MAX_NAME_CHARS),
     }
 
 
@@ -906,7 +929,9 @@ def _game_summary(game_dir: Path) -> Optional[Dict[str, Any]]:
         info = current_file.stat()
     except OSError:
         return None
-    stamp = (info.st_mtime_ns, info.st_size)
+    # Every write puts a new file in place, so the file's number changes
+    # even when two writes share a time and a size.
+    stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
     key = str(current_file)
     with _SUMMARY_LOCK:
         cached = _SUMMARY_CACHE.get(key)
@@ -964,41 +989,5 @@ def list_all_games(team_ids: Optional[Iterable[str]] = None) -> List[Dict[str, A
             if not os.path.exists(key):
                 del _SUMMARY_CACHE[key]
 
-    return games
-    for game_dir in GAMES_DIR.iterdir():
-        if not game_dir.is_dir():
-            continue
-        
-        current_file = game_dir / "current.json"
-        if not current_file.exists():
-            continue
-        
-        try:
-            with open(current_file, 'r') as f:
-                game_data = json.load(f)
-            
-            # Extract metadata
-            games.append({
-                "game_id": game_dir.name,
-                "team": game_data.get("team", "Unknown"),
-                "teamId": game_data.get("teamId"),
-                "opponent": game_data.get("opponent", "Unknown"),
-                "game_start_timestamp": game_data.get("gameStartTimestamp"),
-                "game_end_timestamp": game_data.get("gameEndTimestamp"),
-                "scores": game_data.get("scores", {}),
-                "points_count": len(game_data.get("points", [])),
-                "eventId": game_data.get("eventId"),
-                "phase": game_data.get("phase"),
-                # Intrasquad scrimmage: two games share a scrimmageId, one
-                # per squad. The team list groups them by it, so the summary
-                # has to carry it; null on every ordinary game.
-                "scrimmageId": game_data.get("scrimmageId"),
-                "scrimmageSquad": game_data.get("scrimmageSquad"),
-                "scrimmageName": game_data.get("scrimmageName"),
-            })
-        except (json.JSONDecodeError, KeyError):
-            # Skip invalid game files
-            continue
-    
     return games
 

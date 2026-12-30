@@ -93,8 +93,9 @@ EVENT_ID_FIELDS = ("throwerId", "receiverId", "defenderId", "pullerId")
 # allowlist for play-by-play events.
 PUBLIC_TOURNAMENT_FIELDS = ("name", "phases", "status")
 
-# A spot on the field: two numbers. The app writes ``l`` and ``w`` (along and
-# across the field); ``x`` and ``y`` are the same thing in an older spelling.
+# A spot on the field: two numbers. The app writes ``x`` and ``y`` (how far
+# along and across the field, as fractions); ``l`` and ``w`` are the same
+# spot in yards, which older games hold.
 POSITION_KEYS = ("l", "w", "x", "y")
 
 # The length of a word the app picks from a fixed list (a play's type, who

@@ -18,12 +18,17 @@ would lose the game. A value over its limit is cut to it; an optional field
 in a form that cannot be used is left out. Each such repair is reported as a
 note for the log, naming the field and the lengths and never the value.
 
+**A value that could not be sent on again is replaced.** JSON as a browser
+writes it has no ``NaN`` and no half of a character pair, but a request can
+carry both, and a document holding either cannot be written into an answer.
+``settle`` makes the one null and the other U+FFFD, wherever they are.
+
 The limits are settings (``config.MAX_...``). Nothing in this module touches
 storage or the web framework, so the same code can be run over documents
 that are already stored to see what it would make of them.
 """
+import math
 import re
-import unicodedata
 from typing import Any, List, Optional
 
 try:
@@ -107,34 +112,116 @@ def drop_inherited_keys(value: Any) -> int:
     reached another device, be read there as part of the object's own
     machinery instead of as data.
     """
-    removed = 0
+    return _settle(value)[0]
+
+
+def whole_text(value: str) -> str:
+    """``value`` with each half of a character pair replaced by U+FFFD.
+
+    Text cut by a count of UTF-16 units, as a browser cuts it, can end in the
+    first half of an emoji. JSON carries the half, the server reads it, and
+    nothing can then write that text as UTF-8. Whole characters stay as they
+    are, so text without a half comes back unchanged.
+    """
+    if value.isascii():
+        return value
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    return value
+
+
+def _settle(value: Any):
+    """The walk behind ``settle``: (keys removed, texts mended, numbers
+    replaced). With a list of its own, like ``depth_of``."""
+    removed = mended = emptied = 0
     pending = [value]
     while pending:
         item = pending.pop()
         if isinstance(item, dict):
-            for key in [k for k in item if k in INHERITED_NAMES]:
-                del item[key]
-                removed += 1
-            children = item.values()
+            entries = list(item.items())
         elif isinstance(item, list):
-            children = item
+            entries = list(enumerate(item))
         else:
             continue
-        for child in children:
-            if isinstance(child, (dict, list)):
+        for key, child in entries:
+            new_key = key
+            if isinstance(item, dict) and isinstance(key, str):
+                if key in INHERITED_NAMES:
+                    del item[key]
+                    removed += 1
+                    continue
+                new_key = whole_text(key)
+            new_child = child
+            if isinstance(child, str):
+                new_child = whole_text(child)
+                if new_child is not child:
+                    mended += 1
+            elif isinstance(child, float):
+                if not math.isfinite(child):
+                    new_child = None
+                    emptied += 1
+            elif isinstance(child, (dict, list)):
                 pending.append(child)
-    return removed
+            if new_key is not key:
+                # A key with half a character in it: the entry moves to the
+                # mended key, unless that one is taken or is no key to have.
+                mended += 1
+                del item[key]
+                if new_key not in item and new_key not in INHERITED_NAMES:
+                    item[new_key] = new_child
+            elif new_child is not child:
+                item[key] = new_child
+    return removed, mended, emptied
+
+
+def settle(value: Any, notes: Optional[List[str]] = None) -> List[str]:
+    """Make a parsed document one that can be stored and sent on, in place,
+    wherever in it the trouble is. Returns ``notes`` with what was done.
+
+    - An object key that is one of ``INHERITED_NAMES`` is removed
+      (``drop_inherited_keys``).
+    - Text holding half of a character pair, keys included, has the half
+      replaced (``whole_text``).
+    - A number that is not finite becomes null, which is what a browser
+      writes for one.
+    """
+    notes = [] if notes is None else notes
+    removed, mended, emptied = _settle(value)
+    if removed:
+        notes.append(f"{removed} key(s) with an inherited name removed")
+    if mended:
+        notes.append(f"{mended} text(s) with half a character pair mended")
+    if emptied:
+        notes.append(f"{emptied} number(s) that are not finite replaced by null")
+    return notes
 
 
 # =============================================================================
 # Text
 # =============================================================================
 
+# What ends a line: the control characters (tabs and line breaks among them)
+# and Unicode's two separators. In one line of text a run of them, with the
+# white space around it, is one space, so the words on either side stay apart.
+_LINE_ENDS = dict.fromkeys(
+    list(range(0x00, 0x20)) + list(range(0x7F, 0xA0)) + [0x2028, 0x2029], "\n")
+# What turns the direction of the text after it. These show as nothing and
+# can make a name read differently from how it is stored; they are taken out.
+_DIRECTION_MARKS = dict.fromkeys(list(range(0x202A, 0x202F)) + list(range(0x2066, 0x206A)))
+_LINE_TABLE = {**_LINE_ENDS, **_DIRECTION_MARKS}
+
+
 def clean_line(value: str) -> str:
-    """One line of text for display: control characters (line breaks and
-    tabs among them) taken out, then the white space at both ends."""
+    """One line of text for display: no control characters and no line
+    breaks (a run of them becomes one space), no marks that turn the
+    direction of the text, no half of a character pair, and no white space
+    at either end. Cleaning a clean line changes nothing."""
     if not value.isprintable():
-        value = "".join(ch for ch in value if unicodedata.category(ch) != "Cc")
+        value = whole_text(value).translate(_LINE_TABLE)
+        if "\n" in value:
+            value = " ".join(filter(None, (part.strip() for part in value.split("\n"))))
     return value.strip()
 
 
@@ -143,6 +230,22 @@ def _cut(value: str, limit: int, field: str, notes: List[str]) -> str:
         return value
     notes.append(f"{field} cut from {len(value)} to {limit} characters")
     return value[:limit]
+
+
+def _line(value: str, limit: int, field: str, notes: List[str]) -> str:
+    """``value`` as one line of at most ``limit`` characters: cleaned, cut,
+    and stripped again, because a cut can land just after a space. Doing it
+    twice gives what doing it once gave, so a stored value does not change
+    the next time its document is saved."""
+    return _cut(clean_line(value), limit, field, notes).rstrip()
+
+
+def clean_phase(value: str, notes: Optional[List[str]] = None, field: str = "phase") -> str:
+    """A phase label (``Pool play``, ``Day 2``) as it is stored. An event
+    lists its phases and each of its games names one of them, so a label has
+    to come out the same wherever it comes in: the event, a game's sync and
+    the route that labels a game afterwards all go through here."""
+    return _line(value, config.MAX_PHASE_CHARS, field, [] if notes is None else notes)
 
 
 def clean_display_name(value: Any) -> Optional[str]:
@@ -166,7 +269,7 @@ def _name_field(document: dict, field: str, what: str, notes: List[str],
     value = document.get(field)
     if value is not None and not isinstance(value, str):
         raise Refused(f"{what} {field} must be text")
-    cleaned = _cut(clean_line(value or ""), config.MAX_NAME_CHARS, field, notes).rstrip()
+    cleaned = _line(value or "", config.MAX_NAME_CHARS, field, notes)
     if not cleaned:
         kept = stored.get(field) if isinstance(stored, dict) else None
         if not isinstance(kept, str) or not kept.strip():
@@ -185,7 +288,7 @@ def _optional_text(document: dict, field: str, what: str, limit: int,
         return
     if not isinstance(value, str):
         raise Refused(f"{what} {field} must be text or null")
-    document[field] = _cut(clean_line(value), limit, field, notes)
+    document[field] = _line(value, limit, field, notes)
 
 
 # =============================================================================
@@ -249,9 +352,10 @@ def check_game(game: Any) -> List[str]:
     an object nor null; a player named in an event or in the snapshot by
     anything but text.
 
-    Repaired: ``team`` and ``opponent`` are cut to the limit; an ``eventId``
-    that is not an ID and a ``phase`` that is not text are left out; keys
-    that are inherited names are removed wherever they are.
+    Repaired: everything ``settle`` repairs; ``team``, ``opponent`` and
+    ``scrimmageName`` are cut to the limit; ``phase`` follows
+    ``clean_phase``; an ``eventId`` that is not an ID, and a ``phase`` or
+    ``scrimmageName`` that is not text, are left out.
 
     Whether the game's ``eventId`` names an event of its own team is asked by
     the caller, which can look the event up.
@@ -259,11 +363,7 @@ def check_game(game: Any) -> List[str]:
     if not isinstance(game, dict):
         raise Refused("A game must be an object")
     check_depth(game, "The game")
-    notes: List[str] = []
-
-    removed = drop_inherited_keys(game)
-    if removed:
-        notes.append(f"{removed} key(s) with an inherited name removed")
+    notes = settle(game)
 
     for field in ("team", "opponent"):
         if field not in game:
@@ -301,10 +401,18 @@ def check_game(game: Any) -> List[str]:
     phase = game.get("phase")
     if phase is not None:
         if isinstance(phase, str):
-            game["phase"] = _cut(phase, config.MAX_PHASE_CHARS, "phase", notes)
+            game["phase"] = clean_phase(phase, notes)
         else:
             game.pop("phase", None)
             notes.append("phase was not text and was left out")
+
+    label = game.get("scrimmageName")
+    if label is not None:
+        if isinstance(label, str):
+            game["scrimmageName"] = _cut(label, config.MAX_NAME_CHARS, "scrimmageName", notes)
+        else:
+            game.pop("scrimmageName", None)
+            notes.append("scrimmageName was not text and was left out")
 
     return notes
 
@@ -342,10 +450,7 @@ def check_team(team: Any, stored: Optional[dict] = None) -> List[str]:
     if not isinstance(team, dict):
         raise Refused("A team must be an object")
     check_depth(team, "The team")
-    notes: List[str] = []
-    removed = drop_inherited_keys(team)
-    if removed:
-        notes.append(f"{removed} key(s) with an inherited name removed")
+    notes = settle(team)
     _name_field(team, "name", "Team", notes, stored)
     _optional_text(team, "teamSymbol", "Team", config.MAX_SYMBOL_CHARS, notes)
     if "iconUrl" in team:
@@ -364,16 +469,13 @@ def check_player(player: Any, stored: Optional[dict] = None) -> List[str]:
     if not isinstance(player, dict):
         raise Refused("A player must be an object")
     check_depth(player, "The player")
-    notes: List[str] = []
-    removed = drop_inherited_keys(player)
-    if removed:
-        notes.append(f"{removed} key(s) with an inherited name removed")
+    notes = settle(player)
     _name_field(player, "name", "Player", notes, stored)
     _optional_text(player, "nickname", "Player", config.MAX_NAME_CHARS, notes)
 
     number = player.get("number")
     if isinstance(number, str):
-        player["number"] = _cut(clean_line(number), config.MAX_JERSEY_CHARS, "number", notes)
+        player["number"] = _line(number, config.MAX_JERSEY_CHARS, "number", notes)
     elif number is not None and (isinstance(number, bool) or not isinstance(number, (int, float))):
         raise Refused("Player number must be a number, text or null")
 
@@ -388,16 +490,13 @@ def check_event(event: Any, stored: Optional[dict] = None) -> List[str]:
     replaces, or None for a new one. Returns the notes.
 
     The name follows ``_name_field``. ``phases`` is a list of text or null:
-    each phase is cleaned and cut, empty ones are left out, and a list over
-    the limit keeps its first entries.
+    each phase follows ``clean_phase``, empty ones and repeats are left out,
+    and a list over the limit keeps its first entries.
     """
     if not isinstance(event, dict):
         raise Refused("An event must be an object")
     check_depth(event, "The event")
-    notes: List[str] = []
-    removed = drop_inherited_keys(event)
-    if removed:
-        notes.append(f"{removed} key(s) with an inherited name removed")
+    notes = settle(event)
     _name_field(event, "name", "Event", notes, stored)
 
     phases = event.get("phases")
@@ -407,6 +506,9 @@ def check_event(event: Any, stored: Optional[dict] = None) -> List[str]:
         if len(phases) > config.MAX_EVENT_PHASES:
             notes.append(f"phases cut from {len(phases)} to {config.MAX_EVENT_PHASES} entries")
             phases = phases[:config.MAX_EVENT_PHASES]
-        cleaned = [_cut(clean_line(p), config.MAX_PHASE_CHARS, "a phase", notes) for p in phases]
-        event["phases"] = [p for p in cleaned if p]
+        cleaned = [clean_phase(p, notes, "a phase") for p in phases]
+        kept = list(dict.fromkeys(p for p in cleaned if p))
+        if len(kept) < len([p for p in cleaned if p]):
+            notes.append("a phase listed more than once is kept once")
+        event["phases"] = kept
     return notes

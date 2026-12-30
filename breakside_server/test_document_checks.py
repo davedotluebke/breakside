@@ -10,6 +10,7 @@ never the value.
 Run: pytest breakside_server/test_document_checks.py
 """
 import copy
+import json
 
 import pytest
 
@@ -17,7 +18,7 @@ import config
 import document_checks
 from document_checks import (
     Refused, check_depth, check_event, check_game, check_player, check_team,
-    clean_display_name, clean_icon, clean_line, depth_of, drop_inherited_keys,
+    clean_display_name, clean_icon, clean_line, clean_phase, depth_of, settle, whole_text,
 )
 from validation import INHERITED_NAMES, is_valid_id
 
@@ -133,25 +134,79 @@ class TestDepth:
         check_depth({"points": [{"n": i, "tags": [i, i]} for i in range(5000)]})
 
 
-class TestInheritedKeys:
-    def test_they_are_removed_wherever_they_are(self):
+class TestSettle:
+    """One walk over a parsed document: keys no document needs, text that is
+    not whole, numbers that are not finite."""
+
+    def test_inherited_keys_are_removed_wherever_they_are(self):
         document = {
             "team": "Team A", "constructor": {"prototype": 1},
             "points": [{"__proto__": {"admin": True}, "possessions": [
                 {"events": [{"type": "Throw", "toString": "x", "valueOf": 1, "score_flag": True}]}]}],
         }
-        assert drop_inherited_keys(document) == 4
+        assert settle(document) == ["4 key(s) with an inherited name removed"]
         assert document == {"team": "Team A", "points": [{"possessions": [
             {"events": [{"type": "Throw", "score_flag": True}]}]}]}
 
     def test_values_and_ordinary_keys_stay(self):
-        document = {"name": "constructor", "list": ["__proto__", "toString"], "prototypes": 2}
+        document = {"name": "constructor", "list": ["__proto__", "toString"], "prototypes": 2,
+                    "score": 1.5, "big": 10 ** 30, "none": None, "flag": True,
+                    "text": "Zo\u00eb \U0001F3C6"}
         before = copy.deepcopy(document)
-        assert drop_inherited_keys(document) == 0
+        assert settle(document) == []
         assert document == before
 
     def test_a_very_deep_document_is_walked_without_recursion(self):
-        assert drop_inherited_keys(nested(50_000, {"__proto__": 1, "a": 1})) == 1
+        deep = nested(50_000, {"__proto__": 1, "a": float("nan")})
+        assert settle(deep) == ["1 key(s) with an inherited name removed",
+                                "1 number(s) that are not finite replaced by null"]
+
+    def test_half_a_character_pair_becomes_the_replacement_character(self):
+        # What a browser sends for a symbol cut in the middle of an emoji.
+        document = json.loads('{"teamSymbol": "BRK\\ud83e", "lines": [{"name": "Vertical \\ud83d"}],'
+                              ' "whole": "BRK\\ud83e\\udd4f"}')
+        assert settle(document) == ["2 text(s) with half a character pair mended"]
+        assert document == {"teamSymbol": "BRK\ufffd", "lines": [{"name": "Vertical \ufffd"}],
+                            "whole": "BRK\U0001F94F"}
+        json.dumps(document, ensure_ascii=False).encode("utf-8")
+
+    def test_a_key_with_half_a_pair_is_mended_too(self):
+        document = json.loads('{"a\\ud83e": 1, "b": {"c\\udc00d": [2]}}')
+        assert settle(document) == ["2 text(s) with half a character pair mended"]
+        assert document == {"a\ufffd": 1, "b": {"c\ufffdd": [2]}}
+
+    def test_a_mended_key_does_not_replace_one_that_is_there(self):
+        document = json.loads('{"a\\ud83e": "odd", "a\\ufffd": "kept"}')
+        settle(document)
+        assert document == {"a\ufffd": "kept"}
+
+    @pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity", "1e999", "-1e999"])
+    def test_a_number_that_is_not_finite_becomes_null(self, literal):
+        document = json.loads('{"gameStartTimestamp": %s, "points": [{"at": [%s, 2.5]}]}'
+                              % (literal, literal))
+        assert settle(document) == ["2 number(s) that are not finite replaced by null"]
+        assert document == {"gameStartTimestamp": None, "points": [{"at": [None, 2.5]}]}
+        json.dumps(document, allow_nan=False)
+
+    def test_notes_are_added_to_the_list_given(self):
+        notes = ["before"]
+        assert settle({"__proto__": 1}, notes) is notes
+        assert notes == ["before", "1 key(s) with an inherited name removed"]
+
+
+class TestWholeText:
+    @pytest.mark.parametrize("raw,whole", [
+        ("", ""), ("Alice", "Alice"), ("Zo\u00eb \U0001F3C6", "Zo\u00eb \U0001F3C6"),
+        ("BRK\ud83e", "BRK\ufffd"), ("a\ud83eb", "a\ufffdb"), ("\udc00", "\ufffd"),
+        ("\udc00\ud83e", "\ufffd\ufffd"),
+    ])
+    def test_whole_text(self, raw, whole):
+        assert whole_text(raw) == whole
+        whole_text(raw).encode("utf-8")
+
+    def test_text_that_is_whole_comes_back_as_it_is(self):
+        text = "Zo\u00eb \U0001F3C6"
+        assert whole_text(text) is text
 
 
 # =============================================================================
@@ -160,15 +215,40 @@ class TestInheritedKeys:
 
 class TestText:
     @pytest.mark.parametrize("raw,cleaned", [
-        ("Alice", "Alice"), ("  Alice  ", "Alice"), ("Al\tice\n", "Alice"),
+        ("Alice", "Alice"), ("  Alice  ", "Alice"), ("Al\tice\n", "Al ice"),
         ("\x00\x1b[31mAlice\x7f", "[31mAlice"), ("Zo\u00eb \U0001F3C6", "Zo\u00eb \U0001F3C6"),
         ("a\u200db", "a\u200db"), ("\u0085x\u009f", "x"), ("   ", ""), ("", ""),
+        # A name pasted from a spreadsheet cell keeps its words apart.
+        ("Sam\tvan\nDyke", "Sam van Dyke"), ("Sam \r\n Dyke", "Sam Dyke"),
+        ("Sam\u2028Dyke", "Sam Dyke"), ("Sam\u2029\u2029Dyke", "Sam Dyke"),
+        # White space a coach typed is theirs.
+        ("Sam  Dyke", "Sam  Dyke"), ("Sam\u00a0Dyke", "Sam\u00a0Dyke"),
+        # Marks that turn the direction of the text show as nothing.
+        ("Sam\u202eekyD", "SamekyD"), ("\u2066Sam\u2069", "Sam"), ("\u200eSam", "\u200eSam"),
+        # Half an emoji.
+        ("BRK\ud83e", "BRK\ufffd"),
     ])
     def test_clean_line(self, raw, cleaned):
         assert clean_line(raw) == cleaned
+        assert clean_line(cleaned) == cleaned
+
+    def test_a_megabyte_of_spaces_or_line_breaks_is_cleaned_in_one_pass(self):
+        # No step of the cleaning looks back over what it has passed.
+        assert clean_line(" " * 1_000_000 + "x\x00") == "x"
+        assert clean_line("\n " * 500_000) == ""
+
+    @pytest.mark.parametrize("raw,label", [
+        ("Pool play", "Pool play"), ("  Day 1 ", "Day 1"), ("Day\t1", "Day 1"),
+        ("P" * 90, "P" * 40),
+        # The cut lands after a space: the label is the same on the next save.
+        ("Championship bracket and Sunday morning games", "Championship bracket and Sunday morning"),
+    ])
+    def test_a_phase_label_has_one_form(self, raw, label):
+        assert clean_phase(raw) == label
+        assert clean_phase(label) == label
 
     @pytest.mark.parametrize("raw,name", [
-        ("Morgan Vale", "Morgan Vale"), ("  Morgan\nVale ", "MorganVale"),
+        ("Morgan Vale", "Morgan Vale"), ("  Morgan\nVale ", "Morgan Vale"),
         ("", None), ("   ", None), ("\x00\x01", None),
         (None, None), (7, None), (["Morgan"], None), ({"name": "Morgan"}, None), (True, None),
     ])
@@ -306,6 +386,35 @@ class TestGames:
         assert check_game(game) == [f"phase cut from 90 to {config.MAX_PHASE_CHARS} characters"]
         assert game["phase"] == "P" * config.MAX_PHASE_CHARS
 
+    def test_a_phase_is_one_line_and_stays_the_same_on_the_next_sync(self):
+        game = a_game(phase="Championship bracket and Sunday morning games")
+        check_game(game)
+        assert game["phase"] == "Championship bracket and Sunday morning"
+        assert check_game(game) == [] and game["phase"] == "Championship bracket and Sunday morning"
+        game = a_game(phase=" Day\t1 ")
+        assert check_game(game) == [] and game["phase"] == "Day 1"
+
+    def test_a_long_scrimmage_label_is_cut_and_one_that_is_not_text_is_left_out(self):
+        game = a_game(scrimmageName="S" * 150)
+        assert check_game(game) == [
+            f"scrimmageName cut from 150 to {config.MAX_NAME_CHARS} characters"]
+        assert game["scrimmageName"] == "S" * config.MAX_NAME_CHARS
+        game = a_game(scrimmageName=["Tuesday"])
+        assert check_game(game) == ["scrimmageName was not text and was left out"]
+        assert "scrimmageName" not in game
+        game = a_game(scrimmageName=None)
+        assert check_game(game) == [] and game["scrimmageName"] is None
+
+    def test_what_could_not_be_sent_on_again_is_replaced(self):
+        game = a_game(gameStartTimestamp=float("nan"), opponent="Team F \ud83e")
+        game["points"][0]["possessions"][0]["events"][0]["hang"] = float("inf")
+        notes = check_game(game)
+        assert notes == ["1 text(s) with half a character pair mended",
+                         "2 number(s) that are not finite replaced by null"]
+        assert game["gameStartTimestamp"] is None and game["opponent"] == "Team F \ufffd"
+        assert game["points"][0]["possessions"][0]["events"][0]["hang"] is None
+        json.dumps(game, allow_nan=False, ensure_ascii=False).encode("utf-8")
+
     def test_inherited_keys_are_removed_from_a_game(self):
         game = a_game()
         game["__proto__"] = {"isAdmin": True}
@@ -360,7 +469,7 @@ class TestTeams:
 
     def test_a_name_is_cleaned_and_cut(self):
         team = {"name": "  Team\tA  "}
-        assert check_team(team) == [] and team["name"] == "TeamA"
+        assert check_team(team) == [] and team["name"] == "Team A"
         team = {"name": "T" * 300}
         assert check_team(team) == ["name cut from 300 to 100 characters"]
         assert team["name"] == "T" * 100
@@ -425,6 +534,13 @@ class TestTeams:
         with pytest.raises(Refused):
             check_team({"name": "Team A", "lines": nested(config.MAX_JSON_DEPTH)})
 
+    def test_a_symbol_cut_in_the_middle_of_an_emoji_can_be_stored_and_sent_on(self):
+        team = json.loads('{"name": "Team A", "teamSymbol": "BRK\\ud83e",'
+                          ' "sets": [{"label": "Vertical stack \\ud83d"}]}')
+        assert check_team(team) == ["2 text(s) with half a character pair mended"]
+        assert team["teamSymbol"] == "BRK\ufffd" and team["sets"] == [{"label": "Vertical stack \ufffd"}]
+        json.dumps(team, ensure_ascii=False).encode("utf-8")
+
     def test_inherited_keys_are_removed_from_a_team(self):
         team = {"name": "Team A", "__proto__": {"x": 1}, "lines": [{"constructor": 1, "name": "O"}]}
         assert check_team(team) == ["2 key(s) with an inherited name removed"]
@@ -467,13 +583,26 @@ class TestPlayers:
         assert edited["name"] == "Alice"
 
     def test_long_text_is_cut(self):
-        player = {"name": "A" * 150, "nickname": "N" * 101, "number": "1234567890"}
+        player = {"name": "A" * 150, "nickname": "N" * 101, "number": "1234567890" * 3}
         assert check_player(player) == [
             "name cut from 150 to 100 characters",
             "nickname cut from 101 to 100 characters",
-            f"number cut from 10 to {config.MAX_JERSEY_CHARS} characters",
+            f"number cut from 30 to {config.MAX_JERSEY_CHARS} characters",
         ]
-        assert (len(player["name"]), len(player["nickname"]), player["number"]) == (100, 100, "12345678")
+        assert (len(player["name"]), len(player["nickname"]), player["number"]) == (
+            100, 100, "12345678901234567890")
+
+    def test_a_jersey_number_in_words_is_kept(self):
+        player = {"name": "Alice", "number": "Number 23"}
+        assert check_player(player) == [] and player["number"] == "Number 23"
+
+    def test_text_cut_just_after_a_space_is_the_same_on_the_next_save(self):
+        player = {"name": "Alice", "nickname": "N" * 99 + " " + "x" * 20,
+                  "number": "1234567890123456789 0"}
+        check_player(player)
+        assert player["nickname"] == "N" * 99 and player["number"] == "1234567890123456789"
+        again = copy.deepcopy(player)
+        assert check_player(again) == [] and again == player
 
     @pytest.mark.parametrize("gender", ["female", "", None, 7, ["FMP"], {"g": "FMP"}, "fmp"])
     def test_a_gender_the_app_does_not_write_is_left_out(self, gender):
@@ -527,6 +656,19 @@ class TestEvents:
             f"phases cut from {config.MAX_EVENT_PHASES + 5} to {config.MAX_EVENT_PHASES} entries"]
         assert len(event["phases"]) == config.MAX_EVENT_PHASES and event["phases"][0] == "Round 0"
 
+    def test_a_long_phase_is_the_same_on_the_next_save_of_the_event(self):
+        event = {"name": "Fall Cup", "phases": ["Championship bracket and Sunday morning games"]}
+        check_event(event)
+        assert event["phases"] == ["Championship bracket and Sunday morning"]
+        again = copy.deepcopy(event)
+        assert check_event(again, stored=event) == [] and again == event
+
+    def test_a_phase_listed_twice_is_kept_once(self):
+        event = {"name": "Fall Cup", "phases": ["Pool", " Pool ", "Bracket", "B" * 50, "B" * 60]}
+        notes = check_event(event)
+        assert event["phases"] == ["Pool", "Bracket", "B" * config.MAX_PHASE_CHARS]
+        assert "a phase listed more than once is kept once" in notes
+
     def test_no_phases_is_fine(self):
         for phases in (None, []):
             event = {"name": "Fall Cup", "phases": phases}
@@ -538,3 +680,37 @@ def test_the_module_needs_nothing_but_the_limits_and_the_id_rule():
     imported = {name for name in vars(document_checks)
                 if getattr(vars(document_checks)[name], "__name__", "") in ("fastapi", "storage", "starlette")}
     assert imported == set()
+
+
+# =============================================================================
+# Settings
+# =============================================================================
+
+class TestSettings:
+    """Each limit is one setting. One that is mistyped stops the server from
+    starting; it does not quietly become some other limit."""
+
+    def test_unset_or_blank_is_the_default(self, monkeypatch):
+        monkeypatch.delenv("BREAKSIDE_TEST_LIMIT", raising=False)
+        assert config._int_setting("BREAKSIDE_TEST_LIMIT", 40, minimum=1) == 40
+        monkeypatch.setenv("BREAKSIDE_TEST_LIMIT", "  ")
+        assert config._int_setting("BREAKSIDE_TEST_LIMIT", 40, minimum=1) == 40
+
+    def test_a_whole_number_in_range_is_taken(self, monkeypatch):
+        monkeypatch.setenv("BREAKSIDE_TEST_LIMIT", " 12 ")
+        assert config._int_setting("BREAKSIDE_TEST_LIMIT", 40, minimum=1) == 12
+
+    @pytest.mark.parametrize("value", ["abc", "1.5", "0", "-3", "12 teams"])
+    def test_anything_else_refuses_and_does_not_repeat_the_value(self, monkeypatch, value):
+        monkeypatch.setenv("BREAKSIDE_TEST_LIMIT", value)
+        with pytest.raises(RuntimeError) as refused:
+            config._int_setting("BREAKSIDE_TEST_LIMIT", 40, minimum=1)
+        assert "BREAKSIDE_TEST_LIMIT" in str(refused.value)
+        assert value not in str(refused.value)
+
+    def test_every_limit_on_a_document_is_at_least_one(self):
+        for name in ("MAX_JSON_DEPTH", "MAX_ID_CHARS", "MAX_NAME_CHARS", "MAX_SYMBOL_CHARS",
+                     "MAX_JERSEY_CHARS", "MAX_ICON_CHARS", "MAX_EVENT_PHASES", "MAX_PHASE_CHARS",
+                     "MAX_GAME_PLAYER_IDS", "IMAGE_FETCH_MAX_BYTES", "IMAGE_MAX_PIXELS",
+                     "IMAGE_FETCH_SECONDS", "IMAGE_FETCH_CONCURRENCY"):
+            assert getattr(config, name) >= 1, name

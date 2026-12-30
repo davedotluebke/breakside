@@ -5,6 +5,11 @@ The rules of document_checks.py, as the API applies them.
   the stored game as it was. A sync that is only long, or odd in a field the
   server can do without, is stored, cut or without that field.
 - A stored version that does not have the shape of a game cannot be restored.
+- The routes that change one part of a stored game give that part the form a
+  sync gives it.
+- A value JSON cannot carry (a number that is not finite, half of a character
+  pair) is replaced on the way in, and an answer is written even when a
+  stored document holds one.
 - A stored game in an odd shape (older data, a file edited by hand) does not
   take the list of games, the index or anyone else's game down with it.
 - The list of games reads a game again only after it changed, and reads
@@ -13,6 +18,7 @@ The rules of document_checks.py, as the API applies them.
 Run: pytest breakside_server/test_input_checks.py
 """
 import json
+import os
 
 import pytest
 from fastapi.testclient import TestClient
@@ -99,6 +105,22 @@ def nested(levels, leaf=1):
     for _ in range(levels):
         value = [value]
     return value
+
+
+def sent_by_hand(body):
+    """A request body as a hand-made request can spell it and a browser
+    cannot: Python's own writer escapes half of a character pair and writes
+    ``NaN`` and ``Infinity``. The test client's writer refuses both."""
+    return {"content": json.dumps(body).encode("ascii"),
+            "headers": {"Content-Type": "application/json"}}
+
+
+def strictly(response):
+    """The body of an answer, read the way a browser reads it: ``NaN`` and
+    ``Infinity`` are not JSON."""
+    def not_json(literal):
+        raise AssertionError(f"{literal} in an answer")
+    return json.loads(response.content, parse_constant=not_json)
 
 
 # =============================================================================
@@ -214,6 +236,63 @@ class TestSyncKeepsWhatIsOnlyLongOrOdd:
         assert response.status_code == 200, response.text
         assert stored(NEW_GAME)["eventId"] == "Winter-Cup-9z9z"
 
+    def test_an_event_that_names_no_team_is_nobodys_and_its_game_stays_in_it(self, client, world):
+        """Older data: an event stored without a team, with a game on its
+        list. A sync of that game takes it out of nothing."""
+        from storage import event_storage, game_storage
+        old_event = event_storage.save_event({"name": "Old Cup"})
+        assert event_storage.add_game_to_event(old_event, GAME_A1)
+        game_storage.update_game_metadata(GAME_A1, {"eventId": old_event})
+        act_as(COACH_A)
+        response = client.post(f"/api/games/{GAME_A1}/sync", json=game_body(eventId=old_event))
+        assert response.status_code == 200, response.text
+        assert stored(GAME_A1)["eventId"] == old_event
+        assert GAME_A1 in event_storage.get_event(old_event)["gameIds"]
+
+    def test_a_long_phase_label_has_the_form_its_event_gives_it(self, client, world):
+        label = "Championship bracket and Sunday morning games"
+        act_as(COACH_A)
+        response = client.post(f"/api/games/{NEW_GAME}/sync", json=game_body(phase=label))
+        assert response.status_code == 200, response.text
+        assert stored(NEW_GAME)["phase"] == "Championship bracket and Sunday morning"
+
+    def test_a_number_that_is_not_finite_is_stored_as_null(self, client, world):
+        act_as(COACH_A)
+        body = game_body(gameStartTimestamp=float("nan"), gameDurationMinutes=float("inf"))
+        body["points"][0]["possessions"][0]["events"][0]["hang"] = float("-inf")
+        response = client.post(f"/api/games/{NEW_GAME}/sync", **sent_by_hand(body))
+        assert response.status_code == 200, response.text
+        game = stored(NEW_GAME)
+        assert game["gameStartTimestamp"] is None and game["gameDurationMinutes"] is None
+        assert game["points"][0]["possessions"][0]["events"][0]["hang"] is None
+        assert strictly(client.get(f"/api/games/{NEW_GAME}"))["gameStartTimestamp"] is None
+        listed = {g["game_id"]: g for g in strictly(client.get("/api/games"))["games"]}
+        assert listed[NEW_GAME]["game_start_timestamp"] is None
+
+    def test_text_cut_in_the_middle_of_an_emoji_is_stored_whole(self, client, world):
+        """What a browser sends when it cuts text by a count that splits an
+        emoji. It is stored in a form that can be sent on again."""
+        act_as(COACH_A)
+        body = game_body(opponent="Team F \ud83e", fieldName="Field 3 \ud83c")
+        response = client.post(f"/api/games/{NEW_GAME}/sync", **sent_by_hand(body))
+        assert response.status_code == 200, response.text
+        game = stored(NEW_GAME)
+        assert game["opponent"] == "Team F \ufffd" and game["fieldName"] == "Field 3 \ufffd"
+        assert client.get(f"/api/games/{NEW_GAME}").json()["opponent"] == "Team F \ufffd"
+        assert client.get("/api/games").status_code == 200
+
+    def test_a_marker_no_clock_holds_does_not_fail_the_sync(self, client, world):
+        """The lines for the next point are merged by their time markers. One
+        that is a number too large for any clock counts as the oldest."""
+        act_as(COACH_A)
+        chosen = {"odLine": ["Alice-7f3a"], "odLineModifiedAt": "2026-10-03T10:05:00.000Z"}
+        assert client.post(f"/api/games/{GAME_A1}/sync",
+                           json=game_body(pendingNextLine=chosen)).status_code == 200
+        body = game_body(pendingNextLine={"odLine": [], "odLineModifiedAt": 10 ** 400})
+        response = client.post(f"/api/games/{GAME_A1}/sync", **sent_by_hand(body))
+        assert response.status_code == 200, response.text
+        assert stored(GAME_A1)["pendingNextLine"]["odLine"] == ["Alice-7f3a"]
+
     def test_a_phase_that_is_not_text_is_left_out(self, client, world):
         act_as(COACH_A)
         response = client.post(f"/api/games/{NEW_GAME}/sync", json=game_body(phase=["Pool"]))
@@ -304,6 +383,100 @@ class TestRestore:
         assert stored(GAME_A1) == before
 
 
+    def test_a_version_nested_too_deeply_cannot_be_restored(self, client, world):
+        from storage import game_storage
+        act_as(COACH_A)
+        versions = game_storage.GAMES_DIR / GAME_A1 / "versions"
+        (versions / "2020-01-01T00-00-00.json").write_text(
+            json.dumps({"id": GAME_A1, **game_body(lastLineUsed=nested(600))}))
+        before = stored(GAME_A1)
+
+        response = client.post(f"/api/games/{GAME_A1}/restore/2020-01-01T00-00-00")
+
+        assert response.status_code == 400, response.text
+        assert stored(GAME_A1) == before
+
+
+# =============================================================================
+# The routes that change one part of a stored game
+# =============================================================================
+
+SCRIMMAGE = "2026-10-06_Dark_vs_Light_1791000000010"
+
+
+class TestRoutesThatChangeOnePartOfAGame:
+    @pytest.fixture
+    def scrimmage(self, world):
+        from storage import game_storage, index_storage
+        game_storage.save_game_version(SCRIMMAGE, {
+            "id": SCRIMMAGE, **game_body(team_name="Dark", opponent="Light",
+                                         scrimmageId="scrimmage-1a2b", scrimmageSquad="X")})
+        index_storage.rebuild_index()
+        return SCRIMMAGE
+
+    @staticmethod
+    def _squad(**player):
+        return {"capturedAt": "2026-10-06T18:00:00.000Z",
+                "players": [{"id": "Alice-7f3a", "name": "Alice", **player}]}
+
+    @pytest.mark.parametrize("label,kept", [
+        ("Pool play", "Pool play"), ("  Day\t1 ", "Day 1"), ("P" * 5000, "P" * 40),
+        ("Championship bracket and Sunday morning games", "Championship bracket and Sunday morning"),
+        (None, None),
+    ], ids=lambda value: None)
+    def test_a_phase_label_gets_the_form_a_sync_gives_it(self, client, world, label, kept):
+        import document_checks
+        act_as(COACH_A)
+        response = client.patch(f"/api/games/{GAME_A1}/phase", json={"phase": label})
+        assert response.status_code == 200, response.text
+        assert response.json()["phase"] == kept and stored(GAME_A1)["phase"] == kept
+        if label is not None:
+            # The same label through an event, where the game looks it up.
+            event = {"name": "Fall Cup", "phases": [label]}
+            document_checks.check_event(event)
+            assert event["phases"] == [kept]
+
+    def test_squad_names_are_one_line_and_no_longer_than_a_name(self, client, world, scrimmage):
+        act_as(COACH_A)
+        response = client.patch(f"/api/games/{scrimmage}/scrimmage", json={
+            "team": "D" * 300, "opponent": "  Light\tside ", "scrimmageName": "S" * 300})
+        assert response.status_code == 200, response.text
+        game = stored(scrimmage)
+        assert game["team"] == "D" * config.MAX_NAME_CHARS
+        assert game["opponent"] == "Light side"
+        assert game["scrimmageName"] == "S" * config.MAX_NAME_CHARS
+
+    @pytest.mark.parametrize("name", ["", "   ", "\n\t", 7, None, ["Dark"]], ids=lambda value: None)
+    def test_a_squad_still_needs_a_name(self, client, world, scrimmage, name):
+        act_as(COACH_A)
+        response = client.patch(f"/api/games/{scrimmage}/scrimmage", json={"team": name})
+        assert response.status_code == 400, response.text
+        assert stored(scrimmage)["team"] == "Dark"
+
+    def test_a_squad_nested_too_deeply_is_a_400(self, client, world, scrimmage):
+        act_as(COACH_A)
+        before = stored(scrimmage)
+        response = client.patch(f"/api/games/{scrimmage}/scrimmage", json={
+            "rosterSnapshot": self._squad(extra=nested(config.MAX_JSON_DEPTH + 1))})
+        assert response.status_code == 400, response.text
+        assert "nested too deeply" in response.json()["detail"]
+        assert stored(scrimmage) == before
+
+    def test_a_squad_is_settled_like_a_synced_game(self, client, world, scrimmage):
+        act_as(COACH_A)
+        squad = self._squad(nickname="Al \ud83e", rating=float("nan"))
+        squad["players"][0]["__proto__"] = {"isAdmin": True}
+        squad["constructor"] = {"prototype": {}}
+        response = client.patch(f"/api/games/{scrimmage}/scrimmage",
+                                **sent_by_hand({"rosterSnapshot": squad}))
+        assert response.status_code == 200, response.text
+        kept = stored(scrimmage)["rosterSnapshot"]
+        assert kept["players"] == [{"id": "Alice-7f3a", "name": "Alice",
+                                    "nickname": "Al \ufffd", "rating": None}]
+        assert "constructor" not in kept
+        assert strictly(client.get(f"/api/games/{scrimmage}"))["rosterSnapshot"]["players"] == kept["players"]
+
+
 # =============================================================================
 # The list of games
 # =============================================================================
@@ -392,6 +565,49 @@ class TestTheListOfGames:
                                  "scores": {"team": "<b>9</b>", "opponent": 2.5}, "points": []})
         act_as(COACH_A)
         assert self._listed(client)[NEW_GAME]["scores"] == {"team": 0, "opponent": 0}
+
+    def test_a_field_in_a_form_or_at_a_length_the_list_has_no_use_for_stays_out(self, client, world):
+        write_current(NEW_GAME, json.dumps({
+            "teamId": TEAM_A, "team": "T" * 5000, "opponent": "O" * 5000, "points": [],
+            "gameStartTimestamp": float("nan"), "gameEndTimestamp": {"at": 1},
+            "eventId": "E" * 5000, "phase": "P" * 5000,
+            "scrimmageId": ["x"], "scrimmageSquad": 7, "scrimmageName": "S" * 5000}))
+        act_as(COACH_A)
+        line = {g["game_id"]: g for g in strictly(client.get("/api/games"))["games"]}[NEW_GAME]
+        assert line["game_start_timestamp"] is None and line["game_end_timestamp"] is None
+        assert line["scrimmageId"] is None and line["scrimmageSquad"] is None
+        assert (len(line["team"]), len(line["opponent"]), len(line["scrimmageName"])) == (
+            config.MAX_NAME_CHARS,) * 3
+        assert len(line["phase"]) == config.MAX_PHASE_CHARS
+        assert len(line["eventId"]) == config.MAX_ID_CHARS
+
+    @pytest.mark.parametrize("stored_time,listed", [
+        ("2026-10-03T10:00:00.000Z", "2026-10-03T10:00:00.000Z"), (1791000000001, 1791000000001),
+        (1791000000001.5, 1791000000001.5), ("x" * 100, "x" * 40), (10 ** 30, None), (True, None),
+    ], ids=lambda value: None)
+    def test_a_time_is_text_or_a_number_a_clock_could_hold(self, client, world, stored_time, listed):
+        write_current(NEW_GAME, {"teamId": TEAM_A, "team": "Team A", "opponent": "Team I",
+                                 "points": [], "gameStartTimestamp": stored_time})
+        act_as(COACH_A)
+        assert self._listed(client)[NEW_GAME]["game_start_timestamp"] == listed
+
+    def test_a_game_replaced_within_one_tick_of_the_clock_is_read_again(self, client, world):
+        """Two writes can share a time and a size. Each puts a new file in
+        place, and that is part of what the list remembers a game by."""
+        from storage import game_storage
+        act_as(COACH_A)
+        current = game_storage.GAMES_DIR / GAME_A1 / "current.json"
+        assert self._listed(client)[GAME_A1]["opponent"] == "Team F"
+        before = current.stat()
+        document = json.loads(current.read_text())
+        document["opponent"] = "Team G"
+        replacement = current.with_name("replacement.json")
+        replacement.write_text(json.dumps(document, separators=(",", ":")))
+        os.replace(replacement, current)
+        os.utime(current, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = current.stat()
+        assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+        assert self._listed(client)[GAME_A1]["opponent"] == "Team G"
 
     def test_someone_on_no_team_gets_an_empty_list_and_nothing_is_read(self, client, world, monkeypatch):
         from routers import games as games_router
@@ -737,11 +953,11 @@ class TestPlayers:
         act_as(COACH_A)
         with caplog.at_level("WARNING"):
             response = self._create(client, id="Nora-1a2b", name="N" * 300, nickname="K" * 150,
-                                    number="1234567890123", gender="unsure")
+                                    number="1234567890123456789012345", gender="unsure")
         assert response.status_code == 200, response.text
         player = response.json()["player"]
         assert player["name"] == "N" * 100 and player["nickname"] == "K" * 100
-        assert player["number"] == "12345678" and "gender" not in player
+        assert player["number"] == "12345678901234567890" and "gender" not in player
         notes = [r.getMessage() for r in caplog.records if "stored with repairs" in r.getMessage()]
         assert len(notes) == 1 and "Nora-1a2b" in notes[0] and "NNNN" not in notes[0]
 
@@ -907,14 +1123,14 @@ class TestDisplayNames:
         self._me(client)
         response = client.patch("/api/auth/me", json={"displayName": "  Morgan\r\n\x1b[2JVale  "})
         assert response.status_code == 200, response.text
-        assert response.json()["user"]["displayName"] == "Morgan[2JVale"
+        assert response.json()["user"]["displayName"] == "Morgan [2JVale"
         response = client.patch("/api/auth/me", json={"displayName": "M" * 5000})
         assert response.json()["user"]["displayName"] == "M" * config.MAX_NAME_CHARS
         assert self._me(client)["displayName"] == "M" * config.MAX_NAME_CHARS
 
     @pytest.mark.parametrize("metadata,expected", [
         ({"full_name": "Morgan Vale"}, "Morgan Vale"),
-        ({"full_name": "  Morgan\nVale "}, "MorganVale"),
+        ({"full_name": "  Morgan\nVale "}, "Morgan Vale"),
         ({"full_name": "M" * 5000}, "M" * 100),
         ({"full_name": ["Morgan"]}, "new-user"),
         ({"full_name": {"a": 1}}, "new-user"),
@@ -930,7 +1146,7 @@ class TestDisplayNames:
 
     @pytest.mark.parametrize("stored_name,expected", [
         ("M" * 5000, "M" * 100), (["x"], "coach-a"), ({"a": 1}, "coach-a"), (7, "coach-a"),
-        (None, "coach-a"), ("", "coach-a"), ("Mor\ngan", "Morgan"),
+        (None, "coach-a"), ("", "coach-a"), ("Morgan\nVale", "Morgan Vale"),
     ], ids=lambda value: None)
     def test_a_stored_display_name_is_read_in_a_usable_form(self, client, world, stored_name, expected):
         write_record("users", COACH_A["id"], {
@@ -947,3 +1163,84 @@ class TestDisplayNames:
         assert user_storage.display_name_for(None, "@test") == "Unknown"
         assert user_storage.display_name_for(None, None) == "Unknown"
         assert user_storage.display_name_for("", 7) == "Unknown"
+
+
+# =============================================================================
+# Answers made from what is stored
+# =============================================================================
+
+class TestAnAnswerIsWrittenWhateverIsStored:
+    """A stored document can hold a number that is not finite or half of a
+    character pair: older data, or a route that stores without the walk. The
+    answer is written all the same (json_response.py)."""
+
+    ODD_GAME = ('{"teamId": "Team-A-aaaa", "team": "Team A", "opponent": "Team I \\ud83e",'
+                ' "gameDurationMinutes": NaN, "scores": {"team": 1, "opponent": Infinity},'
+                ' "points": [], "rosterSnapshot": {"players": [{"id": "Alice-7f3a",'
+                ' "name": "Alice \\udc00"}]}}')
+
+    def test_a_game(self, client, world):
+        write_current(NEW_GAME, self.ODD_GAME)
+        act_as(COACH_A)
+        response = client.get(f"/api/games/{NEW_GAME}")
+        assert response.status_code == 200, response.text
+        game = strictly(response)
+        assert game["gameDurationMinutes"] is None and game["scores"]["opponent"] is None
+        # The half comes back as it is stored; nothing is lost on the way out.
+        assert game["opponent"] == "Team I \ud83e"
+        assert game["rosterSnapshot"]["players"][0]["name"] == "Alice \udc00"
+        assert response.headers["X-Game-Stamp"]
+
+    def test_the_list_of_games(self, client, world):
+        write_current(NEW_GAME, self.ODD_GAME)
+        act_as(COACH_A)
+        response = client.get("/api/games")
+        assert response.status_code == 200, response.text
+        listed = {g["game_id"]: g for g in strictly(response)["games"]}
+        assert listed[NEW_GAME]["opponent"] == "Team I \ud83e" and GAME_A1 in listed
+
+    def test_a_team_and_the_list_of_teams(self, client, world):
+        write_record("teams", TEAM_A, '{"id": "Team-A-aaaa", "name": "Team A", "teamSymbol": "BRK\\ud83e",'
+                                      ' "playerIds": [], "lines": [], "rating": NaN}')
+        act_as(COACH_A)
+        response = client.get("/api/teams")
+        assert response.status_code == 200, response.text
+        team = strictly(response)["teams"][0]
+        assert team["teamSymbol"] == "BRK\ud83e" and team["rating"] is None
+        assert client.get(f"/api/teams/{TEAM_A}").status_code == 200
+
+    def test_the_usual_answer_is_written_the_usual_way(self):
+        from fastapi.responses import JSONResponse
+        from json_response import SafeJSONResponse
+        content = {"name": "Zo\u00eb \U0001F3C6", "scores": [1, 2.5, None, True], "nested": {"a": []}}
+        assert SafeJSONResponse(content).body == JSONResponse(content).body
+
+    def test_the_second_way_changes_only_what_it_must(self):
+        from json_response import SafeJSONResponse
+        content = {"name": "Zo\u00eb \ud83e", "at": [float("nan"), float("inf"), 2.5, 7],
+                   "inner": ({"x": float("-inf")},)}
+        body = SafeJSONResponse(content).body
+        assert body.isascii()
+        assert json.loads(body) == {"name": "Zo\u00eb \ud83e", "at": [None, None, 2.5, 7],
+                                    "inner": [{"x": None}]}
+
+
+class TestANameThatIsNotWholeCanStillBeLookedFor:
+    def test_the_search_for_an_erased_players_name_does_not_fail_on_one(self):
+        """Erasing a player searches the stored files for the name. A name
+        stored before text was made whole on the way in can hold half of a
+        character pair; the search finds it by its escaped form."""
+        from storage import erasure
+        forms = erasure._needles("Alice \ud83e")
+        assert json.dumps("Alice \ud83e")[1:-1].encode("ascii") in forms
+        assert erasure._needles("Alice") == [b"Alice"]
+        assert erasure._needles("Zo\u00eb") == ["Zo\u00eb".encode("utf-8"), b"Zo\\u00eb"]
+
+
+class TestWhatAPageMayRead:
+    def test_the_time_to_wait_is_a_header_the_page_may_read(self, client, world):
+        """An answer that says "not now" says when in ``Retry-After``; a page
+        on another origin can read that only if the server names it."""
+        response = client.get("/health", headers={"Origin": config.ALLOWED_ORIGINS[0]})
+        exposed = response.headers.get("access-control-expose-headers", "").lower()
+        assert "retry-after" in exposed and "x-game-stamp" in exposed and "x-game-play" in exposed

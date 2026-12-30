@@ -13,10 +13,10 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
 
 from ._shared import (
     add_game_to_event,
+    config,
     delete_game,
     end_game,
     event_exists,
@@ -54,6 +54,9 @@ logger = logging.getLogger(__name__)
 # The shape of a game document (document_checks.py): what is refused, and
 # what is cut or left out so that the rest of a sync is kept.
 document_checks = import_server_module("document_checks")
+# The answer that carries a stored game: written even if the game holds a
+# value JSON cannot carry (json_response.py).
+SafeJSONResponse = import_server_module("json_response").SafeJSONResponse
 
 router = APIRouter()
 
@@ -225,12 +228,16 @@ async def sync_game(
 
 
 def _is_event_of_another_team(event_id: str, team_id: Any) -> bool:
-    """Whether ``event_id`` names a stored event that is not ``team_id``'s.
-    An event that is not stored is nobody's, and so not another team's."""
+    """Whether ``event_id`` names a stored event of a team other than
+    ``team_id``. An event that is not stored, or that names no team, is
+    nobody's, and so not another team's; and a game without a team has no
+    other team to speak of. Such a game keeps naming its event; whether it
+    gets onto the event's list is ``_list_in_event``'s question."""
     try:
-        if not event_exists(event_id):
+        if not (isinstance(team_id, str) and team_id) or not event_exists(event_id):
             return False
-        return get_event(event_id).get("teamId") != team_id
+        owner = get_event(event_id).get("teamId")
+        return isinstance(owner, str) and bool(owner) and owner != team_id
     except (OSError, ValueError, AttributeError):
         return False
 
@@ -296,7 +303,7 @@ async def get_game(game_id: str, user: dict = Depends(require_game_team_access))
     # sends back as X-Base-Play (see sync_game). A header for the same reason
     # as the stamp: the body is the game, and the client syncs it back.
     headers["X-Game-Play"] = play_token(game_data)
-    return JSONResponse(content=jsonable_encoder(game_data), headers=headers)
+    return SafeJSONResponse(content=jsonable_encoder(game_data), headers=headers)
 
 
 @router.get("/api/games/{game_id}/poll")
@@ -382,6 +389,9 @@ async def patch_game_phase(
     phase = body.get("phase")
     if phase is not None and not isinstance(phase, str):
         raise HTTPException(status_code=400, detail="phase must be a string or null")
+    if phase is not None:
+        # The same form a sync and the event itself give a label.
+        phase = document_checks.clean_phase(phase)
     try:
         updated = update_game_metadata(game_id, {"phase": phase})
     except FileNotFoundError:
@@ -391,6 +401,12 @@ async def patch_game_phase(
 
 # The squad-definition fields of a scrimmage half, and how each is validated.
 _SQUAD_NAME_FIELDS = ("team", "opponent")
+
+
+def _squad_text(value: str) -> str:
+    """A squad's name or a scrimmage's label: one line, no longer than a
+    name may be."""
+    return document_checks.clean_line(value)[:config.MAX_NAME_CHARS].rstrip()
 
 
 def _validate_roster_snapshot(snapshot) -> dict:
@@ -444,19 +460,29 @@ async def patch_scrimmage_squad(
     if not stored_game.get("scrimmageId"):
         raise HTTPException(status_code=400, detail="Not a scrimmage game")
 
+    # What this route stores goes into the game document, so it meets the
+    # rules a sync meets: the nesting limit, and what ``settle`` repairs.
+    try:
+        document_checks.check_depth(body)
+    except document_checks.Refused as refused:
+        raise HTTPException(status_code=400, detail=refused.detail)
+    document_checks.settle(body)
+
     updates: Dict[str, Any] = {}
     if "rosterSnapshot" in body:
         updates["rosterSnapshot"] = _validate_roster_snapshot(body["rosterSnapshot"])
     for key in _SQUAD_NAME_FIELDS:
         if key in body:
-            if not isinstance(body[key], str) or not body[key].strip():
+            name = body[key]
+            name = _squad_text(name) if isinstance(name, str) else ""
+            if not name:
                 raise HTTPException(status_code=400, detail=f"{key} must be a non-empty string")
-            updates[key] = body[key].strip()
+            updates[key] = name
     if "scrimmageName" in body:
         label = body["scrimmageName"]
         if label is not None and not isinstance(label, str):
             raise HTTPException(status_code=400, detail="scrimmageName must be a string or null")
-        updates["scrimmageName"] = (label or "").strip() or None
+        updates["scrimmageName"] = _squad_text(label or "") or None
     if not updates:
         raise HTTPException(status_code=400, detail="Nothing to update")
 
@@ -602,7 +628,10 @@ async def restore_version(game_id: str, timestamp: str, user: dict = Depends(req
         game_data = get_game_version(game_id, timestamp)
         # A version is written back as it is, so it is only asked whether it
         # has the shape of a game; the repairs a sync would get are not made.
+        # The nesting is asked first: a copy of a document nested too deeply
+        # cannot even be made.
         try:
+            document_checks.check_depth(game_data, "This version")
             document_checks.check_game(copy.deepcopy(game_data))
         except document_checks.Refused:
             raise HTTPException(
