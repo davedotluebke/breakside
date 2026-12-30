@@ -31,8 +31,9 @@
  * Access-Control-Expose-Headers. Both cases are here. With the header
  * exposed (READABLE below) the queue waits as long as it says. With the
  * header there but not exposed (CORS alone) the page sees none, and the
- * queue waits five seconds, doubling to sixty ('a time the page cannot
- * read…' watches the first two waits).
+ * queue waits five seconds, doubling to sixty: 'a time the page cannot
+ * read…' watches the first two waits in real time, and 'a long run of
+ * answers…' watches twelve of them on a clock the test moves.
  */
 import { test, expect, Page, Route } from '@playwright/test';
 import { BACKEND_URL, TEST_PARAMS } from '../helpers/constants';
@@ -289,6 +290,90 @@ test.describe('the sync queue, when the server asks it to wait', () => {
       .toBe(waitNote(429, 10, BUSY));
     expect((await queued(page, 'game', 'wait-g2')).retryCount).toBe(0);
   });
+
+  // A long run of such answers, twice: as the API's answers reach the page
+  // today (a Retry-After header the page may not read), and with a readable
+  // header that names a whole day, which is waited out two minutes at a time.
+  // Either way the change is never set aside, the coach is shown no toast,
+  // and the sync bar reads "Online" with the change pending throughout.
+  //
+  // The minutes pass on Playwright's clock, which stands in for the page's
+  // timers and its performance.now() and moves when the test moves it.
+  for (const run of [
+    {
+      name: 'a long run of answers whose time the page cannot read: five seconds doubling to sixty, and nothing else',
+      headers: { ...CORS, 'retry-after': '37' },
+      waits: [5, 10, 20, 40, 60, 60, 60, 60, 60, 60, 60, 60],
+    },
+    {
+      name: 'a long run of answers that name a day: asked again every two minutes, and nothing else',
+      headers: { ...READABLE, 'retry-after': '86400' },
+      waits: [120, 120, 120, 120, 120, 120, 120, 120],
+    },
+  ]) {
+    test(run.name, async ({ page }) => {
+      await page.clock.install();
+      let asked = 0;
+      let letThrough = false;
+      await page.route('**/api/games/*/sync', (route) => {
+        if (letThrough) {
+          return route.fulfill({ status: 200, headers: CORS, contentType: 'application/json', body: JSON.stringify({ status: 'ok' }) });
+        }
+        asked += 1;
+        return answer(route, 429, run.headers, BUSY);
+      });
+
+      await openApp(page);
+      await recordToasts(page);
+      // The page loaded with time running. From here it stands still until
+      // the test moves it.
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
+
+      // A change, and the first answer to it.
+      await page.evaluate(async (change) => {
+        const { addToSyncQueue, processSyncQueue } = await import('/store/sync.js');
+        addToSyncQueue(change.type, change.action, change.id, change.data);
+        await processSyncQueue();
+      }, queuedGame('wait-g4'));
+      expect(asked).toBe(1);
+
+      for (let n = 0; n < run.waits.length; n++) {
+        const seconds = run.waits[n];
+        await expect
+          .poll(async () => (await queued(page, 'game', 'wait-g4'))?.lastError, { message: `the note after answer ${n + 1}` })
+          .toBe(waitNote(429, seconds, BUSY));
+
+        // A second short of the wait. The app's own timers have run (the
+        // team list's refresh asks for a pass each time), and two more
+        // callers ask here: nothing has been sent.
+        await page.clock.runFor((seconds - 1) * 1000);
+        await networkIsBack(page);
+        await askForAPass(page);
+        expect(asked, `nothing is sent during wait ${n + 1}`).toBe(n + 1);
+
+        // The wait is over: one try, and one more such answer.
+        await page.clock.runFor(1100);
+        await expect.poll(() => asked, { message: `the try after wait ${n + 1}` }).toBe(n + 2);
+      }
+
+      const waiting = await queued(page, 'game', 'wait-g4');
+      expect(waiting, 'the change is still in the queue').toBeTruthy();
+      expect(waiting.retryCount, 'with none of its tries used').toBe(0);
+      expect(waiting.onlineTypeErrorCount, 'and no failed request counted').toBeUndefined();
+      expect(await getSetAside(page), 'nothing was set aside').toEqual([]);
+      expect(await toastsSeen(page), 'the coach was shown no toast').toEqual([]);
+      expect(await isOnline(page)).toBe(true);
+      // What the coach has in front of them while the queue waits.
+      await expect(page.locator('#syncStatusContainer .sync-status-text')).toHaveText('Online');
+      await expect(page.locator('#syncStatusContainer .pending-badge')).toHaveText('1 pending');
+
+      // The server takes changes again: the next try stores this one.
+      letThrough = true;
+      await page.clock.runFor(121_000);
+      await expect.poll(() => getQueue(page)).toEqual([]);
+      expect(await getSetAside(page)).toEqual([]);
+    });
+  }
 
   test('the pending-sync dialog says why a waiting change waits, and counts no failed attempt', async ({ page }) => {
     await seedStorage(page, { [QUEUE_KEY]: [queuedGame('wait-g3')] });

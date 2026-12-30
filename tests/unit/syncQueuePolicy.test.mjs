@@ -98,6 +98,7 @@ test('a Retry-After header is honoured between 1 and 120 seconds', () => {
     assert.equal(pauseMs(0, 1), 1 * SECOND);
     assert.equal(pauseMs(121, 1), 120 * SECOND);
     assert.equal(pauseMs(3600, 1), 120 * SECOND);
+    assert.equal(pauseMs(86400, 1), 120 * SECOND, 'a day: asked again after two minutes');
     assert.equal(pauseMs(Number.MAX_SAFE_INTEGER, 1), 120 * SECOND);
 });
 
@@ -180,6 +181,23 @@ test('each queue keeps its own run', () => {
     one.next();
     assert.equal(other.next() / SECOND, 5);
     assert.equal(one.next() / SECOND, 20);
+});
+
+test('a long run of answers that name a day is asked again every two minutes', () => {
+    const pause = makeQueuePause();
+    for (let n = 1; n <= 1000; n++) {
+        assert.equal(pause.next('86400'), 120 * SECOND, `answer ${n}`);
+    }
+    assert.equal(pause.inARow, 1000);
+});
+
+test('a long run of answers that name no time stays at a minute', () => {
+    const pause = makeQueuePause();
+    const first = [1, 2, 3, 4, 5].map(() => pause.next(null) / SECOND);
+    assert.deepEqual(first, [5, 10, 20, 40, 60]);
+    for (let n = 6; n <= 1000; n++) {
+        assert.equal(pause.next(null), 60 * SECOND, `answer ${n}`);
+    }
 });
 
 // ── the sentence that came with an answer ───────────────────────────────
