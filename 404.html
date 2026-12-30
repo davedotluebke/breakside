@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex">
+    <title>Page not found - Breakside</title>
+
+    <!-- What a host can answer with at an address it has no file for, in
+         place of the app's page (ARCHITECTURE.md § Content security policy,
+         "One address"). Three rules, which tests/unit/notFoundPage.test.mjs
+         holds it to:
+           - no script of any kind: the answer to an unknown address can
+             arrive without the site's response headers;
+           - nothing from another site, so it uses the device's own fonts;
+           - every address starts at the top of the site, because the page
+             is shown at whatever path was asked for. -->
+
+    <!-- Favicons -->
+    <link rel="icon" type="image/x-icon" href="/images/favicon.ico">
+    <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32.png">
+    <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16.png">
+    <link rel="apple-touch-icon" sizes="192x192" href="/images/favicon-192x192.png">
+
+    <link rel="stylesheet" href="/landing/landing.css">
+    <link rel="stylesheet" href="/landing/confirm.css">
+</head>
+<body>
+    <!-- Navigation -->
+    <nav class="main-nav">
+        <div class="nav-content">
+            <a href="/" class="nav-logo">
+                <img src="/images/logo.wordmark.png" alt="Breakside" class="nav-logo-img">
+            </a>
+            <div class="nav-links">
+                <a href="/landing/" class="nav-link">Home</a>
+            </div>
+        </div>
+    </nav>
+
+    <main class="confirm-page">
+        <div class="confirm-card">
+            <h1>Page not found</h1>
+            <p class="confirm-lede">There is no page at this address.</p>
+            <a href="/" class="btn btn-primary btn-full">Open Breakside</a>
+        </div>
+    </main>
+</body>
+</html>

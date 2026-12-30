@@ -1018,21 +1018,35 @@ def remove_mail_event_contact(team_id: str, event_id: str, contact_id: str) -> b
 # Bounces and complaints
 # ==========================================================================
 
-def record_mail_bounce(email: str, kind: str, detail: str = "", provider_id: Optional[str] = None) -> int:
-    """Mark every contact with this address, in every team. Returns count.
+def record_mail_bounce(email: str, kind: str, detail: str = "",
+                       provider_id: Optional[str] = None) -> Optional[int]:
+    """Record a failure or complaint notice for one address of one send.
+
+    ``provider_id`` is the SES message id the notice names: the send it is
+    about. The notices are the sending identity's, so they arrive for any
+    mail that left from it, whoever sent it. Only a send this server has on
+    record as having gone to ``email`` counts (``find_mail_send_to``, the
+    test ``record_mail_delivery`` applies): a relayed or released list
+    message, or a team's test message. For any other notice nothing is
+    written and the answer is None.
+
+    For a send that counts, every contact with this address is marked, in
+    every team, and each of those teams' logs gets a line. Returns how many
+    contacts were marked; 0 when nobody keeps the address as a contact (a
+    coach's own address, taken from the team's members).
 
     ``kind`` is ``hard`` (permanent bounce), ``soft`` (transient) or
     ``complaint``. Hard bounces and complaints stop delivery to the address
     until a coach clears them (policy.py); soft ones are informational.
 
-    ``provider_id`` is the SES message id of the send that bounced. When a
-    relayed log row carries it, the bounce row is tied to that row
-    (``relayedId``, and the row's list and subject), which is what lets the
-    activity view show "8 recipients, 1 bounced" on the message itself.
+    When a relayed log row carries ``provider_id``, the bounce row is tied
+    to that row (``relayedId``, and the row's list and subject), which is
+    what lets the activity view show "8 recipients, 1 bounced" on the
+    message itself.
     """
-    email = (email or "").strip().lower()
-    if not email:
-        return 0
+    email = _addresses.normalize_email(email or "")
+    if not find_mail_send_to(provider_id, email):
+        return None
     touched = 0
     for directory in list_mail_directories():
         team_id = directory["teamId"]
@@ -1040,7 +1054,7 @@ def record_mail_bounce(email: str, kind: str, detail: str = "", provider_id: Opt
             directory = get_mail_directory(team_id)
             if directory is None:
                 continue
-            relayed = find_mail_log_by_provider(team_id, provider_id) if provider_id else None
+            relayed = find_mail_log_by_provider(team_id, provider_id)
             record = {"at": _now(), "kind": kind, "detail": detail[:200]}
             if relayed:
                 record["subject"] = relayed.get("subject") or ""
@@ -1339,6 +1353,31 @@ def find_mail_send_team(provider_id: Optional[str]) -> Optional[str]:
                 _remember_send(provider_id, team_dir.name)
                 return team_dir.name
     return None
+
+
+def find_mail_send_to(provider_id: Optional[str], email: str) -> Optional[str]:
+    """The team whose recorded send went to this address, or None.
+
+    This is how a notice from the provider is told from one about somebody
+    else's mail: the provider's message id was handed to this server when
+    it made the send, and the send's recipients were written down then
+    (``record_mail_sends``). None when the id is not a recorded send's (a
+    notice of a held message, a system forward, Give Feedback, mail this
+    server did not send at all, a send older than the retention), and when
+    the address is not among that send's recipients as they stand on
+    record: it never was, or it was erased since (``scrub_mail_delivery``).
+
+    Which team made a send is remembered for the sends of this process and
+    looked up in the delivery files otherwise; who the send went to is read
+    from those files every time. So the answer is the same before and after
+    a restart, days after the send, for as long as the record is kept
+    (``DELIVERY_RETENTION_MONTHS``).
+    """
+    email = _addresses.normalize_email(email or "")
+    team_id = find_mail_send_team(provider_id)
+    if not team_id or not email:
+        return None
+    return team_id if _sent_to(team_id, str(provider_id), email) else None
 
 
 def record_mail_delivery(provider_id: Optional[str], email: str, event: str, *,

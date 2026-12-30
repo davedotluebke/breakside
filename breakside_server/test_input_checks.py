@@ -108,9 +108,9 @@ def nested(levels, leaf=1):
 
 
 def sent_by_hand(body):
-    """A request body as a hand-made request can spell it and a browser
-    cannot: Python's own writer escapes half of a character pair and writes
-    ``NaN`` and ``Infinity``. The test client's writer refuses both."""
+    """A request body with what the test client's own writer refuses: half of
+    a character pair, escaped as a browser escapes it, and ``NaN`` and
+    ``Infinity``."""
     return {"content": json.dumps(body).encode("ascii"),
             "headers": {"Content-Type": "application/json"}}
 
@@ -249,6 +249,16 @@ class TestSyncKeepsWhatIsOnlyLongOrOdd:
         assert stored(GAME_A1)["eventId"] == old_event
         assert GAME_A1 in event_storage.get_event(old_event)["gameIds"]
 
+    def test_a_game_of_no_team_keeps_its_event(self, client, world, monkeypatch):
+        """A development or test server, which knows no users, takes a game
+        that names no team. No event is another team's for such a game."""
+        monkeypatch.setenv("BREAKSIDE_AUTH_REQUIRED", "false")
+        body = game_body(eventId=world["event_b"])
+        del body["teamId"]
+        response = client.post(f"/api/games/{NEW_GAME}/sync", json=body)
+        assert response.status_code == 200, response.text
+        assert stored(NEW_GAME)["eventId"] == world["event_b"]
+
     def test_a_long_phase_label_has_the_form_its_event_gives_it(self, client, world):
         label = "Championship bracket and Sunday morning games"
         act_as(COACH_A)
@@ -280,6 +290,33 @@ class TestSyncKeepsWhatIsOnlyLongOrOdd:
         assert game["opponent"] == "Team F \ufffd" and game["fieldName"] == "Field 3 \ufffd"
         assert client.get(f"/api/games/{NEW_GAME}").json()["opponent"] == "Team F \ufffd"
         assert client.get("/api/games").status_code == 200
+
+    @pytest.mark.parametrize("base", ["the one it was given", "an older one", None],
+                             ids=["with its base", "with an older base", "with no base"])
+    def test_a_game_stored_with_text_cut_in_an_emoji_goes_on(self, client, world, base):
+        """Points stored before text was made whole on the way in: a label
+        for a set, cut after 20 units. The game can be opened, and the
+        coach's next save of it, cut label and all, is taken."""
+        cut = "Zone three two one \ud83d"
+        body = game_body()
+        body["points"][0]["possessions"][0]["set"] = cut
+        write_current(GAME_A1, json.dumps(body))
+        act_as(COACH_A)
+        opened = client.get(f"/api/games/{GAME_A1}")
+        assert opened.status_code == 200, opened.text
+        assert opened.json()["points"][0]["possessions"][0]["set"] == cut
+
+        body["points"].append(json.loads(json.dumps(body["points"][0])))
+        sent = sent_by_hand(body)
+        if base:
+            given = opened.headers["X-Game-Play"]
+            sent["headers"]["X-Base-Play"] = given if base == "the one it was given" else "0" * len(given)
+        for _ in range(2):
+            response = client.post(f"/api/games/{GAME_A1}/sync", **sent)
+            assert response.status_code == 200, response.text
+            assert "conflict" not in response.json()
+            points = stored(GAME_A1)["points"]
+            assert [p["possessions"][0]["set"] for p in points] == ["Zone three two one \ufffd"] * 2
 
     def test_a_marker_no_clock_holds_does_not_fail_the_sync(self, client, world):
         """The lines for the next point are merged by their time markers. One
@@ -580,6 +617,11 @@ class TestTheListOfGames:
             config.MAX_NAME_CHARS,) * 3
         assert len(line["phase"]) == config.MAX_PHASE_CHARS
         assert len(line["eventId"]) == config.MAX_ID_CHARS
+        # In the line itself, before an answer is made of it (which would
+        # write null for this number in any case).
+        from storage import game_storage
+        [remembered] = [g for g in game_storage.list_all_games([TEAM_A]) if g["game_id"] == NEW_GAME]
+        assert remembered["game_start_timestamp"] is None
 
     @pytest.mark.parametrize("stored_time,listed", [
         ("2026-10-03T10:00:00.000Z", "2026-10-03T10:00:00.000Z"), (1791000000001, 1791000000001),
@@ -1169,6 +1211,42 @@ class TestDisplayNames:
 # Answers made from what is stored
 # =============================================================================
 
+class TestAFileThatCouldNotBeRead:
+    """A failed read says nothing about the game. (Too many files open at
+    once, for one.)"""
+
+    @staticmethod
+    def _fail(monkeypatch, times):
+        from storage import game_storage
+        left = [times]
+
+        def failing(*args, **kwargs):
+            if left[0]:
+                left[0] -= 1
+                raise OSError(24, "Too many open files")
+            return open(*args, **kwargs)
+        monkeypatch.setattr(game_storage, "open", failing, raising=False)
+
+    def test_a_game_that_was_listed_stays_as_it_was(self, client, world, monkeypatch, caplog):
+        act_as(COACH_A)
+        before = client.get("/api/games").json()["games"]
+        write_current(GAME_A1, game_body(opponent="Team H"))
+        self._fail(monkeypatch, 1)
+        with caplog.at_level("WARNING"):
+            assert client.get("/api/games").json()["games"] == before
+        assert f"Game {GAME_A1} could not be read for the list (OSError)" in caplog.text
+        after = {g["game_id"]: g for g in client.get("/api/games").json()["games"]}
+        assert after[GAME_A1]["opponent"] == "Team H", "looked at again the next time"
+
+    def test_a_game_that_was_not_is_there_the_next_time(self, client, world, monkeypatch):
+        act_as(COACH_A)
+        write_current(NEW_GAME, game_body())
+        self._fail(monkeypatch, 5)
+        assert NEW_GAME not in {g["game_id"] for g in client.get("/api/games").json()["games"]}
+        self._fail(monkeypatch, 0)
+        assert NEW_GAME in {g["game_id"] for g in client.get("/api/games").json()["games"]}
+
+
 class TestAnAnswerIsWrittenWhateverIsStored:
     """A stored document can hold a number that is not finite or half of a
     character pair: older data, or a route that stores without the walk. The
@@ -1176,8 +1254,8 @@ class TestAnAnswerIsWrittenWhateverIsStored:
 
     ODD_GAME = ('{"teamId": "Team-A-aaaa", "team": "Team A", "opponent": "Team I \\ud83e",'
                 ' "gameDurationMinutes": NaN, "scores": {"team": 1, "opponent": Infinity},'
-                ' "points": [], "rosterSnapshot": {"players": [{"id": "Alice-7f3a",'
-                ' "name": "Alice \\udc00"}]}}')
+                ' "points": [{"possessions": [{"set": "Zone \\ud83d", "events": []}]}],'
+                ' "rosterSnapshot": {"players": [{"id": "Alice-7f3a", "name": "Alice \\udc00"}]}}')
 
     def test_a_game(self, client, world):
         write_current(NEW_GAME, self.ODD_GAME)
@@ -1189,7 +1267,8 @@ class TestAnAnswerIsWrittenWhateverIsStored:
         # The half comes back as it is stored; nothing is lost on the way out.
         assert game["opponent"] == "Team I \ud83e"
         assert game["rosterSnapshot"]["players"][0]["name"] == "Alice \udc00"
-        assert response.headers["X-Game-Stamp"]
+        assert game["points"][0]["possessions"][0]["set"] == "Zone \ud83d"
+        assert response.headers["X-Game-Stamp"] and response.headers["X-Game-Play"]
 
     def test_the_list_of_games(self, client, world):
         write_current(NEW_GAME, self.ODD_GAME)
@@ -1224,17 +1303,73 @@ class TestAnAnswerIsWrittenWhateverIsStored:
         assert json.loads(body) == {"name": "Zo\u00eb \ud83e", "at": [None, None, 2.5, 7],
                                     "inner": [{"x": None}]}
 
+    def test_the_log_says_so_once_in_a_while(self, monkeypatch, caplog):
+        """Such an answer is usually asked for again every few seconds."""
+        import json_response
+        now = [5000.0]
+        monkeypatch.setattr(json_response, "_last_said", 0.0)
+        monkeypatch.setattr(json_response.time, "monotonic", lambda: now[0])
+        with caplog.at_level("WARNING"):
+            for at, said in ((5000.0, 1), (5599.0, 1), (5600.0, 2), (5601.0, 2)):
+                now[0] = at
+                json_response.SafeJSONResponse({"at": float("nan"), "name": "Alice"})
+                assert len(caplog.records) == said
+            json_response.SafeJSONResponse({"name": "Alice"})
+        assert len(caplog.records) == 2 and "Alice" not in caplog.text
 
-class TestANameThatIsNotWholeCanStillBeLookedFor:
-    def test_the_search_for_an_erased_players_name_does_not_fail_on_one(self):
-        """Erasing a player searches the stored files for the name. A name
-        stored before text was made whole on the way in can hold half of a
-        character pair; the search finds it by its escaped form."""
+    @pytest.mark.parametrize("body", [[float("nan")], ["\ud83e"], "\ud83e"], ids=["a number", "text", "alone"])
+    def test_a_refusal_that_repeats_what_was_wrong(self, client, world, body):
+        """A body in the wrong form is a 422 that quotes it, also when what it
+        quotes has no form of its own."""
+        act_as(COACH_A)
+        response = client.post("/api/players", **sent_by_hand(body))
+        assert response.status_code == 422, response.text
+        [wrong] = strictly(response)["detail"]
+        assert wrong["loc"] == ["body"] and "dictionary" in wrong["msg"]
+
+
+class TestANameStoredWithHalfAPair:
+    """A player whose name was stored before text was made whole on the way
+    in. Erasing them, and saving games after somebody was erased, both look
+    names up."""
+
+    CUT = "Zoe \ud83e"
+
+    @pytest.fixture
+    def zoe(self, client, world):
+        from storage import team_storage
+        write_record("players", "Zoe-7f3a", {"id": "Zoe-7f3a", "name": self.CUT})
+        team = team_storage.get_team(TEAM_A)
+        team_storage.save_team({**team, "playerIds": [*team["playerIds"], "Zoe-7f3a"]}, TEAM_A)
+        self.game = game_body()
+        self.game["rosterSnapshot"] = {"players": [{"id": "Zoe-7f3a", "name": self.CUT},
+                                                   {"id": "Alice-7f3a", "name": "Alice"}]}
+        # A line that has only the name, as games had them once.
+        self.game["points"][0]["players"] = [self.CUT, "Alice"]
+        write_current(GAME_A1, json.dumps(self.game))
+        act_as(COACH_A)
+
+    def test_they_can_be_erased_and_stay_erased(self, client, world, zoe):
+        from storage import erasure, player_storage
+        erasure.erase_player("Zoe-7f3a", allowed_teams=[TEAM_A], requested_by=COACH_A["id"])
+        assert not player_storage.player_exists("Zoe-7f3a")
+        assert "Zoe" not in json.dumps(stored(GAME_A1))
+        # A device that had the game from before sends it again, cut name and
+        # all: once as it was, once with the name alone and no ID to go by.
+        nameless = {**self.game, "rosterSnapshot": {"players": self.game["rosterSnapshot"]["players"][1:]}}
+        for game in (self.game, nameless):
+            response = client.post(f"/api/games/{GAME_A1}/sync", **sent_by_hand(game))
+            assert response.status_code == 200, response.text
+            kept = json.dumps(stored(GAME_A1))
+            assert "Zoe" not in kept and "Alice" in kept
+
+    def test_their_games_can_be_saved_after_somebody_else_was_erased(self, client, world, zoe):
         from storage import erasure
-        forms = erasure._needles("Alice \ud83e")
-        assert json.dumps("Alice \ud83e")[1:-1].encode("ascii") in forms
-        assert erasure._needles("Alice") == [b"Alice"]
-        assert erasure._needles("Zo\u00eb") == ["Zo\u00eb".encode("utf-8"), b"Zo\\u00eb"]
+        erasure.erase_player("Alice-7f3a", allowed_teams=[TEAM_A], requested_by=COACH_A["id"])
+        response = client.post(f"/api/games/{GAME_A1}/sync", **sent_by_hand(self.game))
+        assert response.status_code == 200, response.text
+        players = stored(GAME_A1)["rosterSnapshot"]["players"]
+        assert players[0] == {"id": "Zoe-7f3a", "name": "Zoe \ufffd"} and players[1]["id"] != "Alice-7f3a"
 
 
 class TestWhatAPageMayRead:

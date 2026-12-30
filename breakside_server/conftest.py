@@ -45,6 +45,58 @@ def no_supabase_network(monkeypatch):
     signing_keys.reset()
 
 
+@pytest.fixture(autouse=True)
+def no_narration_provider_network(request, monkeypatch):
+    """No test reaches a speech or model provider.
+
+    A developer's shell may well export the real keys, and a narration route
+    whose provider call a test forgot to replace would then spend them. So
+    the two places a provider request goes out on (``narration._transport``
+    and ``narration_common._transport``) start every test as a transport
+    that refuses to open a connection. A test of what is sent to a provider
+    puts a fake one in its place.
+
+    The evaluations marked ``live_llm`` are the one exception: they exist to
+    make those calls, and skip themselves unless ``NARRATION_LIVE_TESTS=1``
+    asks for them. Every other test in a run with that flag is still kept
+    from the providers.
+    """
+    import httpx
+
+    import narration
+    import narration_common
+
+    if request.node.get_closest_marker("live_llm") is not None:
+        yield
+        return
+
+    class NoNetwork(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            raise RuntimeError(
+                "tests do not contact a narration provider: give this test a fake transport"
+            )
+
+    monkeypatch.setattr(narration, "_transport", NoNetwork())
+    monkeypatch.setattr(narration_common, "_transport", NoNetwork())
+    yield
+
+
+@pytest.fixture(autouse=True)
+def fresh_narration_budgets():
+    """Every test starts with nothing counted against narration's budgets.
+
+    The counts are kept in memory for the life of the process
+    (``narration_limits.py``), and the whole suite is one process acting as
+    the same few users: without this, a test's requests would be refused
+    because of the tests that ran before it in the same minute.
+    """
+    import narration_limits
+
+    narration_limits.reset()
+    yield
+    narration_limits.reset()
+
+
 @pytest.fixture
 def isolated_data(tmp_path, monkeypatch):
     """An empty data directory that every storage module writes to.

@@ -151,7 +151,7 @@ class TestAddresses:
         "http://0177.0.0.1/x.png", "http://127.1/x.png", "http://0/x.png", "http://1.2.3/x.png",
         "http://010.0.0.1/x.png", "http://93.184.216.034/x.png", "http://example.123/x.png",
         "http://1.2.3.4.5/x.png", "http://256.1.1.1/x.png",
-        "http://127.0.0.1/x.png", "http://0.0.0.0/x.png", "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1/x.png", "http://0.0.0.0/x.png", "http://169.254.169.254/x.png",
         "http://10.0.0.5/i.png", "http://192.168.0.1/x.png", "http://224.0.0.1/x.png",
     ])
     def test_an_address_with_a_user_name_another_port_or_an_odd_host_is_refused(self, network, url):
@@ -190,8 +190,7 @@ class TestAddresses:
         ["10.0.0.5", "93.184.216.34"], ["93.184.216.34", "224.0.0.1"], ["::1"],
     ])
     def test_a_name_with_any_address_that_is_not_public_is_refused(self, network, addresses):
-        """In the words for a name that does not exist: which names a network
-        has inside is not said."""
+        """In the words for a name that does not exist."""
         network.addresses = addresses
         refused = refusal("http://example.com/x.png")
         assert (refused.status, refused.detail) == (400, NOT_FOUND)
@@ -360,6 +359,26 @@ class TestPictures:
         assert icon.mode == "RGBA"
         assert icon.getpixel((5, 5))[3] == 0
         assert icon.getpixel((128, 128)) == (200, 30, 30, 255)
+
+    @pytest.mark.parametrize("clear", [None, 65535], ids=["nothing clear", "white is clear"])
+    @pytest.mark.parametrize("size", [(40, 40), (600, 600)], ids=["small", "resized"])
+    def test_a_grey_picture_of_16_bits_keeps_its_greys(self, network, size, clear):
+        """Black, middle grey and white in three bands. Cut to 8 bits instead
+        of scaled, all but the black would be white."""
+        width, height = size
+        band = b"".join(struct.pack("<H", value) * height for value in (0, 32768, 65535))
+        third = Image.frombytes("I;16", (height, 3), band).resize((height, height - height % 3), Image.Resampling.NEAREST)
+        out = BytesIO()
+        third.save(out, format="PNG", **({} if clear is None else {"transparency": clear}))
+        assert Image.open(BytesIO(out.getvalue())).mode.startswith("I"), "this is a picture of 16 bits"
+        network.body = out.getvalue()
+        icon = decoded(fetch("http://example.com/x.png"))
+        at = [icon.getpixel((icon.width // 2, icon.height * part // 6)) for part in (1, 3, 5)]
+        assert [pixel[:3] for pixel in at[:2]] == [(0, 0, 0), (128, 128, 128)]
+        if clear is None:
+            assert icon.mode == "RGB" and at[2] == (255, 255, 255)
+        else:
+            assert icon.mode == "RGBA" and [pixel[3] for pixel in at] == [255, 255, 0]
 
     @pytest.mark.parametrize("fmt", ["PNG", "JPEG", "WEBP"])
     @pytest.mark.parametrize("size", [(40, 40), (600, 400)], ids=["small", "resized"])

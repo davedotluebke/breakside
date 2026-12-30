@@ -9,9 +9,10 @@ a short-lived program that is started for it, and all the server does is
 hand it the address, read its answer, and see that it has ended.
 
 - It has ``IMAGE_FETCH_SECONDS`` from start to end. It keeps that time
-  itself, and the server ends it a second later if it is still there.
-- It is given nothing of the server's: an empty environment (the server's
-  holds its keys), no open file or connection, another working directory.
+  itself, and the server ends it a second later if it is still there. It
+  gives way to the server's own work.
+- It starts with an empty environment, no open file or connection of the
+  server's and another working directory, and imports none of its code.
 - Its answer is read up to a fixed size and passed on only if it is an
   inline PNG or one of the sentences image_fetch.py has.
 - One errand at a time for one account, and ``IMAGE_FETCH_CONCURRENCY`` for
@@ -21,7 +22,9 @@ hand it the address, read its answer, and see that it has ended.
 """
 import json
 import logging
+import os
 import re
+import selectors
 import signal
 import subprocess
 import sys
@@ -66,6 +69,39 @@ def _limits() -> dict:
     }
 
 
+def _hear(pipe, until: float) -> bytes:
+    """What comes out of ``pipe`` until it is closed, no longer than
+    ``until`` and no more than one byte past what an answer may be."""
+    said = bytearray()
+    with selectors.DefaultSelector() as ready:
+        ready.register(pipe, selectors.EVENT_READ)
+        while len(said) <= _MAX_ANSWER_BYTES:
+            left = until - time.monotonic()
+            if left <= 0:
+                break
+            if ready.select(left):
+                piece = os.read(pipe.fileno(), 65536)
+                if not piece:
+                    break
+                said += piece
+    return bytes(said)
+
+
+def _end(process: subprocess.Popen) -> None:
+    """The program is gone after this, with anything it started. (It was
+    started as a group of its own, which keeps its number until ``wait``.)"""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass            # it has ended by itself
+    for pipe in (process.stdin, process.stdout):
+        try:
+            pipe.close()
+        except OSError:
+            pass
+    process.wait()
+
+
 def _run(order: dict) -> Tuple[bytes, int, bool]:
     """Start the program, give it its order and see it ended. What it said,
     how it ended (as ``subprocess`` counts it: below zero for a signal), and
@@ -76,23 +112,21 @@ def _run(order: dict) -> Tuple[bytes, int, bool]:
         _PROGRAM, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         env={}, cwd="/", start_new_session=True,
     )
-    clock = threading.Timer(seconds + 1, process.kill)
-    clock.daemon = True
-    clock.start()
     try:
+        try:
+            os.setpriority(os.PRIO_PROCESS, process.pid, os.getpriority(os.PRIO_PROCESS, 0) + 10)
+        except OSError:
+            pass        # not allowed here, or it has ended already
         try:
             process.stdin.write(json.dumps(order).encode("ascii"))
             process.stdin.close()
         except OSError:
             pass        # it has ended already; how, is read below
-        said = process.stdout.read(_MAX_ANSWER_BYTES + 1)
+        said = _hear(process.stdout, started + seconds + 1)
     finally:
-        # Ended here in every case: with its answer out it is ending anyway,
-        # and one that said too much is not waited for.
-        clock.cancel()
-        process.kill()
-        process.stdout.close()
-        process.wait()
+        # In every case: with its answer out it is ending anyway, and one
+        # that said too much, or took too long, is not waited for.
+        _end(process)
     return said, process.returncode, time.monotonic() - started >= seconds
 
 
@@ -102,7 +136,7 @@ def _icon_in(said: bytes, code: int, late: bool) -> str:
     if len(said) <= _MAX_ANSWER_BYTES:
         try:
             answer = json.loads(said)
-        except ValueError:
+        except (ValueError, RecursionError):
             pass
     if isinstance(answer, dict):
         icon, detail = answer.get("icon"), answer.get("detail")
@@ -113,10 +147,16 @@ def _icon_in(said: bytes, code: int, late: bool) -> str:
             if isinstance(fault, str) and fault.isidentifier():
                 # The kind of fault, not its text, which can quote the
                 # address or the file.
-                logger.info("A team icon could not be made (%s)", fault[:60])
+                logger.log(logging.ERROR if detail == image_fetch.NOT_AVAILABLE else logging.INFO,
+                           "A team icon could not be made (%s)", fault[:60])
             raise Refused(answer["status"], detail)
     if late or code in (-signal.SIGALRM, -signal.SIGXCPU):
         raise Refused(504, image_fetch.TOO_SLOW)
+    if code > 0:
+        # It gave up by itself before it could say why: not the picture's
+        # doing, and the next one will fare no better.
+        logger.error("The team icon program failed (exit status %s)", code)
+        raise Refused(503, image_fetch.NOT_AVAILABLE)
     logger.warning("A team icon errand ended without an answer (exit status %s)", code)
     raise Refused(400, image_fetch.NOT_A_PICTURE)
 

@@ -15,8 +15,11 @@
  * main app (it lives in a different execution context — ES module with
  * config from window.BREAKSIDE_AUTH — so it keeps its own copy).
  */
+// The key is the project's publishable API key: public by design, and the
+// successor of the legacy `anon` key, whose name the constant still carries.
+// Same value as in auth/config.js; keep the two in step.
 const SUPABASE_URL = 'https://mfuziqztsfqaqnnxjcrr.supabase.co';
-const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1mdXppcXp0c2ZxYXFubnhqY3JyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjU3NTkzMDYsImV4cCI6MjA4MTMzNTMwNn0.ofe60cGBIC82rCoynvngiNEnXIKOyhpF_utezC8KG0w';
+const SUPABASE_ANON_KEY = 'sb_publishable_HIed6wMiYWcs_IWirjOKuA_jQBZx1up';
 
 // Cloudflare Turnstile site key for the sign-in check (landing/captcha.js).
 // Empty = the check is off. A hand-kept copy of BREAKSIDE_TURNSTILE_SITE_KEY

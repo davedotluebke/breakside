@@ -33,6 +33,7 @@ import { touchPointClock } from '../store/pointClock.js';
 import { advancedSettings } from '../settings/advancedSettings.js';
 import { summarizeDrops } from './dropReasons.js';
 import { narrationEventBus } from './eventBus.js';
+import { readRefusal, REFUSAL_TOAST_MS } from './refusalWords.js';
 import { narrationRealtimeSession } from './realtimeSession.js';
 
 const narrationEngine = (function() {
@@ -119,10 +120,11 @@ const narrationEngine = (function() {
      * console-only, which is how G5 shipped broken for two weeks — a dead
      * session looked identical to a quiet one. Route through the shared toast
      * system; falls back to console when the toast container isn't mounted.
+     * Without a duration the toast stays for the system's own default.
      */
-    function toast(message, type = 'info') {
+    function toast(message, type = 'info', duration) {
         if (typeof showControllerToast === 'function') {
-            showControllerToast(message, type);
+            showControllerToast(message, type, duration);
         } else {
             console.warn(`[narrationEngine] (no toast container) ${type}: ${message}`);
         }
@@ -512,12 +514,17 @@ Just listen. Transcription happens automatically.`;
                 body: JSON.stringify(payload)
             });
             if (!resp.ok) {
+                const { sentence } = await readRefusal(resp);
                 console.warn('[narrationEngine] Finalize failed:', resp.status);
                 narrationEventBus.publish('narrationFinalized', {
                     sessionId, transcript: payload.transcript, roster: payload.roster,
                     gameContext: payload.game_context, operations: [], error: `HTTP ${resp.status}`
                 });
-                toast(`Narration processing failed (${resp.status}) — no events added`, 'error');
+                if (sentence) {
+                    toast(`Narration processing failed — no events added. ${sentence}`, 'error', REFUSAL_TOAST_MS);
+                } else {
+                    toast(`Narration processing failed (${resp.status}) — no events added`, 'error');
+                }
                 // Leave provisionals as-is; user can undo if needed.
                 provisionalEvents.forEach(p => markProvisionalStatus(p.id, 'confirmed'));
             } else {
