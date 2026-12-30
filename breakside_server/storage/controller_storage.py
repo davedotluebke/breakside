@@ -240,10 +240,13 @@ def _auto_approve_handoff(state: ControllerState) -> None:
 def _sweep_locked(now: datetime) -> None:
     """Forget what has run out, for every game at once. Caller holds _lock.
 
-    Nothing here changes an answer. A coach who has not pinged within the
-    stale timeout is already left out of every count and list; a game whose
-    roles have all lapsed and which has no handoff pending reads the same as
-    a game with no entry; a release older than its cooldown is ignored.
+    None of it is missed. A coach who has not pinged within the stale
+    timeout is already left out of every count and list; a game whose roles
+    have all lapsed and which has no handoff pending reads the same as a
+    game with no entry; a release older than its cooldown is ignored. One
+    thing can come sooner than it would: a handoff whose time is up is
+    approved here (``_clean``), where it otherwise waits for the next look
+    at its game.
     """
     global _last_sweep
     if _last_sweep is not None and (now - _last_sweep).total_seconds() < SWEEP_INTERVAL_SECONDS:
