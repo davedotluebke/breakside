@@ -2774,7 +2774,7 @@ async function autoSyncOnce() {
                 // Refresh the roster screen if visible
                 if (document.getElementById('teamRosterScreen')?.style.display !== 'none') {
                     if (typeof window.updateTeamRosterDisplay === 'function') {
-                        window.updateTeamRosterDisplay();
+                        window.updateTeamRosterDisplay({ keepTicks: true });
                     }
                 }
 

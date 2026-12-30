@@ -12,6 +12,9 @@
  *
  * Each test puts a refresh into one of these gaps. What another coach changed
  * is still taken over, if need be by the next refresh.
+ *
+ * Nor does a refresh take away what the coach is in the middle of on a screen:
+ * the ticks for a new line.
  */
 import { test, expect, Page } from '@playwright/test';
 import { TEST_PARAMS, BACKEND_URL } from '../helpers/constants';
@@ -141,6 +144,17 @@ function linesHere(page: Page, teamId: string): Promise<string[]> {
 }
 
 const refresh = (page: Page) => page.evaluate(() => (window as any).syncUserTeams());
+
+/**
+ * The app's clock strikes: a refresh interval is over. On the roster screen
+ * two loops look for updates; whichever finds some refreshes the teams and
+ * draws the roster again.
+ */
+const intervalPasses = (page: Page, loop: 'autoSync' | 'rosterPoll') => page.evaluate(due => {
+  // The app starts this one once a coach has signed in; test mode skips that.
+  (window as any).startAutoSync();
+  document.dispatchEvent(new CustomEvent('breakside:power-tick', { detail: { due: [due] } }));
+}, loop);
 
 /** What the app does at every refresh interval: it refreshes if a quick check finds updates. */
 const refreshIfDue = (page: Page) => page.evaluate(async () => {
@@ -456,6 +470,47 @@ test.describe('a refresh of the teams', () => {
       await refreshIfDue(page);
       return rosterHere(page, teamId);
     }).toEqual(['Alice 9']);
+  });
+
+  for (const loop of ['autoSync', 'rosterPoll'] as const) {
+    test(`leaves the ticks for a new line on the roster (${loop})`, async ({ page }) => {
+      const teamId = await teamWithAlice(page);
+      const { playerIds: [aliceId] } = await storedTeam(page, teamId);
+      await addPlayer(page, 'Bob', '11', 'MMP');
+      await everythingStored(page);
+
+      await tickBox(page, 'Alice').check();
+      await storeElsewhere(page, teamId, [{ id: aliceId, name: 'Alice', gender: 'FMP', number: 9 }]);
+      await intervalPasses(page, loop);
+      await expect(rosterRow(page, 'Alice')).toContainText('Alice (9)');
+      await tickBox(page, 'Bob').check();
+      await createLine(page, 'Handlers');
+
+      expect(await linesHere(page, teamId)).toEqual(['Handlers: Alice, Bob']);
+      // They were for this line. The next one starts without.
+      await expect(tickBox(page, 'Alice')).not.toBeChecked();
+    });
+  }
+
+  // The roster shows the players at once, and their stats when the team's
+  // games have loaded. That draws it again, too.
+  test('leaves the ticks for a new line on the roster when the stats arrive', async ({ page }) => {
+    await teamWithAlice(page);
+    await page.reload();
+    await expect(page.locator('#selectTeamScreen')).toBeVisible({ timeout: 10_000 });
+    const games = await holdAnswers(page, /\/api\/games(\?|$)/);
+    await page.evaluate(async () => {
+      const { teams, setCurrentTeam } = await import('/store/storage.js' as string);
+      setCurrentTeam(teams[0]);
+      const { showEditRosterScreen } = await import('/screens/navigation.js' as string);
+      showEditRosterScreen('selectTeamScreen');
+    });
+    await tickBox(page, 'Alice').check();
+    const drawnBefore = await tickBox(page, 'Alice').elementHandle();
+
+    games.release();
+    await expect.poll(() => drawnBefore!.evaluate(box => box.isConnected)).toBe(false);
+    await expect(tickBox(page, 'Alice')).toBeChecked();
   });
 
   test('does not take away a line that was just made', async ({ page }) => {
