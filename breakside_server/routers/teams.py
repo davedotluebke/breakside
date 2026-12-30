@@ -654,8 +654,8 @@ async def erase_team_endpoint(
     Permanently erase a team and its cascade. **Irreversible — there is no undo.**
 
     Deletes every game whose teamId is this team (directory and all version
-    backups), the shares pointing at those games, the team's invites and
-    tournament events, its memberships, and the team record itself.
+    backups), the team's share links, its invites and tournament events, its
+    memberships, and the team record itself.
 
     Players survive by default. Pass ``erase_orphaned_players=true`` to also
     erase those left on no other team — the count is in the preview so that

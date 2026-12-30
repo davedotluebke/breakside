@@ -436,7 +436,7 @@ def _scrub_json_file(path, user_id: str, tombstone: str, dry_run: bool) -> int:
     try:
         with open(path, "r") as handle:
             data = json.load(handle)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return 0
     if not isinstance(data, dict):
         return 0
@@ -498,7 +498,7 @@ def _entity_team_id(path) -> Optional[str]:
     try:
         with open(path, "r") as handle:
             data = json.load(handle)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return None
     return data.get("teamId") if isinstance(data, dict) else None
 

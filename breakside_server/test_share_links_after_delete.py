@@ -454,7 +454,7 @@ class TestANewGameStartsWithNoLink:
 
         def not_asked(*args):
             raise AssertionError("every share record was read")
-        monkeypatch.setattr(share_storage, "_records_opening", not_asked)
+        monkeypatch.setattr(share_storage, "_stored", not_asked)
 
         assert share_storage.delete_leftover_shares(GAME_A1_AND_MORE) == 0
 
@@ -1350,6 +1350,473 @@ class TestWhenAnEventsLinksAndTheLookUpFileDisagree:
         share_storage.rebuild_share_index()
         assert answer(client, links["event"]) == 404
         assert answer(client, links["a1"]) == 200
+
+
+# =============================================================================
+# Erasing a team that has share links
+# =============================================================================
+
+# What can have become of the file of a share record.
+DAMAGE = {
+    "may not be read": lambda record: record.chmod(0),
+    "is torn": lambda record: record.write_text('{"id": "share_'),
+    "is not text": lambda record: record.write_bytes(b"\xff\xfe\x00"),
+    "is empty": lambda record: record.write_bytes(b""),
+    "is no record": lambda record: record.write_text(json.dumps([GAME_A1])),
+    "is nested too deep": lambda record: record.write_text("[" * 100_000),
+}
+
+
+@pytest.fixture(params=DAMAGE.values(), ids=DAMAGE.keys())
+def damage(request):
+    return request.param
+
+
+def share_files(root):
+    """The IDs of the stored share records, whatever is in them."""
+    return sorted(path.stem for path in (Path(root) / "shares").glob("share_*.json"))
+
+
+def erase_as(client, user, team_id):
+    """What ``user`` is told before the team is erased, and what after."""
+    act_as(user)
+    previewed = client.get(f"/api/teams/{team_id}/erase-preview")
+    erased = client.post(f"/api/teams/{team_id}/erase")
+    act_as(None)
+    assert previewed.status_code == erased.status_code == 200, (previewed.text, erased.text)
+    return previewed.json(), erased.json()
+
+
+def said_of_damaged_links(answer_to_an_erase):
+    return [warning for warning in answer_to_an_erase["warnings"] if "damaged" in warning]
+
+
+def games_said_to_be_shared(answer_to_an_erase):
+    return [int(warning.split()[0]) for warning in answer_to_an_erase["warnings"]
+            if "are shared publicly" in warning]
+
+
+def only_team_b_is_left(root, links):
+    """Whether the share links are Team B's one, in the folder and in the
+    look-up file."""
+    return share_files(root) == [links["b1"]["id"]] and comparable(share_index(root)) == {
+        "byHash": {links["b1"]["hash"]: links["b1"]["id"]},
+        "byGame": {GAME_B1: [links["b1"]["id"]]}, "byEvent": {}}
+
+
+class TestErasingATeamWithADamagedShareRecordAbout:
+    """A share record that does not read stops nobody's erase. It goes by what
+    the look-up file has it under, as for the delete of a game or an event."""
+
+    def test_another_teams_is_left_and_not_spoken_of(self, client, world, links, damage):
+        damage(record_of(world["root"], links["b1"]))
+
+        previewed, erased = erase_as(client, COACH_A, TEAM_A)
+
+        assert previewed["willErase"]["shares"] == erased["erased"]["shares"] == 4
+        assert only_team_b_is_left(world["root"], links)
+        assert said_of_damaged_links(previewed) == said_of_damaged_links(erased) == []
+
+    @pytest.mark.parametrize("which, shared", [("a1", 1), ("event", 2)])
+    def test_the_teams_own_goes_with_its_game_or_event_and_is_counted(
+            self, client, world, links, damage, which, shared):
+        """As a link, and not as one that lets anybody watch."""
+        damage(record_of(world["root"], links[which]))
+
+        previewed, erased = erase_as(client, COACH_A, TEAM_A)
+
+        assert previewed["willErase"]["shares"] == erased["erased"]["shares"] == 4
+        assert games_said_to_be_shared(previewed) == [shared]
+        assert only_team_b_is_left(world["root"], links)
+        assert said_of_damaged_links(previewed) == said_of_damaged_links(erased) == []
+
+    @pytest.mark.parametrize("filed", [
+        {}, {"byHash": {"0" * 12: "share_000000000000"}},
+        {"byGame": {"2026-09-12_Team-A_vs_Team-H_1789000000009": ["share_000000000000"]}},
+        {"byEvent": {"Winter-Cup-0a1b": ["share_000000000000"]}},
+    ], ids=["nowhere", "under its hash", "under a game that is gone", "under an event that is gone"])
+    def test_one_that_could_be_anybodys_is_left_and_the_coach_is_told(
+            self, client, world, links, damage, filed, caplog):
+        record = world["root"] / "shares" / "share_000000000000.json"
+        record.write_text("{}")
+        damage(record)
+        index = share_index(world["root"])
+        for bucket, entries in filed.items():
+            index[bucket].update(entries)
+        write_share_index(world["root"], index)
+
+        previewed, erased = erase_as(client, COACH_A, TEAM_A)
+
+        assert previewed["willErase"]["shares"] == erased["erased"]["shares"] == 4
+        assert share_files(world["root"]) == sorted(["share_000000000000", links["b1"]["id"]])
+        [warning] = said_of_damaged_links(previewed)
+        assert said_of_damaged_links(erased) == [warning]
+        assert warning.startswith("1 damaged share link(s) cannot be matched to a team")
+        assert "share_000000000000" not in " ".join(previewed["warnings"] + erased["warnings"])
+        assert "share_000000000000" in caplog.text  # For whoever runs the server
+        for name in ("Winter-Cup", "Team-H"):
+            assert name not in warning and name not in caplog.text
+
+    @pytest.mark.parametrize("record", [
+        {}, {"gameId": 7}, {"gameId": "2026-09-12_Team-A_vs_Team-H_1789000000009"},
+    ])
+    def test_a_record_that_does_not_say_is_such_a_one(self, client, world, links, record):
+        """It is JSON, names no team, and what it opens is not stored."""
+        (world["root"] / "shares" / "share_000000000000.json").write_text(json.dumps(record))
+
+        previewed, _ = erase_as(client, COACH_A, TEAM_A)
+
+        assert len(said_of_damaged_links(previewed)) == 1
+        assert "share_000000000000" in share_files(world["root"])
+
+    @pytest.mark.parametrize("record", [{}, {"gameId": GAME_B1}])
+    def test_one_that_names_no_team_is_its_games(self, client, world, links, record):
+        record_of(world["root"], links["b1"]).write_text(json.dumps(record))
+
+        previewed, _ = erase_as(client, COACH_A, TEAM_A)
+        assert said_of_damaged_links(previewed) == []
+        assert only_team_b_is_left(world["root"], links)
+
+        previewed, erased = erase_as(client, COACH_B, TEAM_B)
+        assert previewed["willErase"]["shares"] == erased["erased"]["shares"] == 1
+        assert share_files(world["root"]) == []
+
+    def test_another_teams_odd_event_does_not_stop_the_look(self, client, world, links, damage):
+        damage(record_of(world["root"], links["b1"]))
+        (world["root"] / "events" / "Winter-Cup-0a1b.json").write_text(
+            json.dumps({"teamId": TEAM_B}))
+
+        erase_as(client, COACH_A, TEAM_A)
+
+        assert only_team_b_is_left(world["root"], links)
+
+    def test_the_plain_delete_of_a_team_looks_past_it(self, client, world, links, damage):
+        damage(record_of(world["root"], links["b1"]))
+        act_as(NEWCOMER)
+        team = client.post("/api/teams", json={"name": "Team N", "playerIds": [], "lines": []})
+        assert team.status_code == 200, team.text
+
+        assert client.delete(f"/api/teams/{team.json()['team_id']}").status_code == 200
+
+    def test_a_coach_still_sees_the_other_links_and_can_make_one(self, client, world, links, damage):
+        damage(record_of(world["root"], links["a1"]))
+        damage(record_of(world["root"], links["event"]))
+        act_as(COACH_A)
+
+        listed = client.get(f"/api/games/{GAME_A1}/shares")
+        assert listed.status_code == 200
+        assert [share["id"] for share in listed.json()["shares"]] == [links["a1_off"]["id"]]
+        assert client.get(f"/api/events/{world['event']}/shares").json()["shares"] == []
+        for path in (f"/api/games/{GAME_A1}/share", f"/api/events/{world['event']}/share"):
+            assert client.post(path).status_code == 200
+
+    def test_the_log_says_that_a_link_is_left_out_of_a_list(self, client, world, links, damage, caplog):
+        """By the ID of its record, which is random. The game's is not said."""
+        damage(record_of(world["root"], links["a1"]))
+        act_as(COACH_A)
+
+        client.get(f"/api/games/{GAME_A1}/shares")
+
+        [said] = [record.getMessage() for record in caplog.records
+                  if record.name.endswith("share_storage")]
+        assert links["a1"]["id"] in said
+        assert "Team-A" not in said and links["a1"]["hash"] not in said
+
+
+class TestErasingATeamLeavesNoEntryOfItsLinks:
+    """The look-up file of the share links names games and events by their IDs,
+    which are made of names. After an erase it names none of the team's."""
+
+    @pytest.mark.parametrize("room", range(4))
+    def test_an_erase_that_stopped_partway_is_finished_by_the_next(
+            self, client, world, links, monkeypatch, room):
+        """It stopped at one of the team's four links: there was room to write
+        the look-up file so many times and not once more."""
+        from storage import erasure, share_storage
+        save, saved = share_storage._index.save, []
+
+        def save_while_there_is_room(index):
+            if len(saved) == room:
+                raise OSError("no space left on the device")
+            save(index)
+            saved.append(True)
+        with monkeypatch.context() as for_the_first_erase:
+            for_the_first_erase.setattr(share_storage._index, "save", save_while_there_is_room)
+            with pytest.raises(OSError):
+                erasure.erase_team(TEAM_A)
+        assert not only_team_b_is_left(world["root"], links)
+
+        erase_as(client, COACH_A, TEAM_A)
+
+        assert only_team_b_is_left(world["root"], links)
+        assert files_naming(world["root"] / "shares", "Team-A") == []
+
+    def test_so_is_one_that_stopped_at_a_link_made_meanwhile(
+            self, client, world, links, monkeypatch):
+        """The game's own delete takes that link, once the game's folder is
+        gone: the next erase does not come past the game again."""
+        from storage import erasure, game_storage, share_storage
+        delete_game = game_storage.delete_game
+
+        def refuse(index):
+            raise OSError("no space left on the device")
+        with monkeypatch.context() as for_the_first_erase:
+            def make_a_link_and_delete(game_id):
+                share_storage.create_share_link(game_id, TEAM_A, COACH_A["id"])
+                for_the_first_erase.setattr(share_storage._index, "save", refuse)
+                delete_game(game_id)
+            for_the_first_erase.setattr(game_storage, "delete_game", make_a_link_and_delete)
+            with pytest.raises(OSError):
+                erasure.erase_team(TEAM_A)
+        assert files_naming(world["root"] / "shares", GAME_A1) == ["_index.json"]
+        assert game_storage.game_exists(GAME_A1) is False
+
+        erase_as(client, COACH_A, TEAM_A)
+
+        assert only_team_b_is_left(world["root"], links)
+
+    @pytest.mark.parametrize("which", ["a1", "event"])
+    def test_a_damaged_link_is_still_the_teams_after_an_erase_that_stopped(
+            self, client, world, links, monkeypatch, damage, which):
+        """Only its game or its event says whose it is, so it goes before they do."""
+        from storage import erasure, event_storage, game_storage
+        damage(record_of(world["root"], links[which]))
+
+        def refuse(subject_id):
+            raise OSError("no space left on the device")
+
+        def delete_and_stop(delete):
+            def stopping(subject_id):
+                delete(subject_id)
+                refuse(subject_id)
+            return stopping
+        module, name = ((game_storage, "delete_game") if which == "a1"
+                        else (event_storage, "delete_event"))
+        for stop in (refuse, delete_and_stop(getattr(module, name))):
+            with monkeypatch.context() as for_this_erase:
+                for_this_erase.setattr(module, name, stop)
+                with pytest.raises(OSError):
+                    erasure.erase_team(TEAM_A)
+
+        _, erased = erase_as(client, COACH_A, TEAM_A)
+
+        assert said_of_damaged_links(erased) == []
+        assert only_team_b_is_left(world["root"], links)
+
+    def test_entries_that_lead_nowhere_go_whosever_they_are(self, client, world, links):
+        """Nothing says any more which team's they were. An entry with a
+        record behind it stays."""
+        index = share_index(world["root"])
+        index["byHash"]["0" * 12] = "share_000000000000"
+        index["byGame"]["2026-09-12_Team-A_vs_Team-H_1789000000009"] = ["share_000000000000"]
+        index["byGame"][GAME_B1].append("share_000000000000")
+        index["byEvent"]["Winter-Cup-0a1b"] = ["share_000000000000", 7, None]
+        index["byEvent"]["Spring-Cup-0a1b"] = []
+        write_share_index(world["root"], index)
+
+        erase_as(client, COACH_A, TEAM_A)
+
+        assert only_team_b_is_left(world["root"], links)
+
+    def test_the_entries_of_a_damaged_record_stay(self, client, world, links, damage):
+        """They are all that says what it opens."""
+        damage(record_of(world["root"], links["b1"]))
+
+        erase_as(client, COACH_A, TEAM_A)
+
+        assert only_team_b_is_left(world["root"], links)
+
+    def test_a_look_up_file_with_nothing_to_take_out_is_not_written(
+            self, client, world, links, monkeypatch):
+        from storage import erasure, share_storage
+        team = "Team-C-cccc"
+
+        def refuse(index):
+            raise AssertionError("written with nothing to take out")
+        monkeypatch.setattr(share_storage._index, "save", refuse)
+
+        erasure.erase_team(team)
+
+    @pytest.mark.parametrize("content", [b"[]", b"null", b"{ torn", b"\xff\xfe\x00", b"{}"])
+    def test_a_look_up_file_that_holds_no_index_does_not_stop_an_erase(
+            self, client, world, links, content):
+        """The records say which links are the team's. The file is left as it
+        is, for whoever puts it right (``rebuild_share_index``)."""
+        from storage import share_storage
+        share_storage.create_share_link(
+            "2026-09-12_Team-A_vs_Team-H_1789000000009", TEAM_A, COACH_A["id"])
+        look_up_file = world["root"] / "shares" / "_index.json"
+        look_up_file.write_bytes(content)
+
+        previewed, erased = erase_as(client, COACH_A, TEAM_A)
+
+        assert previewed["willErase"]["shares"] == erased["erased"]["shares"] == 5
+        assert games_said_to_be_shared(previewed) == [2]  # The fifth's is not stored
+        assert share_files(world["root"]) == [links["b1"]["id"]]
+        assert look_up_file.read_bytes() == content
+
+    @pytest.mark.parametrize("opens", ["game", "event"])
+    @pytest.mark.parametrize("before_the_record", [True, False], ids=["before", "after"])
+    def test_a_link_made_while_its_team_is_erased_leaves_nothing(
+            self, world, links, monkeypatch, opens, before_the_record):
+        """A new link is a record and its entries. An erase that comes in
+        between the two would take the one and not see the other."""
+        from storage import erasure, share_storage
+        write, erasing = share_storage.atomic_write_json, []
+
+        def write_beside_an_erase(path, record):
+            def start():
+                erasing.append(beside(lambda: erasure.erase_team(TEAM_A)))
+            if before_the_record:
+                start()
+            write(path, record)
+            if not before_the_record:
+                start()
+        monkeypatch.setattr(share_storage, "atomic_write_json", write_beside_an_erase)
+
+        if opens == "game":
+            share_storage.create_share_link(GAME_A1, TEAM_A, COACH_A["id"])
+        else:
+            share_storage.create_event_share_link(world["event"], TEAM_A, COACH_A["id"])
+        [thread] = erasing
+        thread.join(timeout=30)
+
+        assert not thread.is_alive()
+        assert only_team_b_is_left(world["root"], links)
+
+
+    @pytest.mark.parametrize("clean_up", ["one link is deleted", "entries are dropped"])
+    def test_another_teams_link_made_meanwhile_keeps_its_entries(
+            self, client, world, links, monkeypatch, clean_up):
+        """What is written back is the look-up file as it was read. A link
+        made in between would be missing from it, and would open nothing."""
+        from storage import share_storage
+        index = share_index(world["root"])
+        index["byGame"]["2026-09-12_Team-A_vs_Team-H_1789000000009"] = ["share_000000000000"]
+        write_share_index(world["root"], index)
+        save, made, started = share_storage._index.save, [], []
+
+        def save_beside_a_new_link(index):
+            if not started:
+                started.append(None)
+                started.append(beside(lambda: made.append(
+                    share_storage.create_share_link(GAME_B1, TEAM_B, COACH_B["id"]))))
+            save(index)
+        monkeypatch.setattr(share_storage._index, "save", save_beside_a_new_link)
+
+        if clean_up == "one link is deleted":
+            share_storage.delete_share(links["a1"]["id"])
+        else:
+            share_storage.drop_entries_without_record()
+        started[1].join(timeout=30)
+
+        [link] = made
+        assert answer(client, link) == 200
+        assert link["id"] in share_index(world["root"])["byGame"][GAME_B1]
+
+
+class TestErasingATeamFindsItsLinksByTheirRecords:
+    """The look-up file can lack one."""
+
+    @pytest.fixture
+    def not_in_the_look_up_file(self, world, links):
+        index = share_index(world["root"])
+        index["byEvent"].pop(world["event"])
+        index["byGame"][GAME_A1].remove(links["a1"]["id"])
+        for name in ("a1", "event"):
+            index["byHash"].pop(links[name]["hash"])
+        write_share_index(world["root"], index)
+
+    def test_it_says_how_many_it_deletes(self, client, world, links, not_in_the_look_up_file):
+        previewed, erased = erase_as(client, COACH_A, TEAM_A)
+
+        assert previewed["willErase"]["shares"] == erased["erased"]["shares"] == 4
+        assert only_team_b_is_left(world["root"], links)
+
+    def test_a_link_that_only_the_record_knows_of_is_content_of_the_team(self, client, world, links):
+        """So the plain delete, which would leave it behind, refuses."""
+        from storage import share_storage
+        act_as(NEWCOMER)
+        team = client.post("/api/teams", json={
+            "name": "Team N", "playerIds": [], "lines": []}).json()["team_id"]
+        link = share_storage.create_event_share_link("Winter-Cup-0a1b", team, NEWCOMER["id"])
+        index = share_index(world["root"])
+        index["byEvent"].pop("Winter-Cup-0a1b")
+        index["byHash"].pop(link["hash"])
+        write_share_index(world["root"], index)
+
+        assert client.delete(f"/api/teams/{team}").status_code == 409
+        assert client.post(f"/api/teams/{team}/erase").json()["erased"]["shares"] == 1
+        assert link["id"] not in share_files(world["root"])
+
+    def test_a_record_that_lacks_what_every_link_has_goes_with_its_team(self, client, world, links):
+        record_of(world["root"], links["a1"]).write_text(json.dumps({"teamId": TEAM_A}))
+        record_of(world["root"], links["a2"]).write_text(json.dumps(
+            {"teamId": TEAM_A, "gameId": GAME_A2, "expiresAt": 7, "createdAt": 7}))
+
+        previewed, erased = erase_as(client, COACH_A, TEAM_A)
+
+        assert previewed["willErase"]["shares"] == erased["erased"]["shares"] == 4
+        assert only_team_b_is_left(world["root"], links)
+
+    def test_a_server_where_no_link_was_ever_made_has_no_folder_for_them(self, client, world):
+        shutil.rmtree(world["root"] / "shares", ignore_errors=True)
+
+        previewed, erased = erase_as(client, COACH_A, TEAM_A)
+
+        assert previewed["willErase"]["shares"] == erased["erased"]["shares"] == 0
+        assert not (world["root"] / "shares").exists()
+
+    def test_a_folder_that_cannot_be_listed_is_not_taken_for_an_empty_one(self, world, links):
+        """An erase that cannot see the links does not say that there are none."""
+        from storage import erasure
+        folder = world["root"] / "shares"
+        before = tree(folder)
+        folder.chmod(0o300)
+        try:
+            with pytest.raises(PermissionError):
+                erasure.erase_team(TEAM_A)
+        finally:
+            folder.chmod(0o755)
+        assert tree(folder) == before
+
+
+class TestDeletingOneShareRecord:
+    """``delete_share``, by which an erase takes the links whose game or event
+    is not stored."""
+
+    def test_it_takes_the_record_and_its_entries_and_nothing_else(self, client, world, links):
+        from storage import share_storage
+        assert share_storage.delete_share(links["a1"]["id"]) is True
+
+        assert share_files(world["root"]) == sorted(
+            links[name]["id"] for name in ("a1_off", "a2", "event", "b1"))
+        index = share_index(world["root"])
+        assert entries_naming(index, links["a1"]) == []
+        assert index["byGame"][GAME_A1] == [links["a1_off"]["id"]]
+        assert share_storage.delete_share(links["a1"]["id"]) is False
+
+    def test_the_record_goes_before_its_entries(self, world, links, monkeypatch):
+        """Stopped in between, it leaves entries that lead nowhere and not a
+        link that a rebuilt look-up file would open again."""
+        from storage import share_storage
+
+        def refuse(index):
+            raise OSError("no space left on the device")
+        monkeypatch.setattr(share_storage._index, "save", refuse)
+        with pytest.raises(OSError):
+            share_storage.delete_share(links["a1"]["id"])
+
+        assert links["a1"]["id"] not in share_files(world["root"])
+
+    def test_a_damaged_record_is_deleted_like_any_other(self, world, links, damage):
+        from storage import share_storage
+        damage(record_of(world["root"], links["a1"]))
+
+        assert share_storage.delete_share(links["a1"]["id"]) is True
+
+        assert links["a1"]["id"] not in share_files(world["root"])
+        assert entries_naming(share_index(world["root"]), links["a1"]) == []
 
 
 def test_storage_that_no_fixture_redirects_is_not_the_checkouts():

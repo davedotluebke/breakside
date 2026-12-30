@@ -1896,6 +1896,32 @@ class TestLinksAndInvitesTheAccountMade:
         # Still only the one on the team that carries on.
         assert "1 public share link you created stay live" in self._warnings(client, SOLO)
 
+    @pytest.mark.parametrize("damage", [
+        lambda record: record.chmod(0),
+        lambda record: record.write_text('{"id": "share_'),
+        lambda record: record.write_bytes(b"\xff\xfe\x00"),
+        lambda record: record.write_text("[]"),
+    ], ids=["may not be read", "is torn", "is not text", "is no record"])
+    def test_a_link_whose_record_is_damaged_stops_neither_look_nor_deletion(
+        self, client, seeded, monkeypatch, no_supabase_calls, damage
+    ):
+        """Whoever made it. The account's other link is counted, stays, and
+        no longer names the account."""
+        from storage import share_storage
+
+        kept, = share_storage.list_game_shares(CO_GAME)
+        broken = share_storage.create_share_link(SHARED_GAME, seeded["shared_team"], VIEWER["id"])
+        record = seeded["data_dir"] / "shares" / f"{broken['id']}.json"
+        damage(record)
+
+        assert "1 public share link you created stay live" in self._warnings(client, SOLO)
+
+        _allow_auth_delete(monkeypatch)
+        response = client.request("DELETE", "/api/auth/me?confirm_erase_teams=true")
+        assert response.status_code == 200, response.text
+        assert share_storage.get_share(kept["id"])["createdBy"].startswith("deleted-user-")
+        assert record.exists()
+
     def test_an_invite_made_for_a_team_the_account_has_left_goes_with_it(
         self, client, seeded, monkeypatch, no_supabase_calls
     ):
