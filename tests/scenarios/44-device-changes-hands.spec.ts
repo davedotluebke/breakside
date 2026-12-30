@@ -563,8 +563,10 @@ test.describe('The app, opened by the account whose copy the device holds', () =
 
   test('keeps it when the address carries another account\'s session, and is not asked about it', async ({ page }) => {
     // Such an address signs nobody in (40-sign-in-return.spec.ts), so the
-    // device has not changed hands.
-    const { api } = await setUp(page);
+    // device has not changed hands. The server is out of reach: with it there
+    // the app sends the unsent change, as it should, and nothing is left to
+    // find on the device.
+    const { api } = await setUp(page, { reachable: false });
     const dialogs = captureDialogs(page);
     await aUsedDevice(page, { owner: idOf(SAM), session: SAM, unsent: true, personal: true });
 
