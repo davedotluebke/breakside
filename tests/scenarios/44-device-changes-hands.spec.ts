@@ -1099,17 +1099,29 @@ test.describe('Sign Out in the app', () => {
     expect(heard).toEqual([{ event: 'SIGNED_OUT', teams: null, owner: 'nobody', session: null }]);
   });
 
-  test('asks about changes that another tab of the app left on the device, and Cancel keeps them', async ({ page }) => {
-    // Each tab reads the queue when it starts and writes its own; what a
-    // second tab wrote since is on the device and not in this page's memory.
-    await setUp(page);
-    const answers = { ok: false };
-    const dialogs = captureDialogs(page, answers);
+  /**
+   * Sam's app is open, and a second tab of it has recorded a change. Each tab
+   * reads the queue when it starts and writes its own whole list, so that
+   * change is on the device and not in this page's memory. `own` gives this
+   * page one of its own to send as well.
+   */
+  async function withAnotherTabsChange(page: Page, { own = false } = {}): Promise<void> {
     await aUsedDevice(page, { owner: idOf(SAM), session: SAM });
     await page.goto(`/?${API}`);
     await theTeamsScreen(page);
     await expect(page.locator('#splashScreen')).toHaveCount(0, { timeout: 10_000 });
-    await page.evaluate(([key, queue]) => localStorage.setItem(key, queue), [QUEUE_KEY, QUEUE]);
+    await page.evaluate(async ({ key, queue, own }) => {
+      const sync = await import('/store/sync.js' as string);
+      if (own) sync.addToSyncQueue('player', 'create', 'Wes-7a8b', { id: 'Wes-7a8b', name: 'Wes', number: 9 });
+      localStorage.setItem(key, queue);
+    }, { key: QUEUE_KEY, queue: QUEUE, own });
+  }
+
+  test('asks about changes that another tab of the app left on the device, and Cancel keeps them', async ({ page }) => {
+    await setUp(page);
+    const answers = { ok: false };
+    const dialogs = captureDialogs(page, answers);
+    await withAnotherTabsChange(page);
 
     await page.click('#signOutBtn');
     await expect.poll(() => dialogs.length).toBe(1);
@@ -1136,23 +1148,31 @@ test.describe('Sign Out in the app', () => {
   test('…and does not send its own first, which would write its own list over theirs', async ({ page }) => {
     await setUp(page);
     const dialogs = captureDialogs(page, { ok: false });
-    await aUsedDevice(page, { owner: idOf(SAM), session: SAM });
-    await page.goto(`/?${API}`);
-    await theTeamsScreen(page);
-    await expect(page.locator('#splashScreen')).toHaveCount(0, { timeout: 10_000 });
-    // One change of this page's own, and then what a second tab wrote.
-    await page.evaluate(async ([key, queue]) => {
-      const sync = await import('/store/sync.js' as string);
-      sync.addToSyncQueue('player', 'create', 'Wes-7a8b', { id: 'Wes-7a8b', name: 'Wes', number: 9 });
-      localStorage.setItem(key, queue);
-    }, [QUEUE_KEY, QUEUE]);
+    await withAnotherTabsChange(page, { own: true });
 
     await page.click('#signOutBtn');
     await expect.poll(() => dialogs.length).toBe(1);
     expect(dialogs[0]).toContain('2 changes have not synced to the cloud yet.');
-    expect(dialogs[0]).toContain('1 of them is from another tab of the app.');
+    expect(dialogs[0]).toContain('1 of them is from another tab of the app. Opening the app in a new tab first would let it sync.');
     await expect(page.locator('#signOutBtn')).toBeEnabled();
     expect((await device(page)).queue).toBe(QUEUE);
+  });
+
+  test('…and off line says to open a new tab before reconnecting, not to reconnect first', async ({ page }) => {
+    // Back on line this page sends its own at once, and then writes its list,
+    // by then empty, over what the other tab left.
+    await setUp(page);
+    const dialogs = captureDialogs(page, { ok: false });
+    await withAnotherTabsChange(page, { own: true });
+    await page.context().setOffline(true);
+
+    await page.click('#signOutBtn');
+    await expect.poll(() => dialogs.length).toBe(1);
+    expect(dialogs[0]).toContain("You're offline, and 1 of them is from another tab of the app.");
+    expect(dialogs[0]).toContain('Opening the app in a new tab first, and then reconnecting, would let them sync.');
+    expect(dialogs[0]).not.toContain('Reconnecting first');
+    expect((await device(page)).queue).toBe(QUEUE);
+    await page.context().setOffline(false);
   });
 
   test('takes a second tab of the app along, and that one brings nothing back', async ({ page, context }) => {

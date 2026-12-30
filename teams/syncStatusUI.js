@@ -161,15 +161,20 @@ function whyUnsynced(unsynced, isOnline) {
     if (unsynced.waiting === 0) return setAside;
 
     let aboutWaiting;
-    if (!isOnline) {
-        aboutWaiting = 'You\'re offline. Reconnecting first would let them sync.';
-    } else if (unsynced.elsewhere > 0) {
+    if (unsynced.elsewhere > 0) {
+        // A page that starts now reads the other tab's changes with the list,
+        // and sends them. It has to start before the connection is back: this
+        // page then sends its own at once, and writes its list over theirs.
         const one = unsynced.elsewhere === 1;
-        const which = unsynced.here > 0
-            ? `${unsynced.elsewhere} of them ${one ? 'is' : 'are'}`
-            : (one ? 'It is' : 'They are');
-        aboutWaiting = `${which} from another tab of the app. `
-            + `Opening the app in a new tab first would let ${one ? 'it' : 'them'} sync.`;
+        let which = one ? 'it is' : 'they are';
+        if (unsynced.here > 0) which = `${unsynced.elsewhere} of them ${one ? 'is' : 'are'}`;
+        aboutWaiting = isOnline
+            ? `${which[0].toUpperCase()}${which.slice(1)} from another tab of the app. `
+                + `Opening the app in a new tab first would let ${one ? 'it' : 'them'} sync.`
+            : `You're offline, and ${which} from another tab of the app. `
+                + `Opening the app in a new tab first, and then reconnecting, would let ${unsynced.waiting === 1 ? 'it' : 'them'} sync.`;
+    } else if (!isOnline) {
+        aboutWaiting = 'You\'re offline. Reconnecting first would let them sync.';
     } else {
         aboutWaiting = 'Syncing them just now didn\'t clear them — tap the Online status and use "View / Clear…" to see why.';
     }

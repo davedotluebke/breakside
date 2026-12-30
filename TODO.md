@@ -895,6 +895,16 @@ mostly earns that; the app *shell* does not. Four problems, roughly by severity:
       (`X-Game-Play`, from 1i) has changed. Heavy users' `teamsData` is
       itself a latent quota risk and worth watching.
 
+- [ ] **Two open tabs of the app overwrite each other's waiting changes.**
+      Each page reads the sync queue from the device once, when it starts, and
+      writes its own whole list back at every change (`saveSyncQueue()`,
+      `store/sync.js`). What one tab recorded is gone from the device as soon
+      as the other tab saves, and is lost if the first tab is closed before it
+      has sent it. Sign Out looks for such changes before it erases anything
+      (`waitingElsewhere()`, `auth/deviceData.js`); nothing else does. A page
+      could keep the stored entries it does not know when it saves; the care it
+      needs is that an entry another tab has just sent does not come back.
+
   **Worth knowing about the upgrade path generally:** upgrading does *not* itself
   delete data. `forceAppUpdate()` clears Cache Storage only, and the SW's
   `activate` handler deletes stale *caches*, never localStorage. The risk is

@@ -228,8 +228,10 @@ test('a page can tell the changes another tab of the app wrote from its own', ()
     // One here and one there is not the same as one.
     assert.equal(elsewhere([entry('g-2', 1)], [entry('g-1', 1)]), 1);
     assert.equal(elsewhere([entry('g-1', 1), entry('g-2', 2), entry('g-3', 3)], [entry('g-1', 1)]), 2);
-    // A later change of the same game, made in the other tab.
+    // A later change of the same game, made in the other tab; and an entry of
+    // another kind that goes by the game's id.
     assert.equal(elsewhere([entry('g-1', 9)], [entry('g-1', 1)]), 1);
+    assert.equal(elsewhere([entry('g-1', 1, { type: 'squad' })], [entry('g-1', 1)]), 1);
     // What cannot be read is taken for something this page does not have.
     assert.equal(waitingElsewhere(fakeStorage({ [SYNC_QUEUE_KEY]: '{not json' }), []), 1);
     assert.equal(waitingElsewhere(fakeStorage({ [SYNC_QUEUE_KEY]: '[null]' }), []), 1);
