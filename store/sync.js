@@ -227,8 +227,7 @@ const lastStoredAt = new Map();
 // Players taken off a team on this device, as `{teamId}:{playerId}`
 // (notePlayerTakenOff).
 const takenOffHere = new Set();
-// Teams erased on this device, by id. The server gives no team an erased id
-// again, so an answer that lists one is from before.
+// Teams erased on this device, by id. An answer that lists one is from before.
 const teamsErasedHere = new Set();
 
 // The queue sends nothing before this moment, on the performance.now() clock.
@@ -341,13 +340,24 @@ function noteStored(type, id) {
  * (performance.now()) can be from before a change to the entity made on this
  * device. It can, unless this device knew by then that the change was stored:
  * the change may be waiting still, or its upload and the question crossed. The
- * `updatedAt` in the answer does not tell. A change to a team leaves the one
- * on this device at its old value (syncTeamToCloud). And the server writes its
- * times without a time zone, which are read as local ones here: to a device
- * west of the server, they look hours newer than they are.
+ * `updatedAt` in the answer does not tell. Adding a player to a team or taking
+ * one off leaves the one on this device at its old value, and so does every
+ * upload (syncTeamToCloud). And the server writes its times without a time
+ * zone, which are read as local ones here: to a device west of the server,
+ * they look hours newer than they are.
  */
 function answerMayPredateChange(type, id, askedAt) {
     return hasPendingSync(type, id) || (lastStoredAt.get(`${type}:${id}`) ?? -Infinity) >= askedAt;
+}
+
+/**
+ * Leave out a part of an answer that can be from before a change made here,
+ * and see to it that the next check for updates finds some: what another coach
+ * changed can be in that part, too, and the check has noted it as seen.
+ */
+function passOver(what) {
+    log(`⏭️ Passing over ${what}: the answer can be from before a change made here`);
+    lastSyncCheck.latestUpdate = null;
 }
 
 /**
@@ -2439,7 +2449,7 @@ async function syncUserTeams() {
                     // Taking this over would undo the change on this device,
                     // and the next upload would carry the loss to the server:
                     // a player just added was gone from the stored team.
-                    log(`⏭️ Keeping team ${serverTeam.name}: this device's copy can be newer`);
+                    passOver(`team ${serverTeam.name}`);
                 } else if (serverUpdated > localUpdated) {
                     log(`🔄 Updating team: ${serverTeam.name} (server is newer)`);
                     
@@ -2508,6 +2518,7 @@ async function syncUserTeams() {
                                     // Taken off here, and the answer can be
                                     // from before that: not somebody another
                                     // coach has added.
+                                    passOver(`player ${serverPlayer.name}`);
                                     continue;
                                 }
 
@@ -2542,8 +2553,12 @@ async function syncUserTeams() {
                                     const serverPlayerUpdated = new Date(serverPlayer.updatedAt || 0);
                                     const localPlayerUpdated = new Date(existingPlayer.updatedAt || 0);
                                     
-                                    if (serverPlayerUpdated > localPlayerUpdated
-                                            && !answerMayPredateChange('player', serverPlayer.id, playersAskedAt)) {
+                                    if (serverPlayerUpdated > localPlayerUpdated) {
+                                        if (answerMayPredateChange('player', serverPlayer.id, playersAskedAt)) {
+                                            passOver(`player ${serverPlayer.name}`);
+                                            continue;
+                                        }
+
                                         // Preserve local stats that aren't synced
                                         const localStats = {
                                             totalPointsPlayed: existingPlayer.totalPointsPlayed,

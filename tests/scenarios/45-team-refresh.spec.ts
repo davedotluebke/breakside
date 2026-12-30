@@ -11,7 +11,7 @@
  * stored team as well; a player just taken off was back.
  *
  * Each test puts a refresh into one of these gaps. What another coach changed
- * is still taken over.
+ * is still taken over, if need be by the next refresh.
  */
 import { test, expect, Page } from '@playwright/test';
 import { TEST_PARAMS, BACKEND_URL } from '../helpers/constants';
@@ -127,6 +127,12 @@ async function confirmErase(page: Page) {
 
 const refresh = (page: Page) => page.evaluate(() => (window as any).syncUserTeams());
 
+/** What the app does at every refresh interval: it refreshes if a quick check finds updates. */
+const refreshIfDue = (page: Page) => page.evaluate(async () => {
+  const { checkForUpdates, syncUserTeams } = await import('/store/sync.js' as string);
+  if (await checkForUpdates()) await syncUserTeams();
+});
+
 /** Nothing is left on this device's queue. */
 async function everythingStored(page: Page) {
   await expect
@@ -134,6 +140,10 @@ async function everythingStored(page: Page) {
       { message: 'the uploads never finished', timeout: 15_000 })
     .toBe(0);
 }
+
+/** The team's name, as this device has it. */
+const nameHere = (page: Page, teamId: string): Promise<string> =>
+  page.evaluate(id => (window as any).teams.find((t: any) => t.id === id).name, teamId);
 
 /** All that this device has stored of the team; nothing if it has no such team. */
 function keptHere(page: Page, teamId: string): Promise<string> {
@@ -176,6 +186,13 @@ async function storeElsewhere(page: Page, teamId: string, players: { id: string 
   await store('teams', { ...team, ...changes, playerIds, updatedAt });
 }
 
+/**
+ * The stored team looks newer than the one here, as it does after any change
+ * that the app has not refreshed since. Without this, a refresh of the app's
+ * own could have made the two equal, and there would be nothing to take over.
+ */
+const makeStoredTeamNewer = (page: Page, teamId: string) => storeElsewhere(page, teamId, []);
+
 test.describe('a refresh of the teams', () => {
   test('leaves a team alone while an upload of it is waiting', async ({ page }) => {
     const teamId = await teamWithAlice(page);
@@ -183,6 +200,7 @@ test.describe('a refresh of the teams', () => {
     const upload = await holdUploads(page, TEAM_UPLOADS);
 
     await addPlayer(page, 'Bob', '11', 'MMP');
+    await makeStoredTeamNewer(page, teamId);
     expect((await refresh(page)).success).toBe(true);
     await addPlayer(page, 'Charlie', '3', 'MMP');
     upload.open();
@@ -200,6 +218,7 @@ test.describe('a refresh of the teams', () => {
       const addBob = () => addPlayer(page, 'Bob', '11', 'MMP');
 
       if (asked !== 'before the change') await addBob();
+      await makeStoredTeamNewer(page, teamId);
       const refreshed = refresh(page);
       await answers.answered;
       if (asked === 'before the change') await addBob();
@@ -277,9 +296,9 @@ test.describe('a refresh of the teams', () => {
     const teamId = await teamWithAlice(page);
     await addPlayer(page, 'Bob', '11', 'MMP');
     await everythingStored(page);
+    const answers = await holdAnswers(page, TEAMS_LIST);
     // Another coach saved a line. A line lists its players by name.
     await storeElsewhere(page, teamId, [], { lines: [{ name: 'Zone', players: ['Alice', 'Bob'] }] });
-    const answers = await holdAnswers(page, TEAMS_LIST);
 
     const refreshed = refresh(page);
     await answers.answered;
@@ -349,7 +368,48 @@ test.describe('a refresh of the teams', () => {
 
     expect((await refresh(page)).success).toBe(true);
     expect(await rosterHere(page, teamId)).toEqual(['Alice 8', 'Bob 11']);
-    const here = await page.evaluate(id => (window as any).teams.find((t: any) => t.id === id).name, teamId);
-    expect(here).toBe(`${name} B`);
+    expect(await nameHere(page, teamId)).toBe(`${name} B`);
+  });
+
+  // This device's change is stored, but it does not hear of that for a while.
+  // Another coach's change comes in between: a refresh passes it over with the
+  // rest of the answer, and by the next interval nothing new has happened on
+  // the server. Missed, it would be undone by the next upload from here.
+  test('asks again for a team it passed over', async ({ page }) => {
+    const teamId = await teamWithAlice(page);
+    const { name } = await storedTeam(page, teamId);
+    const uploads = await holdAnswers(page, TEAM_UPLOADS);
+    await addPlayer(page, 'Bob', '11', 'MMP');
+    await uploads.answered;
+    await storeElsewhere(page, teamId, [], { name: `${name} B` });
+
+    await refreshIfDue(page);
+    expect(await nameHere(page, teamId)).toBe(name);
+    uploads.release();
+    await everythingStored(page);
+
+    await expect.poll(async () => {
+      await refreshIfDue(page);
+      return nameHere(page, teamId);
+    }).toBe(`${name} B`);
+  });
+
+  test('asks again for a player it passed over', async ({ page }) => {
+    const teamId = await teamWithAlice(page);
+    const { playerIds: [aliceId] } = await storedTeam(page, teamId);
+    const uploads = await holdAnswers(page, PLAYER_UPLOADS);
+    await giveNumber(page, 'Alice', '8');
+    await uploads.answered;
+    await storeElsewhere(page, teamId, [{ id: aliceId, name: 'Alice', gender: 'FMP', number: 9 }]);
+
+    await refreshIfDue(page);
+    expect(await rosterHere(page, teamId)).toEqual(['Alice 8']);
+    uploads.release();
+    await everythingStored(page);
+
+    await expect.poll(async () => {
+      await refreshIfDue(page);
+      return rosterHere(page, teamId);
+    }).toEqual(['Alice 9']);
   });
 });
