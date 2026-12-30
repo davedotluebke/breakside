@@ -22,7 +22,7 @@ import { authFetch, getSyncStatus, getDeadLetterCount } from '../store/sync.js';
 import { BREAKSIDE_AUTH } from './config.js';
 import { createCaptcha, describeCaptchaError } from './captcha.js';
 import { makeSignOutBackup } from './signOutBackup.js';
-import { makeDeviceData, onArrival, takeOverQuestion, NOBODY } from './deviceData.js';
+import { makeDeviceData, endSession, onArrival, takeOverQuestion, NOBODY, OWNER_KEY } from './deviceData.js';
 import { log } from '../utils/logger.js';
 import { leaveForLanding } from '../utils/landingHop.js';
 
@@ -38,17 +38,18 @@ let authStateListeners = [];
 
 // A session this page turned away, by its access token: its account signed
 // in, found another account's unsent changes on the device, and chose to sign
-// out again (takeSession). The same session is not asked about twice; a new
-// sign-in makes a new session and is asked again.
+// out again (settleStoredSession). The same session is not asked about twice;
+// a new sign-in makes a new session and is asked again.
 let turnedAwayToken = null;
-// The sign-out that follows, while it is on its way.
-let turningAway = null;
 // Set once this page has to be started again for another account. From then
 // on it hands out no session.
 let restarting = false;
+// Set while this page signs out. The sign-in library says that the session is
+// gone before the device is clear; the page says it once both are done
+// (signOut).
+let leaving = false;
 
-/** What the sign-in form is told when the session it made was not taken. */
-const SIGNED_OUT_AGAIN_MESSAGE = 'Signed out again. What this device holds was left as it is.';
+/** What the sign-in form is told when the session it made is settled in a fresh start of the page. */
 const STARTING_AGAIN_MESSAGE = 'One moment: starting again for this account.';
 
 // The sign-in check (./captcha.js): a challenge token for the requests below
@@ -124,22 +125,17 @@ async function initializeAuth() {
             }
         );
         
-        // Get existing session
-        const { data: { session }, error } = await supabaseClient.auth.getSession();
-        
-        if (error) {
-            console.error('Error getting session:', error);
-        } else if (session && !takeSession(session)) {
-            // Not taken: the device holds another account's unsent changes
-            // and the answer was to sign out again. Wait for that, so that
-            // the page goes on as a signed-out one.
-            await turningAway;
-        } else if (session) {
-            // Taken explicitly, here, rather than relying on the
-            // INITIAL_SESSION event the subscription below happens to fire:
-            // whose data the device holds is settled inside takeSession(),
-            // and a data-destruction decision shouldn't hang on supabase-js
-            // emission order.
+        // The session that is stored on this device, if any, and whose data
+        // the device holds. Settled explicitly, here, rather than relying on
+        // the INITIAL_SESSION event the subscription below happens to fire:
+        // a data-destruction decision shouldn't hang on supabase-js emission
+        // order, and this is the one place that can stop and ask.
+        await settleStoredSession();
+        // A page that is starting again goes no further. Its caller would
+        // find nobody signed in and leave for the landing page instead.
+        if (restarting) await new Promise(() => {});
+
+        if (currentUser) {
             log('Auth: Restored session for', currentUser.email);
 
             // Sync user's teams from server on session restore. Run immediately
@@ -168,9 +164,14 @@ async function initializeAuth() {
             })();
         }
         
+        watchForHandOver();
+
         // Listen for auth state changes
         supabaseClient.auth.onAuthStateChange((event, session) => {
             log('Auth state changed:', event);
+            // A page that is starting again settles things there. One that is
+            // signing out says so itself, once the device is clear (signOut).
+            if (restarting || leaving) return;
             // Supabase fires transient events (INITIAL_SESSION, TOKEN_REFRESHED,
             // etc.) that can carry a null session; don't let those clobber a
             // valid in-memory session and flip isAuthenticated() to false
@@ -180,8 +181,7 @@ async function initializeAuth() {
                 // landing back on the app, or a restore on boot — settles who
                 // this device belongs to now, in takeSession(). One that is
                 // not taken is not announced either: the page is starting
-                // again for it, or it is being signed out again and
-                // SIGNED_OUT follows.
+                // again for it, or turned it away.
                 if (!takeSession(session)) return;
             } else if (event === 'SIGNED_OUT') {
                 currentSession = null;
@@ -189,14 +189,7 @@ async function initializeAuth() {
             }
             // else: spurious null session — keep the existing one.
 
-            // Notify listeners
-            authStateListeners.forEach(listener => {
-                try {
-                    listener(event, currentUser);
-                } catch (e) {
-                    console.error('Auth listener error:', e);
-                }
-            });
+            announce(event);
         });
         
         authInitialized = true;
@@ -206,6 +199,17 @@ async function initializeAuth() {
         console.error('Auth initialization failed:', error);
         authInitialized = true;
     }
+}
+
+/** Tell whoever asked to hear of changes (onAuthStateChange). */
+function announce(event) {
+    authStateListeners.forEach(listener => {
+        try {
+            listener(event, currentUser);
+        } catch (e) {
+            console.error('Auth listener error:', e);
+        }
+    });
 }
 
 // =============================================================================
@@ -225,6 +229,25 @@ function isAuthenticated() {
 // =============================================================================
 
 /**
+ * What to do with a session that has arrived, by the rules in ./deviceData.js,
+ * and how many of another account's unsent changes are in its way. Decides
+ * and touches nothing.
+ */
+function weigh(session) {
+    const arrivingId = session?.user?.id || null;
+    const state = arrivingId ? deviceData.whose(arrivingId) : 'another';
+    const unsynced = state === 'another' ? deviceData.unsyncedCount() : 0;
+    const decision = onArrival({
+        pageUserId: currentUser?.id || null,
+        arrivingUserId: arrivingId,
+        turnedAway: !!turnedAwayToken && session?.access_token === turnedAwayToken,
+        state,
+        unsynced,
+    });
+    return { decision, unsynced };
+}
+
+/**
  * Take a session as this page's own, or do not.
  *
  * The one door for every way a session arrives: found at start-up, announced
@@ -233,37 +256,32 @@ function isAuthenticated() {
  * that one account is never shown another's teams and never sends another's
  * unsent changes under its own name (./deviceData.js has the rules).
  *
- * Synchronous on purpose, the question included: nothing else runs between
- * the decision and the session becoming usable.
+ * Synchronous on purpose: nothing else runs between the decision and the
+ * session becoming usable. It never asks. A page that is starting does
+ * (settleStoredSession), so a session that needs a question sends a page that
+ * is already running back to its start.
  *
  * @param {object} session - a session from the sign-in library
+ * @param {object} [opts]
+ * @param {boolean} [opts.mayErase] - somebody agreed to erase another
+ *        account's unsent changes
  * @returns {boolean} true when the session is now this page's own
  */
-function takeSession(session) {
-    // A page on its way to starting again takes nothing more.
+function takeSession(session, { mayErase = false } = {}) {
+    // A page on its way to starting again takes nothing more. Nor does one
+    // whose memory goes with an earlier owner of the device: the stamp may
+    // say that everything is this account's own, and it would be, in a page
+    // that reads it now.
     if (restarting) return false;
-
-    const arriving = session?.user || null;
-    const arrivingId = arriving?.id || null;
-    const state = arrivingId ? deviceData.whose(arrivingId) : 'another';
-    const unsynced = state === 'another' ? deviceData.unsyncedCount() : 0;
-    let decision = onArrival({
-        pageUserId: currentUser?.id || null,
-        arrivingUserId: arrivingId,
-        turnedAway: !!turnedAwayToken && session?.access_token === turnedAwayToken,
-        state,
-        unsynced,
-    });
-
-    if (decision === 'ask') {
-        // The app's rule for anything that erases unsent work: say how much,
-        // and give a way out (compare confirmSignOutWithPending() in
-        // teams/syncStatusUI.js).
-        const question = takeOverQuestion(unsynced, arriving.email, { nobodys: deviceData.owner() === NOBODY });
-        decision = window.confirm(question) ? 'clear' : 'decline';
+    if (handedOver()) {
+        startPageAgain();
+        return false;
     }
 
-    switch (decision) {
+    const arrivingId = session?.user?.id || null;
+    const { decision } = weigh(session);
+
+    switch (decision === 'ask' && mayErase ? 'clear' : decision) {
         case 'carry-on':
         case 'keep':
             break;
@@ -276,62 +294,169 @@ function takeSession(session) {
             deviceData.takeOver(arrivingId);
             clearLocalDataInMemory();
             break;
+        case 'ask':
         case 'restart':
             startPageAgain();
-            return false;
-        case 'decline':
-            turnedAwayToken = session.access_token || null;
-            turnAway();
             return false;
         default:   // 'refuse'
             return false;
     }
 
     currentSession = session;
-    currentUser = arriving;
+    currentUser = session.user;
+    memoryGoesWith = deviceData.owner();
     // A copy kept at an earlier sign-out stays only for the account it
     // belongs to: that is the mis-tap it exists to undo (./signOutBackup.js).
     signOutBackup.reconcileSignIn(arrivingId);
     return true;
 }
 
+// A no that comes back sooner than this was not a person's: nobody reads two
+// paragraphs that fast.
+const SOONER_THAN_ANYONE_MS = 200;
+
+/**
+ * Settle the session a starting page finds on this device: take it, or, when
+ * the device holds another account's unsent changes, ask first, and sign it
+ * out again if the answer is no.
+ *
+ * The question is for a person, and a page that nobody is looking at has none
+ * to put it to. Some browsers answer in their place: Chrome returns no at
+ * once from a tab that is not the one in front. Taken for an answer, that
+ * would sign out whoever is just signing in, in the tab that is. So the page
+ * asks once it is in view, and a no that came back at once is put again when
+ * somebody is at the page; what comes back then counts.
+ *
+ * Other tabs go on while this one waits, so everything is read again after
+ * each wait and each answer, and an answer counts only for the question it
+ * was given to.
+ */
+async function settleStoredSession() {
+    let attended = document.visibilityState === 'visible';
+    let browserAnswered = false;
+    let answered = null;        // { matter, yes }
+
+    for (;;) {
+        const { data, error } = await supabaseClient.auth.getSession();
+        if (error) console.error('Error getting session:', error);
+        const session = error ? null : data?.session;
+        if (!session) return;
+
+        const { decision, unsynced } = weigh(session);
+        if (decision !== 'ask') {
+            takeSession(session);
+            return;
+        }
+
+        // The app's rule for anything that erases unsent work: say how much,
+        // and give a way out (compare confirmSignOutWithPending() in
+        // teams/syncStatusUI.js).
+        const question = takeOverQuestion(unsynced, session.user.email, { nobodys: deviceData.owner() === NOBODY });
+        const matter = `${session.user.id} ${question}`;
+        if (answered?.matter === matter) {
+            if (answered.yes) takeSession(session, { mayErase: true });
+            else await turnAway(session);
+            return;
+        }
+
+        if (!attended) {
+            await somebodyAtThePage();
+            attended = true;
+            continue;
+        }
+        const asked = performance.now();
+        const yes = window.confirm(question);
+        if (!yes && !browserAnswered && performance.now() - asked < SOONER_THAN_ANYONE_MS) {
+            browserAnswered = true;
+            await somebodyAtThePage();
+            continue;
+        }
+        answered = { matter, yes };
+    }
+}
+
+/**
+ * Resolves at the next sign of a person at this page: it comes into view or
+ * to the front, or is clicked, touched or typed at.
+ */
+function somebodyAtThePage() {
+    return new Promise((resolve) => {
+        const signs = [
+            [document, 'visibilitychange'], [window, 'focus'], [window, 'pointerdown'], [window, 'keydown'],
+        ];
+        const look = (event) => {
+            // The first of these is also what a page going out of view fires.
+            if (event.type === 'visibilitychange' && document.visibilityState !== 'visible') return;
+            signs.forEach(([target, sign]) => target.removeEventListener(sign, look));
+            resolve();
+        };
+        signs.forEach(([target, sign]) => target.addEventListener(sign, look));
+    });
+}
+
 /**
  * Sign the arriving account out again and leave what the device holds as it
  * is. Only this device's session: the account's other devices stay signed in.
  */
-function turnAway() {
+async function turnAway(session) {
     log('Auth: signing out again, the local data stays for the account it belongs to');
-    turningAway = Promise.resolve()
-        .then(() => supabaseClient?.auth.signOut({ scope: 'local' }))
-        .catch((e) => { console.warn('Could not sign out again:', e); });
-    return turningAway;
+    turnedAwayToken = session.access_token || null;
+    const { ended, error } = await endSession(supabaseClient.auth, { scope: 'local' });
+    if (!ended || error) console.warn('Signing out again did not go smoothly:', error);
 }
 
 /**
- * Start the page again, because the session now belongs to another account
- * than the one this page was started for. What the page holds in memory is
- * the first account's; the new page settles whose the device is before it
- * loads anything (takeSession at start-up).
+ * Whether the device changed hands since this page read what it holds in
+ * memory: the account it was for signed out in another tab, or another one
+ * took the device over there. The sign-in library tells the other tabs as it
+ * happens, but a page that is asleep (a tab the browser froze, a page kept
+ * for the Back button) hears nothing, and wakes with the first account's
+ * teams still on its screen.
+ *
+ * A stamp that is missing altogether is no change of hands: a browser that
+ * keeps none, or lost it with everything else, says nothing about whose this
+ * page is.
+ */
+function handedOver() {
+    const stamp = deviceData.owner();
+    return stamp !== null && stamp !== memoryGoesWith;
+}
+
+/** Look whether the device changed hands whenever this page may have missed it, and when another tab says so. */
+function watchForHandOver() {
+    const look = () => { if (currentUser && handedOver()) startPageAgain(); };
+    window.addEventListener('pageshow', look);
+    document.addEventListener('visibilitychange', look);
+    window.addEventListener('storage', (e) => { if (e.key === OWNER_KEY || e.key === null) look(); });
+}
+
+/**
+ * Start the page again, because the session or the device now belongs to
+ * another account than the one this page was started for. What the page holds
+ * in memory is the first account's; the new page settles whose the device is
+ * before it loads anything (settleStoredSession).
  */
 function startPageAgain() {
     if (restarting) return;
     restarting = true;
-    log('Auth: the session now belongs to another account; starting the page again');
+    log('Auth: this page was started for another account; starting it again');
     window.location.reload();
 }
 
 /**
  * A session is handed out only while it is for the account this page runs
- * for. The sign-in library keeps its session where every tab of this browser
- * can replace it, so the one it returns can be another account's, and what
- * this page holds in memory must not be sent under that name.
+ * for, and the device is still that account's. The sign-in library keeps its
+ * session where every tab of this browser can replace it, so the one it
+ * returns can be another account's, and what this page holds in memory must
+ * not be sent under that name.
  *
  * @param {object|null} session
  * @returns {object|null} the session, or null while the page starts again
  */
 function ownSession(session) {
-    const id = session?.user?.id;
-    if (!session || !currentUser || !id || id === currentUser.id) return session || null;
+    if (!session || !currentUser) return session || null;
+    const id = session.user?.id;
+    if ((!id || id === currentUser.id) && !handedOver()) return session;
     startPageAgain();
     return null;
 }
@@ -567,6 +692,12 @@ const deviceData = makeDeviceData({
     warn: (...args) => console.warn(...args),
 });
 
+// The stamp the device carried when this page read what it holds in memory.
+// The store and sync modules read the local data as they load, which is
+// before this line runs: whose it was then is whose it is in this page,
+// whatever another tab makes of the device afterwards (handedOver).
+let memoryGoesWith = deviceData.owner();
+
 /**
  * Is there work on this device that the cloud does not have?
  *
@@ -641,38 +772,55 @@ const CLIP_DELETION_WAIT_MS = 1500;
  * teams and games, and also the saved narration clips with the switch that
  * keeps them, the cached team icons and an unsent feedback draft
  * (deviceData.leave). The device is nobody's until the next sign-in.
+ *
+ * The session goes first. Once it is off the device, nobody can open this app
+ * as this account again, whatever becomes of the page in the seconds the rest
+ * takes, and what is left behind falls under the rules for another account's
+ * data. The page's own listeners hear of it last, when the device is clear:
+ * they leave for the landing page.
+ *
+ * @throws when the session could not be taken off this device. Nothing was
+ *         cleared then, and the page goes on as it was.
  */
 async function signOut() {
+    await leaveDevice();
+}
+
+/**
+ * @param {object} [opts]
+ * @param {boolean} [opts.regardless] - clear the device even if the session
+ *        could not be taken off it
+ */
+async function leaveDevice({ regardless = false } = {}) {
     // Stop auto-sync polling
     if (typeof window.stopAutoSync === 'function') {
         window.stopAutoSync();
     }
 
-    // Clear local data to prevent leaking between accounts
-    log('Clearing local data...');
-    const clipsGone = deviceData.leave({ userId: currentUser?.id || null, unsynced: hasUnsyncedWork() });
-    clearLocalDataInMemory();
-    await Promise.race([clipsGone, new Promise(resolve => setTimeout(resolve, CLIP_DELETION_WAIT_MS))]);
-
-    if (!supabaseClient) {
-        currentSession = null;
-        currentUser = null;
-        return;
-    }
-    
+    const userId = currentUser?.id || null;
+    leaving = true;
     try {
-        const { error } = await supabaseClient.auth.signOut();
-        if (error) throw error;
-        
+        if (supabaseClient) {
+            const { ended, error } = await endSession(supabaseClient.auth);
+            if (error) console.warn('Signing out did not go smoothly:', error);
+            if (!ended && !regardless) {
+                if (typeof window.startAutoSync === 'function') window.startAutoSync();
+                throw new Error('this browser did not let the app take the sign-in off this device. Please try again.');
+            }
+        }
+
+        // Clear local data to prevent leaking between accounts
+        log('Clearing local data...');
+        const clipsGone = deviceData.leave({ userId, unsynced: hasUnsyncedWork() });
+        clearLocalDataInMemory();
+        memoryGoesWith = deviceData.owner();
         currentSession = null;
         currentUser = null;
-        
-    } catch (error) {
-        console.error('Sign out error:', error);
-        // Clear state anyway
-        currentSession = null;
-        currentUser = null;
+        await Promise.race([clipsGone, new Promise(resolve => setTimeout(resolve, CLIP_DELETION_WAIT_MS))]);
+    } finally {
+        leaving = false;
     }
+    announce('SIGNED_OUT');
 }
 
 /**
@@ -684,12 +832,19 @@ async function signOut() {
  * to any more, and leaving a verbatim copy of the rosters on the device is
  * exactly what deleting the account was supposed to prevent.
  *
+ * Does not throw: the account is gone, and an error here would read as if it
+ * were not.
+ *
  * Called only by teams/accountDeletion.js, and only after DELETE
  * /api/auth/me has returned 200. A failed delete must NOT come through here:
  * the account still exists and the user is still signed in to it.
  */
 async function signOutAfterAccountDeletion() {
-    await signOut();
+    try {
+        await leaveDevice({ regardless: true });
+    } catch (e) {
+        console.warn('Could not clear this device after account deletion:', e);
+    }
     try {
         // Spelled literally rather than via the constant above: ownership of
         // this key is moving to auth/signOutBackup.js (in flight on the
@@ -797,12 +952,12 @@ async function signIn(email, password) {
         // while the call above was still running, and here once more in
         // case that order ever changes. It settles whose data the device
         // holds, and the previous coach's sign-out snapshot, before any of
-        // the sync work below can fail and leave either sitting there. If
-        // the session was not taken (the device holds another account's
-        // unsent changes, and the answer was to sign out again), there is
-        // nothing to carry on with.
+        // the sync work below can fail and leave either sitting there. A
+        // session that was not taken is settled by a fresh start of the
+        // page, which is on its way: the device holds another account's
+        // unsent changes, and somebody has to be asked.
         if (!takeSession(data.session)) {
-            return { user: null, error: { message: restarting ? STARTING_AGAIN_MESSAGE : SIGNED_OUT_AGAIN_MESSAGE } };
+            return { user: null, error: { message: STARTING_AGAIN_MESSAGE } };
         }
 
         // Sync user to backend

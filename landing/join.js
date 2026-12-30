@@ -509,9 +509,8 @@ switchAccountBtn?.addEventListener('click', async () => {
         // one's. False: there are changes on the device that never reached
         // the server, and the visitor chose to stay signed in.
         const left = await window.BREAKSIDE_LEAVE_DEVICE.signOutAndLeave({
+            auth: supabaseClient.auth,
             userId: currentUser?.id || null,
-            signOut: () => supabaseClient.auth.signOut(),
-            signedIn: async () => !!(await supabaseClient.auth.getSession()).data?.session,
         });
         if (left) {
             updateUIForUser(null);
@@ -550,7 +549,7 @@ async function initialize() {
     // visitor went (landing/inviteCode.js). The note is taken here, on every
     // load and whatever it says: it counts only for the invite this address
     // names, only for a few minutes, and only once.
-    let finishJoinOnReturn = !!window.BREAKSIDE_INVITE_CODE
+    const backFromGoogle = !!window.BREAKSIDE_INVITE_CODE
         && window.BREAKSIDE_INVITE_CODE.takeReturn(localStorage, inviteCode, Date.now());
 
     if (!inviteCode) {
@@ -569,32 +568,23 @@ async function initialize() {
             updateUIForUser(session.user);
 
             // Back from Google for this invite: finish the join they asked
-            // for. Anyone else who arrives signed in is shown the invite and
-            // the Join Team button.
-            if (finishJoinOnReturn) {
-                finishJoinOnReturn = false;
-                redeemInvite();
-            }
+            // for. The session that came with them is in place by now: the
+            // sign-in library reads the address before it answers. Anyone
+            // else who arrives signed in is shown the invite and the Join
+            // Team button.
+            if (backFromGoogle) redeemInvite();
         } else {
             // The sign-in forms are what this visitor sees.
             prepareSignInCheck();
         }
 
-        // Listen for auth changes, to show who is signed in. A SIGNED_IN
-        // here is not by itself a reason to join: the sign-in library
-        // announces the session it already holds every time the page comes
-        // back into view, and when another tab signs in. The one sign-in
-        // this listener finishes is the return from Google, when its session
-        // had not arrived yet as the page looked for one above.
+        // Listen for auth changes, to show who is signed in, and for nothing
+        // else. A sign-in announced here is no reason to join: the sign-in
+        // library announces the session it already holds every time the page
+        // comes back into view, and whoever signs in in another tab.
         supabaseClient.auth.onAuthStateChange((event, session) => {
             console.log('Auth state changed:', event);
-            if (session?.user) {
-                updateUIForUser(session.user);
-                if (event === 'SIGNED_IN' && finishJoinOnReturn) {
-                    finishJoinOnReturn = false;
-                    redeemInvite();
-                }
-            }
+            if (session?.user) updateUIForUser(session.user);
         });
 
     } catch (error) {

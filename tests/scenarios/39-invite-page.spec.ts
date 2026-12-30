@@ -21,7 +21,7 @@
 import { test, expect, Page } from '@playwright/test';
 import { BACKEND_URL } from '../helpers/constants';
 import { AuthServiceOptions, keepToThisMachine, stubAuthService } from '../helpers/authService';
-import { signedInAlready, typeInto } from '../helpers/authPages';
+import { signedInAlready, signInInThisTab, typeInto } from '../helpers/authPages';
 
 const API = `api=${encodeURIComponent(BACKEND_URL)}`;
 const CORS = { 'access-control-allow-origin': '*' };
@@ -165,6 +165,30 @@ test.describe('A visitor who signs in on the page', () => {
     expect(joined).toEqual(['/api/invites/ABCD1234/redeem']);
     // What the page kept while the visitor was away is used up.
     expect(await page.evaluate(() => localStorage.getItem('pendingInviteCode'))).toBeNull();
+  });
+
+  test('with Google, and comes back without an account: a sign-in elsewhere afterwards joins nothing', async ({ page, context }) => {
+    const { joined } = await setUp(page);
+    await page.goto(`/landing/join.html?code=ABCD1234&${API}`);
+    await expect(page.locator('#googleSignInBtn')).toBeVisible();
+    // The note the page leaves itself as its visitor goes; at Google they
+    // press Cancel, and the sign-in service sends them back with that.
+    await page.evaluate(() => (window as any).BREAKSIDE_INVITE_CODE.keepForReturn(localStorage, 'ABCD1234', Date.now()));
+    const failed = 'error=access_denied&error_description=The+user+denied+the+request';
+    const back = settled(page);
+    await page.goto(`/landing/join.html?code=ABCD1234&${API}&${failed}#${failed}`);
+    await back;
+    await expect(page.locator('#authSection')).toBeVisible();
+
+    const front = await context.newPage();
+    await setUp(front, { accept: ['correct horse battery'] });
+    await signInInThisTab(front, 'sam@example.org', 'correct horse battery');
+
+    // The invite page shows who is signed in now, and waits to be asked.
+    await expect(page.locator('#userEmailDisplay')).toHaveText('sam@example.org');
+    await expect(page.locator('#joinTeamBtn')).toBeEnabled();
+    await aMoment(page);
+    expect(joined).toEqual([]);
   });
 
   test('with Google, for one invite: does not join another opened afterwards', async ({ page }) => {

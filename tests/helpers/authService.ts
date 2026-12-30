@@ -15,6 +15,10 @@
  *   POST /token?grant_type=password  400 invalid_credentials, so the page
  *                                    stays where it is; a password listed in
  *                                    `accept` gets a session instead
+ *   POST /token?grant_type=refresh_token
+ *                                    a new session for the account whose
+ *                                    refresh token it is; 400
+ *                                    refresh_token_not_found for any other
  *   POST /recover                    {}
  *   POST /resend                     {}
  *   POST /verify                     a session for a token hash listed in
@@ -178,6 +182,15 @@ export async function stubAuthService(page: Page, options: AuthServiceOptions = 
         code: 400,
         error_code: 'invalid_credentials',
         msg: 'Invalid login credentials',
+      });
+    }
+    if (call.method === 'POST' && call.path === '/token' && call.query.includes('grant_type=refresh_token')) {
+      const whose = ['sam@example.org', SECOND_ACCOUNT].find(email => sessionFor(email).refresh_token === body?.refresh_token);
+      if (whose) return json(route, 200, sessionFor(whose));
+      return json(route, 400, {
+        code: 400,
+        error_code: 'refresh_token_not_found',
+        msg: 'Invalid Refresh Token: Refresh Token Not Found',
       });
     }
     if (call.method === 'POST' && call.path === '/recover') return json(route, 200, {});

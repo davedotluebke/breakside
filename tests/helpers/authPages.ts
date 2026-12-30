@@ -60,6 +60,22 @@ export async function signedInAlready(page: Page, email = 'sam@example.org') {
   });
 }
 
+/**
+ * Sign in, in this tab, the way the sign-in library does it for any page of
+ * the site: it keeps the session where every tab of the browser finds it, and
+ * tells the others. The password has to be one the stand-in service accepts.
+ */
+export async function signInInThisTab(page: Page, email: string, password: string) {
+  await openLandingPage(page);
+  const error = await page.evaluate(async ([who, secret]) => {
+    // The landing page's own client, a top-level const of a classic script.
+    // @ts-ignore
+    const answer = await supabaseClient.auth.signInWithPassword({ email: who, password: secret });
+    return answer.error?.message || null;
+  }, [email, password]);
+  expect(error).toBeNull();
+}
+
 /** The join page for an invite that exists only in this test. */
 export async function openJoinPage(page: Page) {
   await page.route('**/api/invites/ABCD1234/info', route => route.fulfill({

@@ -215,6 +215,10 @@ test('a list that cannot be read counts as unsent work, so that someone is asked
     assert.equal(harness(fakeStorage({ [SYNC_QUEUE_KEY]: '{not json' })).device.unsyncedCount(), 1);
     assert.equal(harness(fakeStorage({ [SYNC_QUEUE_KEY]: '{"type":"game"}' })).device.unsyncedCount(), 1);
     assert.equal(harness(fakeStorage({ [SYNC_QUEUE_KEY]: 'null', [DEAD_LETTER_KEY]: '7' })).device.unsyncedCount(), 2);
+    // The browser itself may refuse to read one.
+    const refusing = fakeStorage();
+    refusing.getItem = (key) => { if (key === SYNC_QUEUE_KEY) throw new Error('The storage is locked'); return null; };
+    assert.equal(harness(refusing).device.unsyncedCount(), 1);
 });
 
 // ── What to do with a session that arrives ──────────────────────────────

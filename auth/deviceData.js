@@ -15,10 +15,11 @@
  *      (takeOver). When the copy holds changes that never reached the
  *      server, the caller asks first (unsyncedCount, onArrival).
  *   3. Leaving on purpose (Sign Out, Switch account, deleting the account)
- *      removes the copy there and then, with what else on the device is one
- *      person's (leave), and stamps the device as nobody's. Whatever a page
- *      still open in another tab writes back after that falls under rule 2
- *      for whoever signs in next, the same account included.
+ *      ends the session on the device for certain (endSession), then removes
+ *      the copy with what else on the device is one person's (leave), and
+ *      stamps the device as nobody's. Whatever a page still open in another
+ *      tab writes back after that falls under rule 2 for whoever signs in
+ *      next, the same account included.
  *
  * What "one person's" covers besides the copy: the cached team icons, an
  * unsent feedback draft, the note an invite page leaves for its own return,
@@ -162,6 +163,64 @@ export function leaveQuestion(unsynced) {
         + 'Sign out anyway?';
 }
 
+/** How long a sign-out waits for the sign-in library before it goes on without it. */
+const SIGN_OUT_WAIT_MS = 5000;
+
+/**
+ * End the session on this device, for certain.
+ *
+ * The sign-in library takes its session off the device when it signs out,
+ * whether or not its request to the service gets through, with one exception:
+ * a session that has run out is renewed first, and when that fails, as it does
+ * with no network, the library gives up and leaves the session where it is.
+ * The device then looks signed out until the next page that has a network
+ * renews it. It is also in no hurry: with no network it goes on trying for
+ * close to half a minute.
+ *
+ * So this asks the library, waits a few seconds at most, and takes the
+ * session off the device itself if it is still there, the library's own way:
+ * the other open pages are told. A renewal still on its way does not bring
+ * the session back, because the library drops one whose session was removed
+ * meanwhile.
+ *
+ * `storage`, `storageKey` and `_removeSession` are the library's own and not
+ * part of its documented surface. The library is a pinned copy in vendor/,
+ * and tests/unit/endSession.test.mjs runs this against that copy.
+ *
+ * @param {object} auth - the sign-in library's auth client (supabaseClient.auth)
+ * @param {object} [options] - passed on to its signOut(): { scope: 'local' }
+ *        ends this device's session and leaves the account's others alone
+ * @param {number} [waitMs]
+ * @returns {Promise<{ended: boolean, error: object|null}>} ended: no session
+ *          is left on this device. error: what went wrong on the way, if
+ *          anything did; the service may not have been told.
+ */
+export async function endSession(auth, options, waitMs = SIGN_OUT_WAIT_MS) {
+    let timer = null;
+    const outOfTime = new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ error: new Error('The sign-in service did not answer in time') }), waitMs);
+    });
+    const asked = Promise.resolve()
+        .then(() => auth.signOut(options))
+        .catch((e) => ({ error: e }));
+    const error = (await Promise.race([asked, outOfTime]))?.error || null;
+    clearTimeout(timer);
+
+    try {
+        if (await holdsSession(auth) && typeof auth._removeSession === 'function') await auth._removeSession();
+        if (await holdsSession(auth)) await auth.storage.removeItem(auth.storageKey);
+        return { ended: !(await holdsSession(auth)), error };
+    } catch (e) {
+        return { ended: false, error: e };
+    }
+}
+
+/** Whether the sign-in library finds anything where it keeps its session. */
+async function holdsSession(auth) {
+    const stored = await auth.storage.getItem(auth.storageKey);
+    return stored !== null && stored !== undefined;
+}
+
 /**
  * Build the controls over an injected storage.
  *
@@ -201,14 +260,18 @@ export function makeDeviceData({
         }
     }
 
-    /** How many entries a stored list holds. One that cannot be read counts as one. */
+    /**
+     * How many entries a stored list holds. One that cannot be read, by the
+     * browser or as a list, counts as one.
+     */
     function listLength(key) {
-        const raw = read(key);
-        if (raw === null || raw === undefined) return 0;
         try {
+            const raw = storage.getItem(key);
+            if (raw === null || raw === undefined) return 0;
             const parsed = JSON.parse(raw);
             return Array.isArray(parsed) ? parsed.length : 1;
         } catch (e) {
+            warn(`Could not read ${key}; counting it as unsent work:`, e);
             return 1;
         }
     }

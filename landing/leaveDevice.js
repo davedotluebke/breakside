@@ -5,10 +5,10 @@
  * The landing page and the invite page each have a button that ends the
  * session (Sign Out, Switch account). What the app keeps on the device for
  * the account goes with it: the copy of teams and games, saved narration
- * clips, cached team icons, an unsent feedback draft. The rules, and the one
- * list of what that is, are the app's own module, /auth/deviceData.js; this
- * file only loads it for a page of classic scripts and puts the page's
- * question in front of it.
+ * clips, cached team icons, an unsent feedback draft. The rules, the one list
+ * of what that is, and how a session is ended for certain are the app's own
+ * module, /auth/deviceData.js; this file only loads it for a page of classic
+ * scripts and puts the page's question in front of it.
  *
  * Loaded when the button is pressed, not with the page: most visits here
  * never sign out. A page that cannot load it does not sign out either, and
@@ -35,6 +35,7 @@
                     warn: function () { console.warn.apply(console, arguments); },
                 });
                 return {
+                    endSession: deviceData.endSession,
                     leaveQuestion: deviceData.leaveQuestion,
                     device: deviceData.makeDeviceData({
                         storage: window.localStorage,
@@ -54,16 +55,15 @@
 
     /** Thrown when the page could not load what it needs to clear the device. */
     var COULD_NOT_LOAD = "Couldn't sign out just now: this page could not load what it needs to clear this device. Check your connection and try again.";
+    /** Thrown when the session is still on the device afterwards. */
+    var STILL_SIGNED_IN = "Couldn't sign out: this browser did not let the page take the sign-in off this device. Please try again.";
 
     /**
      * Sign out and clear the device.
      *
      * @param {object} how
+     * @param {object} how.auth - the page's sign-in client (supabaseClient.auth)
      * @param {string|null} how.userId - the account signed in on this page
-     * @param {function} how.signOut - the page's own sign-out call; resolves
-     *        to the sign-in library's { error }
-     * @param {function} how.signedIn - resolves to whether the sign-in
-     *        library still holds a session on this device
      * @param {function} [how.ask] - puts a yes-or-no question; window.confirm
      * @returns {Promise<boolean>} true when signed out and cleared; false
      *          when the visitor chose to stay signed in. Rejects when the
@@ -85,15 +85,12 @@
         var unsynced = loaded.device.unsyncedCount();
         if (unsynced > 0 && !ask(loaded.leaveQuestion(unsynced))) return false;
 
-        var result = await how.signOut();
-        // The sign-in library takes its session off this device even when
-        // its request to the service did not get through, and reports the
-        // failure all the same. So go by whether a session is still here:
-        // once it is gone the device is cleared, and while it is here
-        // nothing is.
-        if (await how.signedIn()) {
-            throw (result && result.error) || new Error('Could not sign out. Please try again.');
-        }
+        // The session first: once it is gone from this device, with or
+        // without a word to the service, the device is cleared. While it is
+        // here nothing is.
+        var result = await loaded.endSession(how.auth);
+        if (result.error) console.warn('Signing out did not go smoothly:', result.error);
+        if (!result.ended) throw new Error(STILL_SIGNED_IN);
 
         // Everything in storage goes at once. Deleting saved clips takes the
         // browser a moment longer and carries on by itself; the page waits
@@ -103,5 +100,9 @@
         return true;
     }
 
-    window.BREAKSIDE_LEAVE_DEVICE = { signOutAndLeave: signOutAndLeave, COULD_NOT_LOAD: COULD_NOT_LOAD };
+    window.BREAKSIDE_LEAVE_DEVICE = {
+        signOutAndLeave: signOutAndLeave,
+        COULD_NOT_LOAD: COULD_NOT_LOAD,
+        STILL_SIGNED_IN: STILL_SIGNED_IN,
+    };
 })();

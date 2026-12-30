@@ -768,9 +768,8 @@ signOutBtn?.addEventListener('click', async () => {
         // (leaveDevice.js). False: there are changes on the device that
         // never reached the server, and the visitor chose to stay.
         const left = await window.BREAKSIDE_LEAVE_DEVICE.signOutAndLeave({
+            auth: supabaseClient.auth,
             userId: signedInUser?.id || null,
-            signOut: () => supabaseClient.auth.signOut(),
-            signedIn: async () => !!(await supabaseClient.auth.getSession()).data?.session,
         });
         if (left) updateUIForUser(null);
     } catch (error) {

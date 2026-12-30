@@ -13,21 +13,25 @@
  *     changes that never reached the server, it is asked first, and may sign
  *     out again and leave them.
  *   - The same account keeps its copy, unsent changes included.
+ *   - Only a person answers that question: a page in the background waits
+ *     until it is looked at.
  *   - A page that is running for one account does not carry on under
- *     another's session: it starts again.
+ *     another's session, nor once the device is no longer that account's:
+ *     it starts again.
  *   - Signing out clears the device wherever the button is: in the app, on
  *     the landing page, on an invite page. Saved narration clips and the
- *     switch that keeps them go too.
+ *     switch that keeps them go too. It ends the session on the device with
+ *     or without a network.
  *
  * The sign-in service and the API are stand-ins; nothing here leaves the
  * machine.
  */
-import { test, expect, Page } from '@playwright/test';
+import { test, expect, Page, Route } from '@playwright/test';
 import { BACKEND_URL } from '../helpers/constants';
 import {
   SECOND_ACCOUNT, callsTo, keepToThisMachine, sampleUser, sessionFor, stubAuthService,
 } from '../helpers/authService';
-import { sessionStorageKey } from '../helpers/authPages';
+import { sessionStorageKey, signInInThisTab } from '../helpers/authPages';
 import { goToApp } from '../helpers/app';
 
 const API = `api=${encodeURIComponent(BACKEND_URL)}`;
@@ -157,25 +161,84 @@ async function stubApi(page: Page, { reachable = true } = {}): Promise<ApiCall[]
   return calls;
 }
 
+const PASSWORD = 'correct horse battery';
+
 async function setUp(page: Page, { reachable = true } = {}) {
   await keepToThisMachine(page);
   // Without an override a localhost page talks to port 8000; nothing from a
   // test should reach whatever may be listening there.
   await page.route('http://localhost:8000/**', route => route.abort());
-  const auth = await stubAuthService(page);
+  const auth = await stubAuthService(page, { accept: [PASSWORD] });
   const api = await stubApi(page, { reachable });
   return { auth, api };
 }
 
-/** Collect every native dialog; `answers.ok` says what the next one is told. */
+/** How long a person takes, at the very least, to read a question and press Cancel. */
+const A_QUICK_READER_MS = 400;
+
+/**
+ * Collect every native dialog; `answers.ok` says what the next one is told.
+ * Cancel comes after a moment, as from a person: a "no" that comes back at
+ * once is what a browser gives by itself where it shows no dialogs.
+ */
 function captureDialogs(page: Page, answers = { ok: true }) {
   const seen: string[] = [];
   page.on('dialog', async (d) => {
     seen.push(d.message());
-    await (answers.ok ? d.accept() : d.dismiss());
+    if (answers.ok) return d.accept();
+    await new Promise(resolve => setTimeout(resolve, A_QUICK_READER_MS));
+    await d.dismiss();
   });
   return seen;
 }
+
+/** The sign-in service cannot be reached from this page, until the returned function is called. */
+async function noNetworkToTheService(page: Page) {
+  const service = /\/auth\/v1\//;
+  const refuse = (route: Route) => route.abort();
+  await page.route(service, refuse);
+  return () => page.unroute(service, refuse);
+}
+
+/** The session on the device runs out, as it does on a page that is left open. */
+async function theSessionRunsOut(page: Page) {
+  await page.evaluate((key) => {
+    const session = JSON.parse(localStorage.getItem(key)!);
+    session.expires_at = Math.floor(Date.now() / 1000) - 60;
+    localStorage.setItem(key, JSON.stringify(session));
+  }, await sessionStorageKey(page));
+}
+
+/** The browser refuses to remove the session from its storage. */
+async function theSessionWillNotGo(page: Page) {
+  await page.evaluate((key) => {
+    const remove = Storage.prototype.removeItem;
+    Storage.prototype.removeItem = function (name: string) {
+      if (name === key) throw new Error('The storage is locked');
+      return remove.call(this, name);
+    };
+  }, await sessionStorageKey(page));
+}
+
+/**
+ * Let the test say whether the page is being looked at. The last word holds
+ * across reloads, as it does for a tab that is behind another one.
+ */
+async function controlVisibility(page: Page) {
+  await page.addInitScript(() => {
+    const away = () => { try { return sessionStorage.getItem('test-looked-away') === '1'; } catch { return false; } };
+    Object.defineProperty(Document.prototype, 'visibilityState', { configurable: true, get: () => (away() ? 'hidden' : 'visible') });
+    Object.defineProperty(Document.prototype, 'hidden', { configurable: true, get: away });
+  });
+}
+
+const seen = (page: Page, looking: boolean) => page.evaluate((isLooking) => {
+  if (isLooking) sessionStorage.removeItem('test-looked-away');
+  else sessionStorage.setItem('test-looked-away', '1');
+  document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+}, looking);
+const lookAway = (page: Page) => seen(page, false);
+const lookAt = (page: Page) => seen(page, true);
 
 /** The app is up, on its teams screen, and the list has been drawn. */
 async function theTeamsScreen(page: Page) {
@@ -298,6 +361,125 @@ test.describe('The app, opened by another account than the one whose copy the de
   });
 });
 
+test.describe('The question about unsent changes', () => {
+  test('waits, in a page that starts in the background, until the page is looked at', async ({ page }) => {
+    const { auth, api } = await setUp(page);
+    const dialogs = captureDialogs(page, { ok: true });
+    await controlVisibility(page);
+    await aUsedDevice(page, { owner: idOf(SAM), session: TARA, unsent: true });
+    await lookAway(page);
+
+    await page.goto(`/?${API}`);
+    await aMoment(page);
+
+    // Nobody was asked, so nothing was decided: not the copy, not the session.
+    expect(dialogs).toEqual([]);
+    let now = await device(page);
+    expect(now.teams).toBe(TEAMS);
+    expect(now.queue).toBe(QUEUE);
+    expect(now.owner).toBe(idOf(SAM));
+    expect(callsTo(auth, '/logout')).toEqual([]);
+    expect(await stored(page, await sessionStorageKey(page))).not.toBeNull();
+    expect(api).toEqual([]);
+
+    await lookAt(page);
+    await theTeamsScreen(page);
+    expect(dialogs).toHaveLength(1);
+    expect(dialogs[0]).toContain('This device holds 1 change that another account never synced to the cloud.');
+    now = await device(page);
+    expect(now.queue).toBeNull();
+    expect(now.owner).toBe(idOf(TARA));
+    expectNothingOfTheirsSentAs(api, TARA);
+  });
+
+  test('is not answered for the second coach by a page of the first one\'s that is open behind', async ({ page, context }) => {
+    // Sam's app, with a change that could not be sent, in a tab behind.
+    const { auth } = await setUp(page, { reachable: false });
+    // What a browser says to a dialog from a tab that is not in front.
+    const behind = captureDialogs(page, { ok: false });
+    await controlVisibility(page);
+    await aUsedDevice(page, { owner: idOf(SAM), session: SAM, unsent: true });
+    await page.goto(`/?${API}`);
+    await theTeamsScreen(page);
+    await lookAway(page);
+
+    // Tara signs in, in the tab in front, and opens the app there.
+    const front = await context.newPage();
+    const { auth: frontAuth } = await setUp(front);
+    const inFront = captureDialogs(front, { ok: true });
+    const startedAgain = page.waitForEvent('load');
+    await signInInThisTab(front, TARA, PASSWORD);
+    // The page behind hears of it and starts again, for whoever it is.
+    await startedAgain;
+    await aMoment(page);
+    await front.goto(`/?${API}`);
+    await theTeamsScreen(front);
+    await aMoment(front);
+
+    expect(inFront).toHaveLength(1);
+    expect(behind).toEqual([]);
+    expect(callsTo(auth, '/logout')).toEqual([]);
+    expect(callsTo(frontAuth, '/logout')).toEqual([]);
+    expect(await stored(front, await sessionStorageKey(front))).toContain(tokenOf(TARA));
+    expect((await device(front)).owner).toBe(idOf(TARA));
+
+    // By the time somebody looks at the page behind, there is nothing left
+    // to ask: the device is Tara's.
+    await lookAt(page);
+    await theTeamsScreen(page);
+    expect(behind).toEqual([]);
+    await expect(page.locator('body')).not.toContainText(THEIRS);
+  });
+
+  test('is put again when the browser answered it by itself, once somebody is at the page', async ({ page }) => {
+    // A browser refuses dialogs in a window that is visible but not in front
+    // of the others, too: confirm() comes back at once, with a no.
+    await page.addInitScript(() => {
+      const show = window.confirm.bind(window);
+      const state = { inFront: false, refused: 0 };
+      (window as any).testDialogs = state;
+      window.confirm = (text?: string) => {
+        if (state.inFront) return show(text);
+        state.refused += 1;
+        return false;
+      };
+    });
+    const { auth } = await setUp(page);
+    const dialogs = captureDialogs(page, { ok: true });
+    await aUsedDevice(page, { owner: idOf(SAM), session: TARA, unsent: true });
+
+    await page.goto(`/?${API}`);
+    await expect.poll(() => page.evaluate(() => (window as any).testDialogs.refused)).toBe(1);
+    await aMoment(page);
+    expect(callsTo(auth, '/logout')).toEqual([]);
+    expect((await device(page)).queue).toBe(QUEUE);
+
+    await page.evaluate(() => { (window as any).testDialogs.inFront = true; });
+    await page.mouse.click(5, 5);
+    await theTeamsScreen(page);
+    expect(dialogs).toHaveLength(1);
+    expect((await device(page)).owner).toBe(idOf(TARA));
+  });
+
+  test('ends with a no where the browser never shows a dialog: signed out, and nothing erased', async ({ page }) => {
+    await page.addInitScript(() => { window.confirm = () => false; });
+    const { auth, api } = await setUp(page);
+    await aUsedDevice(page, { owner: idOf(SAM), session: TARA, unsent: true });
+
+    await page.goto(`/?${API}`);
+    await aMoment(page);
+    await page.mouse.click(5, 5);
+    await page.waitForURL(/\/landing\//, { timeout: 10_000 });
+
+    expect(callsTo(auth, '/logout').map(c => c.query)).toEqual(['scope=local']);
+    const now = await device(page);
+    expect(now.teams).toBe(TEAMS);
+    expect(now.queue).toBe(QUEUE);
+    expect(now.owner).toBe(idOf(SAM));
+    expect(api.filter(c => c.bearer === tokenOf(TARA))).toEqual([]);
+  });
+});
+
 test.describe('The app, opened on a device that a sign-out left as nobody\'s', () => {
   test('asks before erasing changes a still-open page wrote back, in words that fit, and Cancel leaves them', async ({ page }) => {
     const { api } = await setUp(page);
@@ -386,6 +568,141 @@ test.describe('A page that is running for one account', () => {
     await expect(page.locator('body')).not.toContainText(THEIRS);
     expect(dialogs).toEqual([]);
     expectNothingOfTheirsSentAs(api, TARA);
+  });
+
+  test('…and when it hears of the other account from another tab', async ({ page, context }) => {
+    const { api } = await setUp(page);
+    const dialogs = captureDialogs(page);
+    await aUsedDevice(page, { owner: idOf(SAM), session: SAM });
+    await page.goto(`/?${API}`);
+    await theTeamsScreen(page);
+
+    const front = await context.newPage();
+    await setUp(front);
+    const startedAgain = page.waitForEvent('load');
+    await signInInThisTab(front, TARA, PASSWORD);
+
+    await startedAgain;
+    await theTeamsScreen(page);
+    await aMoment(page);
+    const now = await device(page);
+    expect(now.owner).toBe(idOf(TARA));
+    expect(now.teams || '').not.toMatch(THEIRS);
+    await expect(page.locator('body')).not.toContainText(THEIRS);
+    expect(dialogs).toEqual([]);
+    expectNothingOfTheirsSentAs(api, TARA);
+  });
+
+  test('is handed nothing when the renewal it asks for brings the other account\'s session', async ({ page }) => {
+    // The sync module asks for a renewed session when the server refuses
+    // the one a request was sent with, and sends that request again.
+    await setUp(page);
+    await aUsedDevice(page, { owner: idOf(SAM), session: SAM });
+    await page.goto(`/?${API}`);
+    await theTeamsScreen(page);
+
+    const startedAgain = page.waitForEvent('load');
+    const renewed = await page.evaluate(async ([key, session]) => {
+      localStorage.setItem(key, session);
+      return JSON.stringify(await (window as any).breakside.auth.forceRefreshSession());
+    }, [await sessionStorageKey(page), JSON.stringify(sessionFor(TARA))]).catch(() => 'null');
+    expect(renewed).toBe('null');
+    await startedAgain;
+  });
+
+  test('does not set its new password on the other account', async ({ page }) => {
+    const { auth } = await setUp(page);
+    await aUsedDevice(page, { owner: idOf(SAM), session: SAM });
+    await page.goto(`/?${API}`);
+    await theTeamsScreen(page);
+
+    const startedAgain = page.waitForEvent('load');
+    const answer = await page.evaluate(async ([key, session, password]) => {
+      localStorage.setItem(key, session);
+      const { error } = await (window as any).breakside.auth.updatePassword(password);
+      return error?.message || 'the password was set';
+    }, [await sessionStorageKey(page), JSON.stringify(sessionFor(TARA)), PASSWORD]).catch(() => 'the page had gone');
+    expect(['Not signed in', 'the page had gone']).toContain(answer);
+    await startedAgain;
+    expect(callsTo(auth, '/user').filter(c => c.method === 'PUT')).toEqual([]);
+  });
+});
+
+test.describe('A page that did not hear that the device changed hands', () => {
+  /** As a sign-out in another page leaves the device, with this page none the wiser. */
+  const signedOutElsewhere = async (page: Page) => page.evaluate(([ownerKey, sessionKey]) => {
+    localStorage.removeItem('teamsData');
+    localStorage.removeItem(sessionKey);
+    localStorage.setItem(ownerKey, 'nobody');
+  }, [OWNER_KEY, await sessionStorageKey(page)]);
+
+  async function samsApp(page: Page) {
+    const { api } = await setUp(page, { reachable: false });
+    await aUsedDevice(page, { owner: idOf(SAM), session: SAM });
+    await page.goto(`/?${API}`);
+    await theTeamsScreen(page);
+    // With the server out of reach, the list is the local copy.
+    await expect(page.locator('#cloudTeamsList')).toContainText('Team A');
+    return api;
+  }
+
+  /** The page has started again, found nobody signed in, and handed over to the landing page. */
+  async function expectNothingOfTheirs(page: Page) {
+    await page.waitForURL(/\/landing\//, { timeout: 10_000 });
+    await expect(page.locator('#loginBtn')).toHaveText(/Sign In/);
+    const now = await device(page);
+    expect(now.teams).toBeNull();
+    expect(now.queue).toBeNull();
+    expect(now.owner).toBe('nobody');
+  }
+
+  test('starts again when the Back button brings it back from memory', async ({ page }) => {
+    await samsApp(page);
+    await signedOutElsewhere(page);
+    await page.evaluate(() => { window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })); });
+    await expectNothingOfTheirs(page);
+  });
+
+  test('starts again when it is looked at', async ({ page }) => {
+    await controlVisibility(page);
+    await samsApp(page);
+    await lookAway(page);
+    await signedOutElsewhere(page);
+    await lookAt(page);
+    await expectNothingOfTheirs(page);
+  });
+
+  test('starts again as soon as another page puts a new stamp on the device', async ({ page, context }) => {
+    await samsApp(page);
+    const other = await context.newPage();
+    await keepToThisMachine(other);
+    await other.goto('/privacy.html');
+    await signedOutElsewhere(other);
+    await expectNothingOfTheirs(page);
+  });
+
+  test('hands out no session for what it still holds', async ({ page }) => {
+    const api = await samsApp(page);
+    api.length = 0;
+    // Another account's stamp, and still the first one's session: whatever
+    // this page would send or save now is not that account's.
+    const headers = await page.evaluate(async ([ownerKey, taras]) => {
+      localStorage.setItem(ownerKey, taras);
+      return JSON.stringify(await (window as any).breakside.auth.getAuthHeaders());
+    }, [OWNER_KEY, idOf(TARA)]).catch(() => 'the page had gone');
+    expect(headers).not.toContain(tokenOf(SAM));
+  });
+
+  test('stays as it is while the device is still its account\'s', async ({ page }) => {
+    await controlVisibility(page);
+    await samsApp(page);
+    await page.evaluate(() => { (window as any).stillThisPage = true; });
+    await lookAway(page);
+    await lookAt(page);
+    await page.evaluate(() => { window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })); });
+    await aMoment(page);
+    expect(await page.evaluate(() => (window as any).stillThisPage)).toBe(true);
+    await expect(page.locator('#cloudTeamsList')).toContainText('Team A');
   });
 });
 
@@ -480,6 +797,46 @@ test.describe('Sign Out on the landing page', () => {
     expect(now.owner).toBe('nobody');
   });
 
+  test('signs out for good when the session has run out and there is no network to renew it', async ({ page }) => {
+    // The one case the sign-in library leaves the session on the device: it
+    // tries to renew it before anything else, and gives up there.
+    await setUp(page);
+    await aUsedDevice(page, { owner: idOf(SAM), session: SAM, personal: true });
+    await openAccountPanel(page);
+    await theSessionRunsOut(page);
+    const backInReach = await noNetworkToTheService(page);
+
+    await page.click('#signOutBtn');
+    await expect(page.locator('#loginBtn')).toHaveText(/Sign In/);
+    const now = await device(page);
+    expect(now.teams).toBeNull();
+    expect(now.draft).toBeNull();
+    expect(now.owner).toBe('nobody');
+
+    // With a network again, whoever holds the device now is nobody.
+    await backInReach();
+    const ready = settled(page);
+    await page.goto('/landing/');
+    await ready;
+    await expect(page.locator('#loginBtn')).toHaveText(/Sign In/);
+    expect(await stored(page, await sessionStorageKey(page))).toBeNull();
+  });
+
+  test('clears nothing while the session cannot be taken off the device, and says that it failed', async ({ page }) => {
+    await setUp(page);
+    await aUsedDevice(page, { owner: idOf(SAM), session: SAM });
+    await openAccountPanel(page);
+    await theSessionWillNotGo(page);
+
+    await page.click('#signOutBtn');
+    await expect(page.locator('#accountMessage')).toContainText('did not let the page take the sign-in off this device');
+    await expect(page.locator('#signOutBtn')).toBeEnabled();
+    await expect(page.locator('#loginBtn')).toHaveText('My Account');
+    const now = await device(page);
+    expect(now.teams).toBe(TEAMS);
+    expect(now.owner).toBe(idOf(SAM));
+  });
+
   test('does not sign out when the page cannot load what clears the device, and says so', async ({ page }) => {
     const { auth } = await setUp(page);
     await aUsedDevice(page, { owner: idOf(SAM), session: SAM });
@@ -499,7 +856,13 @@ test.describe('Sign Out on the landing page', () => {
 });
 
 test.describe('"Use a different account" on an invite page', () => {
-  test('signs out and clears the device', async ({ page }) => {
+  async function openTheInvite(page: Page) {
+    const ready = settled(page);
+    await page.goto(`/landing/join.html?code=ABCD1234&${API}`);
+    await ready;
+  }
+
+  async function anInvite(page: Page) {
     const { auth } = await setUp(page);
     await page.route('**/api/invites/*/info', route => route.fulfill({
       status: 200,
@@ -508,11 +871,13 @@ test.describe('"Use a different account" on an invite page', () => {
       body: JSON.stringify({ teamName: 'Team B', role: 'viewer', invitedBy: 'A coach', expiresAt: null }),
     }));
     await aUsedDevice(page, { owner: idOf(SAM), session: SAM, personal: true });
-
-    const ready = settled(page);
-    await page.goto(`/landing/join.html?code=ABCD1234&${API}`);
-    await ready;
+    await openTheInvite(page);
     await expect(page.locator('#userEmailDisplay')).toHaveText(SAM);
+    return auth;
+  }
+
+  test('signs out and clears the device', async ({ page }) => {
+    const auth = await anInvite(page);
 
     await page.click('#switchAccountBtn');
     await expect(page.locator('#authSection')).toBeVisible();
@@ -524,6 +889,21 @@ test.describe('"Use a different account" on an invite page', () => {
     expect(now.draft).toBeNull();
     expect(now.settings).toEqual({ 'display.showPlayerNumbers': false });
     expect(now.owner).toBe('nobody');
+  });
+
+  test('signs out for good when the session has run out and there is no network to renew it', async ({ page }) => {
+    await anInvite(page);
+    await theSessionRunsOut(page);
+    const backInReach = await noNetworkToTheService(page);
+    await page.click('#switchAccountBtn');
+    await expect(page.locator('#authSection')).toBeVisible();
+    expect((await device(page)).owner).toBe('nobody');
+
+    await backInReach();
+    await openTheInvite(page);
+    await expect(page.locator('#authSection')).toBeVisible();
+    await expect(page.locator('#joinSection')).toBeHidden();
+    expect(await stored(page, await sessionStorageKey(page))).toBeNull();
   });
 });
 
@@ -549,6 +929,68 @@ test.describe('Sign Out in the app', () => {
     expect(now.settings).toEqual({ 'display.showPlayerNumbers': false });
     expect(now.owner).toBe('nobody');
     expect(dialogs).toEqual([]);
+  });
+
+  test('ends it for good when the session has run out and there is no network to renew it', async ({ page }) => {
+    await setUp(page);
+    await aUsedDevice(page, { owner: idOf(SAM), session: SAM });
+    await page.goto(`/?${API}`);
+    await theTeamsScreen(page);
+    await expect(page.locator('#splashScreen')).toHaveCount(0, { timeout: 10_000 });
+    await theSessionRunsOut(page);
+    const backInReach = await noNetworkToTheService(page);
+    await page.click('#signOutBtn');
+    await page.waitForURL(/\/landing\//, { timeout: 10_000 });
+
+    // With a network again, opening the app finds nobody signed in.
+    await backInReach();
+    await page.goto(`/?${API}`);
+    await page.waitForURL(/\/landing\//, { timeout: 10_000 });
+    await expect(page.locator('#loginBtn')).toHaveText(/Sign In/);
+    expect(await stored(page, await sessionStorageKey(page))).toBeNull();
+    expect((await device(page)).owner).toBe('nobody');
+  });
+
+  test('clears nothing while the session cannot be taken off the device, and says that it failed', async ({ page }) => {
+    await setUp(page, { reachable: false });
+    const dialogs = captureDialogs(page);
+    await aUsedDevice(page, { owner: idOf(SAM), session: SAM });
+    await page.goto(`/?${API}`);
+    await theTeamsScreen(page);
+    await expect(page.locator('#splashScreen')).toHaveCount(0, { timeout: 10_000 });
+    await theSessionWillNotGo(page);
+
+    await page.click('#signOutBtn');
+    await expect.poll(() => dialogs.length).toBe(1);
+    expect(dialogs[0]).toContain('Sign out failed: this browser did not let the app take the sign-in off this device.');
+    await expect(page.locator('#signOutBtn')).toBeEnabled();
+    await expect(page.locator('#cloudTeamsList')).toContainText('Team A');
+    const now = await device(page);
+    expect(now.teams).toBe(TEAMS);
+    expect(now.owner).toBe(idOf(SAM));
+  });
+
+  test('takes a second tab of the app along, and that one brings nothing back', async ({ page, context }) => {
+    await setUp(page, { reachable: false });
+    await aUsedDevice(page, { owner: idOf(SAM), session: SAM });
+    await page.goto(`/?${API}`);
+    await theTeamsScreen(page);
+    await expect(page.locator('#splashScreen')).toHaveCount(0, { timeout: 10_000 });
+
+    const second = await context.newPage();
+    await setUp(second, { reachable: false });
+    await second.goto(`/?${API}`);
+    await theTeamsScreen(second);
+    await expect(second.locator('#cloudTeamsList')).toContainText('Team A');
+
+    await page.click('#signOutBtn');
+    await page.waitForURL(/\/landing\//, { timeout: 10_000 });
+    await second.waitForURL(/\/landing\//, { timeout: 10_000 });
+    await aMoment(second);
+    const now = await device(second);
+    expect(now.teams).toBeNull();
+    expect(now.owner).toBe('nobody');
+    expect(await stored(second, await sessionStorageKey(second))).toBeNull();
   });
 
   test('also deletes saved clips, turns clip keeping off, and removes the icons and the feedback draft', async ({ page }) => {

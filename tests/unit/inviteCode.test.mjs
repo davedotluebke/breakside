@@ -191,14 +191,16 @@ test('the invite page loads the script before its own, and reads its code throug
 test('the invite page joins from three places only: the button, its own forms, the way back from Google', () => {
     const code = scriptCode(read('landing/join.js'));
     const calls = code.split('\n').filter(line => /redeemInvite\(\)/.test(line) && !/function redeemInvite/.test(line));
-    // Two forms (sign in, create account), and two places that finish the
-    // return from Google: as the page loads, or when its session arrives late.
-    assert.equal(calls.length, 4, calls.join('\n'));
+    // Two forms (sign in, create account), and the way back from Google.
+    assert.equal(calls.length, 3, calls.join('\n'));
     assert.match(code, /joinTeamBtn\?\.addEventListener\('click', redeemInvite\)/);
-    // The two that follow a sign-in the page did not see happen are behind
-    // the note, and use it up.
-    const guarded = code.match(/if \((?:event === 'SIGNED_IN' && )?finishJoinOnReturn\) \{\s*finishJoinOnReturn = false;\s*redeemInvite\(\);/g) || [];
-    assert.equal(guarded.length, 2);
+    // The one that follows a sign-in the page did not see happen is behind
+    // the note, and belongs to the page's start-up: a session announced
+    // later, by whichever tab signs in, is only shown.
+    assert.equal((code.match(/if \(backFromGoogle\) redeemInvite\(\);/g) || []).length, 1);
+    const listener = code.slice(code.indexOf('onAuthStateChange('));
+    assert.ok(listener.length > 1);
+    assert.doesNotMatch(listener, /redeemInvite/);
     // The page reads and writes the note through the script, never by itself.
     assert.doesNotMatch(code, /pendingInviteCode/);
 });
