@@ -71,7 +71,7 @@ healthy on an empty dataset.
 - `POST /api/games/{id}/sync` - Save/update a game
 - `GET /api/games/{id}` - Get a game
 - `GET /api/games` - List all games
-- `DELETE /api/games/{id}` - Delete a game
+- `DELETE /api/games/{id}` - Delete a game, with its version backups and its share links
 
 ### Teams & Players
 - `POST /api/teams/{id}/sync` - Save/update a team

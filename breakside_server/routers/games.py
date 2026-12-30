@@ -565,7 +565,9 @@ async def patch_game_end(
 @router.delete("/api/games/{game_id}")
 async def delete_game_endpoint(game_id: str, user: dict = Depends(require_game_team_coach)):
     """
-    Delete a game and all its versions, and drop it from its event's gameIds.
+    Delete a game with all its versions and its share links, and drop it from
+    its event's gameIds. A share link to the event stays, and shows the
+    event's other games.
 
     Requires: Coach access to the game's team.
     """

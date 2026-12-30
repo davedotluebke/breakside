@@ -487,7 +487,8 @@ class TestItsTime:
 
 class TestWhatItSays:
     @pytest.mark.parametrize("ends", [
-        "import os, signal; os.kill(os.getpid(), signal.SIGSEGV)",
+        # Not a crash: macOS puts up a window for every program that has one.
+        "import os, signal; os.kill(os.getpid(), signal.SIGKILL)",
         "print('half an answ', end=''); raise SystemExit(0)", "print('[]'); raise SystemExit(0)",
         "print('{}'); raise SystemExit(0)", "print('[' * 200_000); raise SystemExit(0)",
         "print('x' * 3_000_000); import time; time.sleep(60)",
