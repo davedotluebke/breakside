@@ -1548,26 +1548,30 @@ refused when the message gives no address as its sender (the envelope's is
 the sending server's, not the author's), and when the sender check did not
 pass, because adding the address takes the From line at its word for every
 later message; the coach can still deliver the message on its own, and add
-the address under Contacts when they know whose it is. And the sender is
-added only when the message then goes out: where the delivery is refused
-after all (with the sender on the list it would pass a limit), or the
-provider fails the send, or anything else stops it, the new contact is
+the address to the directory by hand when they know whose it is. And the
+sender is added only when the message then goes out: where the delivery is
+refused after all (with the sender on the list it would pass a limit), or
+the provider fails the send, or anything else stops it, the new contact is
 taken out again, so a coach who asked for both gets both or neither.
 
 **What the screen says of it.** The server gives a reason as a key
 (`unverified-sender`, `team-hourly-limit`), and `teams/mailReasons.js`, pure
 and unit-tested, has the words: a label, which a held message and the
-activity log share, and for a held message a line on what a coach can do
-about it, where that is not plain from the label. The unit test reads the
-keys out of `policy.py`, `relay.py` and `limits.py`, so one that is added
-there without words here fails it; a key the app does not know, from a
-server newer than the page, is shown as it is. "Add & deliver" is offered
-where the server would add the sender and nowhere else (`mayAddSender`): the
-sender is not in the directory, the message gives an address as its sender,
-and the sender check passed or was never made. For any other stranger's
-message the row says that it could not be confirmed who sent it, and points
-to the form that adds a person by hand. On a phone the words have the row's
-whole width, with the buttons below them.
+activity log share, and for a held message a second line with what a coach
+should know before delivering it. A message is held for the first reason
+that applies: one that waits because its list is turned off can also be one
+that nothing ties to the person it names. So that line says, whatever the
+reason, when it could not be confirmed who sent the message (`senderCheck`).
+The unit test reads the keys out of `policy.py`, `relay.py` and `limits.py`,
+so one that is added there without words here fails it; a key the app does
+not know, from a server newer than the page, is shown as it is. "Add &
+deliver" is offered for a message held because its sender is not in the
+directory, when it gives an address as its sender and the sender check
+passed or there was none to go by (`mayAddSender`). The server has the last
+word: a message held before the result of the check was kept is judged again
+when it is delivered, and the coach then gets the server's sentence. On a
+phone the words have the row's whole width, with the buttons below them; in
+the activity log a long reason wraps in its own column.
 
 **The same message twice.** The queue hands a message over again when an
 attempt at it failed or the process stopped part-way, and now and then for
