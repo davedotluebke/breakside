@@ -221,10 +221,9 @@ const DEAD_LETTER_KEY = 'syncDeadLetter';
 let isOnline = navigator.onLine;
 let isSyncing = false;
 let syncQueue = loadSyncQueue();
-// When each entity last went on the queue, by type and id, on the
-// performance.now() clock. The queue forgets a change once it is stored; this
-// does not (changedHereSince).
-const lastQueuedAt = new Map();
+// When this device last learned that a change to an entity was stored, by type
+// and id, on the performance.now() clock (answerMayPredateChange).
+const lastStoredAt = new Map();
 // Players taken off a team on this device, as `{teamId}:{playerId}`
 // (notePlayerTakenOff).
 const takenOffHere = new Set();
@@ -304,7 +303,6 @@ function addToSyncQueue(type, action, id, data) {
         timestamp: Date.now(),
         retryCount: 0
     });
-    lastQueuedAt.set(`${type}:${id}`, performance.now());
     
     saveSyncQueue();
     log(`📝 Queued ${action} for ${type} ${id}`);
@@ -331,14 +329,15 @@ function hasPendingSync(type, id) {
 }
 
 /**
- * Whether what the server answers to a question asked at `askedAt`
+ * Whether the server's answer to a question asked at `askedAt`
  * (performance.now()) can be from before a change to the entity made on this
- * device: the change is still waiting to be stored, or was made after the
- * question. For a team the `updatedAt` in the answer does not tell, because a
- * change leaves the one on this device at its old value (syncTeamToCloud).
+ * device. It can, unless this device knew by then that the change was stored:
+ * the change may be waiting still, or its upload and the question crossed. For
+ * a team the `updatedAt` in the answer does not tell, because a change leaves
+ * the one on this device at its old value (syncTeamToCloud).
  */
-function changedHereSince(type, id, askedAt) {
-    return hasPendingSync(type, id) || (lastQueuedAt.get(`${type}:${id}`) ?? -Infinity) >= askedAt;
+function answerMayPredateChange(type, id, askedAt) {
+    return hasPendingSync(type, id) || (lastStoredAt.get(`${type}:${id}`) ?? -Infinity) >= askedAt;
 }
 
 /**
@@ -581,6 +580,7 @@ async function processSyncQueue() {
             const superseded = syncQueue.some(qItem =>
                 qItem !== item && qItem.type === item.type && qItem.id === item.id);
             syncQueue = syncQueue.filter(qItem => qItem !== item);
+            lastStoredAt.set(`${item.type}:${item.id}`, performance.now());
             saveSyncQueue();
 
             // Clear _localOnly flag from local storage (and the pending
@@ -2315,7 +2315,7 @@ async function deleteGameFromCloud(gameId) {
  * Sync teams the user has access to from the server.
  * Called after login to pull down any teams the user is a member of.
  * Also syncs players for each team. What this device changed on a team is not
- * undone by an answer from before the change (changedHereSince).
+ * undone by an answer from before the change (answerMayPredateChange).
  * @returns {Promise<object>} Result with synced teams count
  */
 async function syncUserTeams() {
@@ -2417,11 +2417,11 @@ async function syncUserTeams() {
                     (!localTeam.iconUrl && serverTeam.iconUrl)
                 );
                 
-                if (changedHereSince('team', serverTeam.id, askedAt)) {
+                if (answerMayPredateChange('team', serverTeam.id, askedAt)) {
                     // Taking this over would undo the change on this device,
                     // and the next upload would carry the loss to the server:
                     // a player just added was gone from the stored team.
-                    log(`⏭️ Keeping team ${serverTeam.name}: changed on this device since`);
+                    log(`⏭️ Keeping team ${serverTeam.name}: this device's copy can be newer`);
                 } else if (serverUpdated > localUpdated) {
                     log(`🔄 Updating team: ${serverTeam.name} (server is newer)`);
                     
@@ -2506,7 +2506,7 @@ async function syncUserTeams() {
 
                                 if (existingIndex === -1
                                         && takenOffHere.has(`${serverTeam.id}:${serverPlayer.id}`)
-                                        && changedHereSince('team', serverTeam.id, playersAskedAt)) {
+                                        && answerMayPredateChange('team', serverTeam.id, playersAskedAt)) {
                                     // Not a new player: taken off here, and
                                     // the answer can be from before that.
                                     continue;
@@ -2920,6 +2920,8 @@ function clearSyncData() {
     localPlayers = newIdTable();
     localTeams = newIdTable();
     localGames = newIdTable();
+    lastStoredAt.clear();
+    takenOffHere.clear();
     
     // Clear from localStorage. The dead-letter list is part of this: each
     // quarantined entry is a full team/player/game payload — precisely the
