@@ -179,9 +179,10 @@ async def create_ephemeral_token(
     flag is the only way to reach it; the request body cannot select it.
 
     The token can open a session for ``NARRATION_SPEECH_TOKEN_SECONDS`` and
-    no longer. Minting is counted per user and for all users
-    (narration_limits.py): past a limit the answer is a 429 with a fixed
-    sentence and a Retry-After, and nothing is asked of the provider.
+    no longer, unless that is 0 or the provider will not have it
+    (``_request_client_secret``). Minting is counted per user and for all
+    users (narration_limits.py): past a limit the answer is a 429 with a
+    fixed sentence and a Retry-After, and nothing is asked of the provider.
 
     When the provider does not hand out a token, whatever the reason, the
     answer is a 502 with ``SPEECH_FAILED``; the reason is in the log.
@@ -211,20 +212,16 @@ async def _mint_transcription_session_token(api_key: str, req: TokenRequest) -> 
     refine the session via session.update (e.g. semantic_vad eagerness or
     noise-reduction profile) once connected.
     """
-    payload: Dict[str, Any] = {
-        # Beside "session", not inside it: how long the token can open one.
-        "expires_after": limits.speech_token_lifetime(),
-        "session": {
-            "type": "transcription",
-            "audio": {
-                "input": {
-                    "transcription": {"model": req.transcription_model},
-                }
-            },
-        }
+    session: Dict[str, Any] = {
+        "type": "transcription",
+        "audio": {
+            "input": {
+                "transcription": {"model": req.transcription_model},
+            }
+        },
     }
 
-    token, expires_at = await _request_client_secret(api_key, payload)
+    token, expires_at = await _request_client_secret(api_key, session)
     return {
         "token": token,
         "expires_at": expires_at,
@@ -244,17 +241,14 @@ async def _mint_legacy_session_token(api_key: str, req: TokenRequest) -> Dict[st
     `modalities`) was disabled by OpenAI; GA renames `modalities` ->
     `output_modalities` and nests everything under `session`.
     """
-    payload: Dict[str, Any] = {
-        "expires_after": limits.speech_token_lifetime(),
-        "session": {
-            "type": "realtime",
-            "model": req.model,
-            # We only need transcription + function calling back, not audio out.
-            "output_modalities": ["text"],
-        }
+    session: Dict[str, Any] = {
+        "type": "realtime",
+        "model": req.model,
+        # We only need transcription + function calling back, not audio out.
+        "output_modalities": ["text"],
     }
 
-    token, expires_at = await _request_client_secret(api_key, payload)
+    token, expires_at = await _request_client_secret(api_key, session)
     return {
         "token": token,
         "expires_at": expires_at,
@@ -263,26 +257,55 @@ async def _mint_legacy_session_token(api_key: str, req: TokenRequest) -> Dict[st
     }
 
 
-async def _request_client_secret(api_key: str, payload: Dict[str, Any]) -> Tuple[str, Optional[int]]:
-    """Ask the speech provider for a client secret: the secret, and when it
-    runs out (seconds since the epoch, or None when the answer does not say).
+async def _request_client_secret(api_key: str, session: Dict[str, Any]) -> Tuple[str, Optional[int]]:
+    """Ask the speech provider for a client secret that opens ``session``:
+    the secret, and when it runs out (seconds since the epoch, or None when
+    the answer does not say).
 
-    Nothing of the provider's answer reaches the caller but those two. When
-    there is no secret to return (the provider cannot be reached, answers
-    with anything but 200, or answers 200 with something that holds no
-    secret) the caller gets a 502 with ``SPEECH_FAILED``, and the log gets
-    the reason. The provider's own status is not passed on: the app reads a
-    401 as its own sign-in having run out, and a 429 as a limit of ours.
-
-    The body of a 200 answer is never logged, in whole or in part: it is
-    where the secret is.
+    The request says how long the secret can open a session
+    (``limits.speech_token_lifetime``). A provider that will not have that
+    must not stop narration: when it answers such a request with a 400, the
+    same request is sent once more without it. If that is taken, the log says
+    so once and later requests leave it out, until a restart. If it is not,
+    the lifetime was not what was wrong, and nothing is remembered.
 
     Raises:
-        HTTPException 502: no secret, whatever the reason
+        HTTPException 502: no secret, whatever the reason (``_read_client_secret``)
+    """
+    lifetime = limits.speech_token_lifetime()
+    if lifetime is None:
+        return _read_client_secret(await _post_client_secret(api_key, {"session": session}))
+
+    # Beside "session", not inside it.
+    resp = await _post_client_secret(api_key, {"expires_after": lifetime, "session": session})
+    if resp.status_code != 400:
+        return _read_client_secret(resp)
+
+    refusal = resp.text[:500]
+    try:
+        secret = _read_client_secret(await _post_client_secret(api_key, {"session": session}))
+    except HTTPException:
+        logger.warning("Speech token: that was the second try, without expires_after. "
+                       "The first, with it, was answered 400: %s", refusal)
+        raise
+    if limits.lifetime_was_refused():
+        logger.warning(
+            "Speech token: the provider refused expires_after (NARRATION_SPEECH_TOKEN_SECONDS "
+            "is %d) and minted a token without it. Until the next restart no token has a "
+            "lifetime of ours; set NARRATION_SPEECH_TOKEN_SECONDS=0 to stop sending one. "
+            "The provider answered 400: %s", lifetime["seconds"], refusal)
+    return secret
+
+
+async def _post_client_secret(api_key: str, payload: Dict[str, Any]) -> httpx.Response:
+    """One request to the speech provider for a client secret.
+
+    Raises:
+        HTTPException 502: the provider could not be reached
     """
     try:
         async with httpx.AsyncClient(timeout=15.0, transport=_transport) as client:
-            resp = await client.post(
+            return await client.post(
                 OPENAI_CLIENT_SECRETS_URL,
                 headers={
                     "Authorization": f"Bearer {api_key}",
@@ -294,6 +317,23 @@ async def _request_client_secret(api_key: str, payload: Dict[str, Any]) -> Tuple
         logger.exception("Speech token: the provider could not be reached")
         raise HTTPException(status_code=502, detail=SPEECH_FAILED) from e
 
+
+def _read_client_secret(resp: httpx.Response) -> Tuple[str, Optional[int]]:
+    """The secret in the provider's answer, and when it runs out.
+
+    Nothing of the provider's answer reaches the caller but those two. When
+    there is no secret to return (the provider answered with anything but
+    200, or with a 200 that holds no secret) the caller gets a 502 with
+    ``SPEECH_FAILED``, and the log gets the reason. The provider's own status
+    is not passed on: the app reads a 401 as its own sign-in having run out,
+    and a 429 as a limit of ours.
+
+    The body of a 200 answer is never logged, in whole or in part: it is
+    where the secret is.
+
+    Raises:
+        HTTPException 502: no secret, whatever the reason
+    """
     if resp.status_code != 200:
         # An error body holds no secret, and it is what the operator needs
         # to see (a retired model, a refused key, a spending limit).

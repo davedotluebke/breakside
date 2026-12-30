@@ -6,7 +6,10 @@ in config.py).
 Pinned here:
 
   - the minted token's lifetime: the request to the provider carries
-    ``expires_after`` beside ``session``, with the configured seconds;
+    ``expires_after`` beside ``session``, with the configured seconds, and
+    no such field when the setting is 0;
+  - a provider that refuses the field: the same request goes out once more
+    without it, and if that is taken the field is left out from then on;
   - the budget for speech tokens: per user and minute, per user and day,
     and a ceiling for all users that fails closed;
   - that the route also refuses when the caller could not make the model
@@ -19,6 +22,7 @@ suite's own fixture refuses any request that does not go through one.
 
 Run with: cd breakside_server && python -m pytest test_narration_token.py -v
 """
+import asyncio
 import json
 import os
 import subprocess
@@ -34,6 +38,7 @@ import config
 import narration
 import narration_limits
 import narration_lineup
+from narration import SPEECH_FAILED
 from narration_limits import (
     CLOSED_FOR_THE_DAY, DAY, DAY_REACHED, MINUTE, TOO_FAST, TURNED_OFF, model_calls,
     speech_tokens,
@@ -90,7 +95,8 @@ def allow_model_calls(monkeypatch):
 def speech(monkeypatch):
     """The speech provider, faked at the transport: ``speech.requests`` is
     every request the server sent it (url, headers, json), and
-    ``speech.answer`` is what it replies (status, json)."""
+    ``speech.answer`` is what it replies (status, json), or a function that
+    gives the reply (or an exception to raise) for a request's json."""
     monkeypatch.setenv("OPENAI_API_KEY", OPENAI_KEY)
     monkeypatch.delenv("NARRATION_USE_LEGACY_SESSIONS", raising=False)
     provider = SimpleNamespace(
@@ -103,7 +109,12 @@ def speech(monkeypatch):
         provider.requests.append(SimpleNamespace(
             url=str(request.url), headers=request.headers,
             json=json.loads(request.content)))
-        status, body = provider.answer
+        answer = provider.answer
+        if callable(answer):
+            answer = answer(provider.requests[-1].json)
+        if isinstance(answer, Exception):
+            raise answer
+        status, body = answer
         return httpx.Response(status, json=body)
 
     monkeypatch.setattr(narration, "_transport", httpx.MockTransport(handle))
@@ -179,15 +190,164 @@ class TestTheMintedToken:
         }
         assert OPENAI_KEY not in resp.text
 
-    @pytest.mark.parametrize("seconds", ["9", "7201", "soon"])
+    @pytest.mark.parametrize("seconds", ["9", "1", "-1", "7201", "soon"])
     def test_a_lifetime_the_provider_would_not_take_refuses_the_start(self, tmp_path, seconds):
         env = dict(os.environ, NARRATION_SPEECH_TOKEN_SECONDS=seconds,
                    BREAKSIDE_DATA_DIR=str(tmp_path))
         done = subprocess.run([sys.executable, "-B", "-c", "import config"], env=env,
                               cwd=Path(__file__).parent, capture_output=True, text=True)
         assert done.returncode != 0
-        assert "NARRATION_SPEECH_TOKEN_SECONDS must be a whole number from 10 to 7200" \
+        assert "NARRATION_SPEECH_TOKEN_SECONDS must be 0 or a whole number from 10 to 7200" \
             in done.stderr
+
+    @pytest.mark.parametrize("given,seconds", [("0", 0), ("10", 10), ("7200", 7200), (" ", 30)])
+    def test_the_environment_sets_it(self, tmp_path, given, seconds):
+        env = dict(os.environ, NARRATION_SPEECH_TOKEN_SECONDS=given,
+                   BREAKSIDE_DATA_DIR=str(tmp_path))
+        done = subprocess.run(
+            [sys.executable, "-B", "-c",
+             "import config; print(config.NARRATION_SPEECH_TOKEN_SECONDS)"], env=env,
+            cwd=Path(__file__).parent, capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.strip() == str(seconds)
+
+    @pytest.mark.parametrize("legacy", ["", "1"])
+    def test_zero_sends_no_lifetime(self, client, speech, monkeypatch, legacy):
+        monkeypatch.setenv("NARRATION_USE_LEGACY_SESSIONS", legacy)
+        monkeypatch.setattr(config, "NARRATION_SPEECH_TOKEN_SECONDS", 0)
+        assert mint(client).status_code == 200
+        (sent,) = speech.requests
+        assert list(sent.json) == ["session"]
+
+
+# What the provider says when it will not have the field, and an answer of
+# its own for the second try. The words must not reach a caller.
+WORDS = "Unknown parameter: 'expires_after'."
+MINTED = (200, {"value": SECRET, "expires_at": 1_700_000_600})
+
+
+def no_lifetimes(then=MINTED):
+    """A provider that answers 400 to a request with ``expires_after``, and
+    ``then`` to one without."""
+    def answer(sent):
+        if "expires_after" in sent:
+            return 400, {"error": {"message": WORDS}}
+        return then
+    return answer
+
+
+class TestAProviderThatRefusesTheLifetime:
+    """The lifetime is a precaution, and narration must not stop over it."""
+
+    def warnings(self, caplog):
+        return [r.getMessage() for r in caplog.records
+                if r.name == "narration" and r.levelname == "WARNING"]
+
+    @pytest.mark.parametrize("legacy", ["", "1"])
+    def test_the_same_request_is_sent_once_more_without_it(self, client, speech, monkeypatch,
+                                                           legacy):
+        monkeypatch.setenv("NARRATION_USE_LEGACY_SESSIONS", legacy)
+        speech.answer = no_lifetimes()
+        resp = mint(client)
+        assert resp.status_code == 200
+        assert resp.json()["token"] == SECRET
+        assert resp.json()["expires_at"] == 1_700_000_600
+        first, second = speech.requests
+        assert first.json == {"expires_after": {"anchor": "created_at", "seconds": 30},
+                              "session": second.json["session"]}
+        assert list(second.json) == ["session"]
+        assert second.url == first.url
+        assert second.headers["authorization"] == f"Bearer {OPENAI_KEY}"
+
+    def test_later_mints_leave_it_out_and_the_log_says_so_once(self, client, speech, caplog):
+        speech.answer = no_lifetimes()
+        with caplog.at_level("DEBUG"):
+            for _ in range(3):
+                assert mint(client).status_code == 200
+        assert ["expires_after" in r.json for r in speech.requests] == [True, False, False, False]
+        assert self.warnings(caplog) == [
+            "Speech token: the provider refused expires_after (NARRATION_SPEECH_TOKEN_SECONDS is "
+            "30) and minted a token without it. Until the next restart no token has a lifetime of "
+            "ours; set NARRATION_SPEECH_TOKEN_SECONDS=0 to stop sending one. The provider "
+            "answered 400: " + json.dumps({"error": {"message": WORDS}}, separators=(",", ":"))]
+        assert SECRET not in caplog.text
+        assert OPENAI_KEY not in caplog.text
+
+    def test_two_at_once_are_both_served_and_the_log_says_it_once(self, client, speech, caplog):
+        speech.answer = no_lifetimes()
+
+        async def main():
+            transport = httpx.ASGITransport(app=client.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+                return await asyncio.gather(
+                    *[c.post("/api/narration/token", json={}) for _ in range(4)])
+
+        with caplog.at_level("DEBUG"):
+            assert [r.status_code for r in asyncio.run(main())] == [200] * 4
+        assert len(self.warnings(caplog)) == 1
+
+    def test_such_a_mint_is_counted_once(self, client, speech, clock, allow):
+        allow(minute=2)
+        speech.answer = no_lifetimes()
+        assert mint(client).status_code == 200
+        assert mint(client).status_code == 200
+        assert mint(client).status_code == 429
+        assert len(speech.requests) == 3
+
+    @pytest.mark.parametrize("second", [
+        (400, {"error": {"message": "second-words"}}),
+        (401, {"error": {"message": "second-words"}}),
+        (500, {"error": {"message": "second-words"}}),
+        (200, {"session": {"type": "transcription"}}),
+        httpx.ConnectError("second-words"),
+    ], ids=["400", "401", "500", "200-without-a-secret", "cannot-connect"])
+    def test_when_that_fails_too_nothing_is_remembered(self, client, speech, caplog, second):
+        """The lifetime was not what was wrong, or not all of it: the answer
+        is the one every failure gets, and the next mint asks for a lifetime
+        again."""
+        speech.answer = no_lifetimes(then=second)
+        with caplog.at_level("WARNING"):
+            resp = mint(client)
+        assert resp.status_code == 502
+        assert resp.json() == {"detail": SPEECH_FAILED}
+        assert len(speech.requests) == 2
+        # Both answers are in the log for the operator.
+        assert WORDS in caplog.text
+        assert "minted a token without it" not in caplog.text
+        if second != (200, {"session": {"type": "transcription"}}):
+            assert "second-words" in caplog.text
+
+        speech.answer = MINTED
+        assert mint(client).status_code == 200
+        assert "expires_after" in speech.requests[-1].json
+
+    def test_a_mint_that_failed_twice_is_counted_once(self, client, speech, clock, allow):
+        allow(minute=2)
+        speech.answer = no_lifetimes(then=(400, {}))
+        assert mint(client).status_code == 502
+        assert mint(client).status_code == 502
+        assert mint(client).status_code == 429
+        assert len(speech.requests) == 4
+
+    @pytest.mark.parametrize("status", [401, 403, 404, 422, 429, 500, 503])
+    def test_no_other_answer_is_asked_again(self, client, speech, status):
+        speech.answer = (status, {"error": {"message": WORDS}})
+        assert mint(client).status_code == 502
+        assert len(speech.requests) == 1
+
+    def test_a_request_without_a_lifetime_is_not_asked_again(self, client, speech, monkeypatch):
+        monkeypatch.setattr(config, "NARRATION_SPEECH_TOKEN_SECONDS", 0)
+        speech.answer = (400, {"error": {"message": "some other parameter"}})
+        assert mint(client).status_code == 502
+        assert len(speech.requests) == 1
+
+    def test_a_restart_asks_again(self, client, speech):
+        speech.answer = no_lifetimes()
+        assert mint(client).status_code == 200
+        assert narration_limits.speech_token_lifetime() is None
+        narration_limits.reset()
+        assert mint(client).status_code == 200
+        assert ["expires_after" in r.json for r in speech.requests] == [True, False, True, False]
 
 
 class TestNoTestReachesAProvider:

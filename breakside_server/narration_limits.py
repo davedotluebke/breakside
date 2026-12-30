@@ -488,21 +488,41 @@ speech_tokens = Budget(
 
 
 def reset() -> None:
-    """Forget every count of every budget (the test suite, between tests)."""
+    """Forget everything a restart forgets: every count of every budget, and
+    that the provider refused a lifetime (the test suite, between tests)."""
+    global _lifetime_refused
     model_calls.reset()
     speech_tokens.reset()
+    _lifetime_refused = False
 
 
 # =============================================================================
 # How long a speech token lasts
 # =============================================================================
 
-def speech_token_lifetime() -> Dict[str, object]:
+# Whether the provider has refused a mint that named a lifetime and taken the
+# same one without it. Kept for the life of the process.
+_lifetime_refused = False
+
+
+def speech_token_lifetime() -> Optional[Dict[str, object]]:
     """The ``expires_after`` of a minted speech token: the time, counted
-    from its creation, in which it can open a session at the provider.
+    from its creation, in which it can open a session at the provider. None
+    is to send none, and the provider's own default then holds: the setting
+    is 0, or the provider has refused one (``lifetime_was_refused``).
 
     The token is handed to a browser, so it is good for as long as the app
     needs to open its one session and no longer. A session that has started
     is not ended by its token running out.
     """
+    if _lifetime_refused or not config.NARRATION_SPEECH_TOKEN_SECONDS:
+        return None
     return {"anchor": "created_at", "seconds": config.NARRATION_SPEECH_TOKEN_SECONDS}
+
+
+def lifetime_was_refused() -> bool:
+    """Send no lifetime from here on. True the first time it is said, so
+    that the caller logs it once."""
+    global _lifetime_refused
+    first, _lifetime_refused = not _lifetime_refused, True
+    return first

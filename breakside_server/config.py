@@ -297,14 +297,26 @@ NARRATION_SPEECH_TOKENS_PER_USER_PER_MINUTE = _int_setting(
 NARRATION_SPEECH_TOKENS_PER_USER_PER_DAY = _int_setting(
     "NARRATION_SPEECH_TOKENS_PER_USER_PER_DAY", 900)
 NARRATION_SPEECH_TOKENS_PER_DAY = _int_setting("NARRATION_SPEECH_TOKENS_PER_DAY", 4000)
+
+
+def _speech_token_seconds(name: str = "NARRATION_SPEECH_TOKEN_SECONDS", default: int = 30) -> int:
+    """The one whole-number setting whose range has a gap: 0, or 10 to 7200."""
+    try:
+        seconds = _int_setting(name, default, minimum=0, maximum=7200)
+        if seconds == 0 or seconds >= 10:
+            return seconds
+    except RuntimeError:
+        pass
+    raise RuntimeError(f"{name} must be 0 or a whole number from 10 to 7200")
+
+
 # How long a minted speech token can open a session at the provider, in
 # seconds, counted from when it was made. The app opens its session as soon
 # as it has the token and gives up on the connection after ten seconds, so
-# half a minute is ample. The provider takes 10 to 7200 and uses 600 when it
-# is told nothing; a session that has started runs on after its token has
-# run out.
-NARRATION_SPEECH_TOKEN_SECONDS = _int_setting(
-    "NARRATION_SPEECH_TOKEN_SECONDS", 30, minimum=10, maximum=7200)
+# half a minute is ample. The provider takes 10 to 7200, and uses 600 when it
+# is told nothing, which is what 0 here does. A session that has started runs
+# on after its token has run out.
+NARRATION_SPEECH_TOKEN_SECONDS = _speech_token_seconds()
 
 # =============================================================================
 # Team mailing lists (Comms Phase 0 — see TODO.Comms.md)

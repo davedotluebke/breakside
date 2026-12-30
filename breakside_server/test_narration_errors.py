@@ -127,7 +127,9 @@ class TestTheTokenRoute:
         this server's."""
         speech.reply = provider_error(status)
         self.assert_fixed_refusal(mint(client))
-        assert len(speech.requests) == 1
+        # A 400 is asked once more, without the token's lifetime
+        # (test_narration_token.py); nothing else is.
+        assert len(speech.requests) == (2 if status == 400 else 1)
 
     @pytest.mark.parametrize("error", [
         httpx.ConnectError(f"cannot connect: {MARKER}"),
