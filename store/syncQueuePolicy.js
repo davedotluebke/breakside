@@ -23,6 +23,9 @@
  * as the answer's Retry-After header asks, kept between 1 and 120 seconds;
  * without a header it can use, 5 seconds, doubled with each such answer in a
  * row, up to 60. A stored change starts the row again.
+ *
+ * The sentence the server gave with such an answer (saidByServer) goes into
+ * the note the queue keeps on the waiting change, for the coach to read.
  */
 
 /** The statuses with which a server, or the proxy in front of it, asks a client to wait. */
@@ -117,5 +120,30 @@ function makeQueuePause() {
     };
 }
 
+// The most of a server's sentence that is kept: with the rest of the note it
+// goes on one line of the pending-sync dialog, which shows 300 characters.
+const SAID_MAX_CHARS = 200;
+
+/**
+ * The sentence a server gave with an answer: the `detail` of a JSON body,
+ * which is how this app's API words what it will not do. As one line, and no
+ * longer than fits the note it goes into.
+ * @param {string|null|undefined} bodyText - the answer's body, as text
+ * @returns {string} the sentence; '' when the body has none (no body, another
+ *     server's error page, a `detail` that is not text)
+ */
+function saidByServer(bodyText) {
+    if (typeof bodyText !== 'string' || !bodyText.trim()) return '';
+    let body;
+    try {
+        body = JSON.parse(bodyText);
+    } catch {
+        return '';
+    }
+    if (!body || typeof body !== 'object' || typeof body.detail !== 'string') return '';
+    const said = body.detail.replace(/\s+/g, ' ').trim();
+    return said.length > SAID_MAX_CHARS ? `${said.slice(0, SAID_MAX_CHARS - 1)}…` : said;
+}
+
 // --- ES-module exports ---
-export { syncAnswer, parseRetryAfter, pauseMs, makeQueuePause };
+export { syncAnswer, parseRetryAfter, pauseMs, makeQueuePause, saidByServer };

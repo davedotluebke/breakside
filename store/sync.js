@@ -22,7 +22,7 @@ import { showControllerToast } from '../game/controllerState.js';
 import { mergePendingNextLine } from './pendingLineLogic.js';
 import { newerSquadDefinition, applySquadDefinition, squadDefinition } from './scrimmage.js';
 import { makeAuthFetch } from './authFetchLogic.js';
-import { syncAnswer, makeQueuePause } from './syncQueuePolicy.js';
+import { syncAnswer, makeQueuePause, saidByServer } from './syncQueuePolicy.js';
 import { log } from '../utils/logger.js';
 import { resolveApiOverride } from '../utils/apiOrigin.js';
 import { newIdTable, toIdTable } from '../utils/idTable.js';
@@ -394,6 +394,23 @@ function scheduleSyncPass(ms) {
 }
 
 /**
+ * What an answer asked of the queue, for holdSyncQueueAsAsked: its status,
+ * its Retry-After header as the page can read it (null from another origin
+ * unless the answer exposes the header), and the sentence that came with it.
+ * @param {Response} response
+ * @returns {Promise<{status: number, retryAfter: string|null, said: string}>}
+ */
+async function whatWasAsked(response) {
+    let said = '';
+    try {
+        said = saidByServer(await response.text());
+    } catch {
+        // The sentence is for the coach to read. The wait does not depend on it.
+    }
+    return { status: response.status, retryAfter: response.headers.get('Retry-After'), said };
+}
+
+/**
  * A server answered a change with something that is not about the change
  * (store/syncQueuePolicy.js): a request to wait (429, 502, 503 or 504), or a
  * request for a sign-in (401). Hold the queue off for as long as the answer
@@ -402,25 +419,32 @@ function scheduleSyncPass(ms) {
  *
  * The change's queued item keeps its place and its tries. What happened is
  * noted on it for the pending-sync dialog (teams/syncStatusUI.js), which
- * shows `lastError` and counts only `retryCount` as failed attempts.
+ * shows `lastError` and counts only `retryCount` as failed attempts: the
+ * status, what the queue takes it to ask, how long until the next pass, and
+ * the server's own sentence if it gave one. Nothing else is shown to the
+ * coach, however long the run of such answers.
  *
- * @param {number} status - the answer's status
- * @param {string|null} retryAfter - its Retry-After header, if it had one
+ * @param {{status: number, retryAfter?: string|null, said?: string}} asked -
+ *     the answer (whatWasAsked, or the error syncQueueItem throws for it)
  * @param {string} type - the queued item's entity type
  * @param {string} id - the queued item's entity id
  */
-function holdSyncQueueAsAsked(status, retryAfter, type, id) {
-    const pause = queuePause.next(retryAfter);
+function holdSyncQueueAsAsked(asked, type, id) {
+    const pause = queuePause.next(asked.retryAfter);
     syncNotBefore = Math.max(syncNotBefore, performance.now() + pause);
+    // Until the next pass: this answer's pause, or what is left of a longer
+    // one that was already in force.
+    const seconds = Math.round((syncNotBefore - performance.now()) / 1000);
 
-    const asks = syncAnswer(status) === 'sign-in' ? 'asks for a sign-in' : 'asks to wait';
+    const asks = syncAnswer(asked.status) === 'sign-in' ? 'asks for a sign-in' : 'asks to wait';
     const queueItem = syncQueue.find(q => q.type === type && q.id === id);
     if (queueItem) {
-        queueItem.lastError = `Server returned ${status} and ${asks}; next try in ${Math.round(pause / 1000)} s`;
+        queueItem.lastError = `Server returned ${asked.status} and ${asks}; next try in ${seconds} s`
+            + (asked.said ? `. The server said: ${asked.said}` : '');
         queueItem.lastAttemptAt = Date.now();
         saveSyncQueue();
     }
-    log(`⏳ Server returned ${status} and ${asks}: the sync queue holds off for ${pause} ms`);
+    log(`⏳ Server returned ${asked.status} and ${asks}: the sync queue holds off for ${seconds} s`);
 }
 
 /**
@@ -549,7 +573,7 @@ async function processSyncQueue() {
             // for a pass itself (watchForSession).
             const answer = typeof error.status === 'number' ? syncAnswer(error.status) : null;
             if (answer === 'wait' || answer === 'sign-in') {
-                holdSyncQueueAsAsked(error.status, error.retryAfter, item.type, item.id);
+                holdSyncQueueAsAsked(error, item.type, item.id);
                 break;
             }
 
@@ -728,6 +752,7 @@ async function syncQueueItem(item) {
         // about the item (store/syncQueuePolicy.js).
         error.status = response.status;
         error.retryAfter = response.headers.get('Retry-After');
+        error.said = saidByServer(errorText);
         throw error;
     }
 
@@ -2145,7 +2170,7 @@ async function patchScrimmageGame(gameId, definition) {
         saveLocalGames();
     }
 
-    // The answer, when it was a request to wait.
+    // What the answer asked, when it was a request to wait.
     let askedToWait = null;
 
     if (isOnline) {
@@ -2159,7 +2184,7 @@ async function patchScrimmageGame(gameId, definition) {
                 return await response.json();
             }
             if (syncAnswer(response.status) === 'wait') {
-                askedToWait = response;
+                askedToWait = await whatWasAsked(response);
             } else if (response.status >= 400 && response.status < 500) {
                 throw new Error(`Server returned ${response.status}: ${await response.text()}`);
             }
@@ -2171,9 +2196,7 @@ async function patchScrimmageGame(gameId, definition) {
     }
 
     addToSyncQueue('squad', 'patch', gameId, definition);
-    if (askedToWait) {
-        holdSyncQueueAsAsked(askedToWait.status, askedToWait.headers.get('Retry-After'), 'squad', gameId);
-    }
+    if (askedToWait) holdSyncQueueAsAsked(askedToWait, 'squad', gameId);
     if (isOnline) processSyncQueue();
     return null;
 }
@@ -2203,7 +2226,7 @@ async function endGameOnCloud(gameId, gameEndTimestamp) {
         saveLocalGames();
     }
 
-    // The answer, when it was a request to wait.
+    // What the answer asked, when it was a request to wait.
     let askedToWait = null;
 
     if (isOnline) {
@@ -2224,7 +2247,7 @@ async function endGameOnCloud(gameId, gameEndTimestamp) {
                 // the end; it lands right after the create does.
                 log(`📤 Game ${gameId} is not on the server yet — queueing its end`);
             } else if (syncAnswer(response.status) === 'wait') {
-                askedToWait = response;
+                askedToWait = await whatWasAsked(response);
             } else if (response.status >= 400 && response.status < 500) {
                 throw new Error(`Server returned ${response.status}: ${await response.text()}`);
             }
@@ -2235,9 +2258,7 @@ async function endGameOnCloud(gameId, gameEndTimestamp) {
     }
 
     addToSyncQueue('end', 'patch', gameId, body);
-    if (askedToWait) {
-        holdSyncQueueAsAsked(askedToWait.status, askedToWait.headers.get('Retry-After'), 'end', gameId);
-    }
+    if (askedToWait) holdSyncQueueAsAsked(askedToWait, 'end', gameId);
     if (isOnline) processSyncQueue();
     return null;
 }

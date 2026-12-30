@@ -10,7 +10,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { syncAnswer, parseRetryAfter, pauseMs, makeQueuePause } from '../../store/syncQueuePolicy.js';
+import { syncAnswer, parseRetryAfter, pauseMs, makeQueuePause, saidByServer } from '../../store/syncQueuePolicy.js';
 
 const SECOND = 1000;
 
@@ -180,4 +180,44 @@ test('each queue keeps its own run', () => {
     one.next();
     assert.equal(other.next() / SECOND, 5);
     assert.equal(one.next() / SECOND, 20);
+});
+
+// ── the sentence that came with an answer ───────────────────────────────
+
+test('the sentence a server gave is the detail of its JSON body', () => {
+    assert.equal(saidByServer('{"detail":"Too many requests this minute."}'), 'Too many requests this minute.');
+    assert.equal(saidByServer(' {"detail": "Authentication required", "code": 7} '), 'Authentication required');
+});
+
+test('the sentence is kept to one line', () => {
+    assert.equal(saidByServer(JSON.stringify({ detail: '  Too many\n\trequests   this minute. ' })), 'Too many requests this minute.');
+});
+
+test('a long sentence is cut to what fits the note', () => {
+    const long = 'word '.repeat(100).trim();   // 499 characters
+    const said = saidByServer(JSON.stringify({ detail: long }));
+    assert.equal(said.length, 200);
+    assert.ok(said.endsWith('…'));
+    assert.ok(long.startsWith(said.slice(0, -1)));
+    // One that just fits is left whole.
+    const fits = 'x'.repeat(200);
+    assert.equal(saidByServer(JSON.stringify({ detail: fits })), fits);
+});
+
+test('a body with no sentence of that kind gives none', () => {
+    const none = [
+        undefined, null, '', '   ', 42, {},
+        'Service Unavailable',
+        '<html><head><title>502 Bad Gateway</title></head><body></body></html>',
+        '{"detail":',                                   // cut short
+        'null', '7', '"Too many requests"', '[]', '{}',
+        '{"message":"Too many requests"}',
+        '{"detail":""}', '{"detail":"   "}',
+        '{"detail":null}', '{"detail":429}',
+        '{"detail":[{"loc":["body","name"],"msg":"field required"}]}',   // a list, as for a 422
+        '{"detail":{"reason":"busy"}}',
+    ];
+    for (const body of none) {
+        assert.equal(saidByServer(body), '', String(body));
+    }
 });

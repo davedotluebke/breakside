@@ -21,10 +21,18 @@
  *
  * The answers are made up here, on the way back from the test backend: a
  * route answers the sync request in the server's place until the test lets it
- * through. The page and the backend are on different ports, so a made-up
- * answer says which origin may read it, as the server's own answers do, and
- * names Retry-After as a header the page may read. Without that the header
- * is there and the page cannot see it (one test below leaves it out).
+ * through. Each is worded as the API words its own: a status, a Retry-After
+ * header, and a JSON body whose `detail` is a sentence.
+ *
+ * The page and the backend are on different ports, as the app and its API
+ * are on different hosts. So a made-up answer says which origin may read it,
+ * as the server's own answers do; and the page can read its Retry-After
+ * header only if the answer also names that header in
+ * Access-Control-Expose-Headers. Both cases are here. With the header
+ * exposed (READABLE below) the queue waits as long as it says. With the
+ * header there but not exposed (CORS alone) the page sees none, and the
+ * queue waits five seconds, doubling to sixty ('a time the page cannot
+ * read…' watches the first two waits).
  */
 import { test, expect, Page, Route } from '@playwright/test';
 import { BACKEND_URL, TEST_PARAMS } from '../helpers/constants';
@@ -44,6 +52,15 @@ const SET_ASIDE_TOAST = /it's been set aside/;
 const CORS = { 'access-control-allow-origin': '*' };
 /** The same, with Retry-After among the headers the page may read. */
 const READABLE = { ...CORS, 'access-control-expose-headers': 'Retry-After' };
+
+/** A sentence of the kind the API gives with a request to wait. */
+const BUSY = 'Too many requests. Try again shortly.';
+
+/** The note the queue keeps on a change it holds, which the pending-sync dialog shows. */
+const waitNote = (status: number, seconds: number, said: string) =>
+  `Server returned ${status} and asks to wait; next try in ${seconds} s. The server said: ${said}`;
+const signInNote = (seconds: number, said: string) =>
+  `Server returned 401 and asks for a sign-in; next try in ${seconds} s. The server said: ${said}`;
 
 test.describe.configure({ timeout: 90_000 });
 
@@ -171,7 +188,7 @@ test.describe('the sync queue, when the server asks it to wait', () => {
     await page.route('**/api/games/*/sync', (route) => {
       if (letThrough) return route.continue();
       asked += 1;
-      return answer(route, 429, { ...READABLE, 'retry-after': '1' }, 'Too many requests');
+      return answer(route, 429, { ...READABLE, 'retry-after': '1' }, BUSY);
     });
 
     // A change: a point played and scored.
@@ -186,7 +203,7 @@ test.describe('the sync queue, when the server asks it to wait', () => {
     const waiting = await queued(page, 'game', gameId);
     expect(waiting, 'the change is still in the queue').toBeTruthy();
     expect(waiting.retryCount, 'and has used none of its tries').toBe(0);
-    expect(waiting.lastError).toBe('Server returned 429 and asks to wait; next try in 1 s');
+    expect(waiting.lastError).toBe(waitNote(429, 1, BUSY));
     expect(typeof waiting.lastAttemptAt).toBe('number');
     expect(await getSetAside(page), 'nothing was set aside').toEqual([]);
     expect((await toastsSeen(page)).filter(text => SET_ASIDE_TOAST.test(text))).toEqual([]);
@@ -206,12 +223,12 @@ test.describe('the sync queue, when the server asks it to wait', () => {
     await seedStorage(page, { [QUEUE_KEY]: [queuedGame('wait-g1')] });
     const writes = watchWrites(page);
     await page.route('**/api/games/*/sync', route =>
-      answer(route, 503, { ...READABLE, 'retry-after': '60' }, 'Service unavailable'));
+      answer(route, 503, { ...READABLE, 'retry-after': '60' }, 'The server is starting. Try again in a minute.'));
 
     await openApp(page);
     await networkIsBack(page);
     await expect.poll(async () => (await queued(page, 'game', 'wait-g1'))?.lastError)
-      .toBe('Server returned 503 and asks to wait; next try in 60 s');
+      .toBe(waitNote(503, 60, 'The server is starting. Try again in a minute.'));
     expect(writes).toEqual(['POST /api/games/wait-g1/sync']);
 
     // The wait has a minute to run. Each of these asks for a pass: a direct
@@ -228,6 +245,22 @@ test.describe('the sync queue, when the server asks it to wait', () => {
     expect(writes, 'nothing more was sent').toEqual(['POST /api/games/wait-g1/sync']);
     expect((await queued(page, 'game', 'wait-g1')).retryCount).toBe(0);
     expect(await isOnline(page)).toBe(true);
+
+    // A send that tries the server first is not held by the queue's wait, and
+    // is asked to wait two seconds itself. The longer wait stands: its change
+    // joins the queue, and its note gives the time that is really left.
+    await page.route('**/api/games/*/end', route =>
+      answer(route, 429, { ...READABLE, 'retry-after': '2' }, BUSY));
+    const ended = await page.evaluate(async () => {
+      const { endGameOnCloud } = await import('/store/sync.js');
+      return endGameOnCloud('wait-g1', '2026-01-01T00:00:00.000Z');
+    });
+    expect(ended, 'queued').toBeNull();
+    expect((await queued(page, 'end', 'wait-g1')).lastError)
+      .toMatch(/^Server returned 429 and asks to wait; next try in (5\d|60) s\. The server said: Too many requests\. Try again shortly\.$/);
+    await askForAPass(page);
+    expect(writes).toEqual(['POST /api/games/wait-g1/sync', 'PATCH /api/games/wait-g1/end']);
+    expect(await getQueue(page)).toHaveLength(3);
   });
 
   test('a time the page cannot read is five seconds, and ten after the next such answer', async ({ page }) => {
@@ -238,13 +271,13 @@ test.describe('the sync queue, when the server asks it to wait', () => {
     const askedAt: number[] = [];
     await page.route('**/api/games/*/sync', (route) => {
       askedAt.push(Date.now());
-      return answer(route, 429, { ...CORS, 'retry-after': '1' }, 'Too many requests');
+      return answer(route, 429, { ...CORS, 'retry-after': '1' }, BUSY);
     });
 
     await openApp(page);
     await networkIsBack(page);
     await expect.poll(async () => (await queued(page, 'game', 'wait-g2'))?.lastError)
-      .toBe('Server returned 429 and asks to wait; next try in 5 s');
+      .toBe(waitNote(429, 5, BUSY));
 
     // Asking early changes nothing.
     await askForAPass(page);
@@ -253,14 +286,14 @@ test.describe('the sync queue, when the server asks it to wait', () => {
     await expect.poll(() => askedAt.length, { timeout: 20_000 }).toBeGreaterThanOrEqual(2);
     expect(askedAt[1] - askedAt[0], 'the second try came no sooner than the wait').toBeGreaterThanOrEqual(4900);
     await expect.poll(async () => (await queued(page, 'game', 'wait-g2'))?.lastError)
-      .toBe('Server returned 429 and asks to wait; next try in 10 s');
+      .toBe(waitNote(429, 10, BUSY));
     expect((await queued(page, 'game', 'wait-g2')).retryCount).toBe(0);
   });
 
   test('the pending-sync dialog says why a waiting change waits, and counts no failed attempt', async ({ page }) => {
     await seedStorage(page, { [QUEUE_KEY]: [queuedGame('wait-g3')] });
     await page.route('**/api/games/*/sync', route =>
-      answer(route, 504, { ...READABLE, 'retry-after': '30' }, 'Gateway timeout'));
+      answer(route, 504, { ...READABLE, 'retry-after': '30' }, 'The server took too long to answer.'));
 
     await openApp(page);
     await networkIsBack(page);
@@ -274,7 +307,7 @@ test.describe('the sync queue, when the server asks it to wait', () => {
     await expect(item).toHaveCount(1);
     await expect(item).toContainText('game: Team A vs Rival City');
     await expect(item.locator('.pending-sync-error'))
-      .toHaveText('last error: Server returned 504 and asks to wait; next try in 30 s');
+      .toHaveText(`last error: ${waitNote(504, 30, 'The server took too long to answer.')}`);
     await expect(item.locator('.pending-sync-retry')).toHaveCount(0);
   });
 });
@@ -296,7 +329,7 @@ test.describe('ending a game and editing squads from the team card, when the ser
       const path = new URL(route.request().url()).pathname;
       sent.push(path);
       const status = (answers[path] || []).shift() ?? 200;
-      if (status === 429) return answer(route, 429, { ...READABLE, 'retry-after': '2' }, 'Too many requests');
+      if (status === 429) return answer(route, 429, { ...READABLE, 'retry-after': '2' }, BUSY);
       if (status === 403) return answer(route, 403, CORS, 'Not a coach of this team');
       if (status === 401) return answer(route, 401, CORS, 'Authentication required');
       return route.fulfill({
@@ -322,8 +355,8 @@ test.describe('ending a game and editing squads from the team card, when the ser
       ended: null,
       squads: null,
       queue: [
-        'end end-g1: Server returned 429 and asks to wait; next try in 2 s (0)',
-        'squad squad-g1: Server returned 429 and asks to wait; next try in 2 s (0)',
+        `end end-g1: ${waitNote(429, 2, BUSY)} (0)`,
+        `squad squad-g1: ${waitNote(429, 2, BUSY)} (0)`,
       ],
     });
 
@@ -386,7 +419,7 @@ test.describe('the sync queue, when the server asks for a sign-in', () => {
     const waiting = await queued(page, 'game', 'signin-g1');
     expect(waiting, 'the change is still in the queue').toBeTruthy();
     expect(waiting.retryCount, 'and has used none of its tries').toBe(0);
-    expect(waiting.lastError).toBe('Server returned 401 and asks for a sign-in; next try in 1 s');
+    expect(waiting.lastError).toBe(signInNote(1, 'Authentication required'));
     expect(await getSetAside(page), 'nothing was set aside').toEqual([]);
     expect((await toastsSeen(page)).filter(text => SET_ASIDE_TOAST.test(text))).toEqual([]);
     expect(await isOnline(page)).toBe(true);
@@ -398,13 +431,13 @@ test.describe('the sync queue, when the server asks for a sign-in', () => {
     // A stored change ends the run of such answers. The next one, naming no
     // time the page can read, is the first of a new run: five seconds, where
     // the seventh in a row would have been sixty.
-    await page.route('**/api/players', route => answer(route, 429, CORS, 'Too many requests'));
+    await page.route('**/api/players', route => answer(route, 429, CORS, BUSY));
     await page.evaluate(async () => {
       const { syncPlayerToCloud } = await import('/store/sync.js');
       await syncPlayerToCloud({ id: 'Kris-w8t2', name: 'Kris', createdAt: new Date().toISOString() });
     });
     await expect.poll(async () => (await queued(page, 'player', 'Kris-w8t2'))?.lastError)
-      .toBe('Server returned 429 and asks to wait; next try in 5 s');
+      .toBe(waitNote(429, 5, BUSY));
   });
 });
 
