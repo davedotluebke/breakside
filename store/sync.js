@@ -351,13 +351,22 @@ function answerMayPredateChange(type, id, askedAt) {
 }
 
 /**
- * Leave out a part of an answer that can be from before a change made here,
- * and see to it that the next check for updates finds some: what another coach
- * changed can be in that part, too, and the check has noted it as seen.
+ * See to it that the next check for updates finds some. A check notes the
+ * server's state as seen before the refresh has asked for it (checkForUpdates):
+ * what the refresh then leaves out, or does not get, would not be asked for
+ * again until something else changed.
+ */
+function askAgain() {
+    lastSyncCheck.latestUpdate = null;
+}
+
+/**
+ * Leave out a part of an answer that can be from before a change made here.
+ * What another coach changed can be in it, too.
  */
 function passOver(what) {
     log(`⏭️ Passing over ${what}: the answer can be from before a change made here`);
-    lastSyncCheck.latestUpdate = null;
+    askAgain();
 }
 
 /**
@@ -2368,6 +2377,7 @@ async function syncUserTeams() {
         if (!response.ok) {
             if (response.status === 401) {
                 log('👤 Auth expired, skipping team sync');
+                askAgain();
                 return { success: false, error: 'Auth expired' };
             }
             throw new Error(`Failed to fetch user teams: ${response.statusText}`);
@@ -2591,9 +2601,12 @@ async function syncUserTeams() {
                             // Update playerIds to match
                             localTeam.playerIds = localTeam.teamRoster.map(p => p.id);
                         }
+                    } else {
+                        askAgain();
                     }
                 } catch (playerError) {
                     console.warn(`Failed to sync players for team ${serverTeam.name}:`, playerError);
+                    askAgain();
                 }
             }
         }
@@ -2618,6 +2631,7 @@ async function syncUserTeams() {
         
     } catch (error) {
         console.error('❌ Failed to sync user teams:', error);
+        askAgain();
         return { success: false, error: error.message };
     }
 }

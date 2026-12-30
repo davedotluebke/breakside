@@ -397,6 +397,33 @@ test.describe('a refresh of the teams', () => {
     }).toBe(`${name} B`);
   });
 
+  // The check for updates has noted another coach's change as seen by the time
+  // the refresh asks for it.
+  for (const [what, address, status] of [
+    ['the list of teams', TEAMS_LIST, 503],
+    ['the list of teams, for want of a sign-in,', TEAMS_LIST, 401],
+    ['the list of players', PLAYERS_LIST, 503],
+  ] as const) {
+    test(`asks again when ${what} did not come`, async ({ page }) => {
+      const teamId = await teamWithAlice(page);
+      const { name, playerIds: [aliceId] } = await storedTeam(page, teamId);
+      let refused = 0;
+      await page.route(address, (route) => {
+        refused += 1;
+        return refused > 1 ? route.fallback() : route.fulfill({ status, body: '' });
+      });
+      await storeElsewhere(page, teamId, [{ id: aliceId, name: 'Alice', gender: 'FMP', number: 9 }], { name: `${name} B` });
+
+      await refreshIfDue(page);
+      expect(refused).toBeGreaterThan(0);
+
+      await expect.poll(async () => {
+        await refreshIfDue(page);
+        return [await nameHere(page, teamId), ...await rosterHere(page, teamId)];
+      }).toEqual([`${name} B`, 'Alice 9']);
+    });
+  }
+
   test('asks again for a player it passed over', async ({ page }) => {
     const teamId = await teamWithAlice(page);
     const { playerIds: [aliceId] } = await storedTeam(page, teamId);

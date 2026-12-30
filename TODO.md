@@ -965,11 +965,11 @@ mostly earns that; the app *shell* does not. Four problems, roughly by severity:
       `datetime.now().isoformat()` (`storage/entity_store.py`), and the app
       reads them as local ones (`new Date(...)` in `syncUserTeams()`). East of
       the server they look older than they are: what another coach changed on a
-      player is not taken over by a device that edited the same player within
-      the hours of the difference, and its next edit then writes over it. (West
-      of the server they look newer, which a refresh allows for.) The repair
-      has two halves: times with a zone from the server, and the old ones read
-      as being in the server's zone.
+      player, or in a team's settings, is not taken over by a device that
+      changed the same one within the hours of the difference, and its next
+      change then writes over it. (West of the server they look newer, which a
+      refresh allows for.) The repair has two halves: times with a zone from
+      the server, and the old ones read as being in the server's zone.
 
 - [ ] **A refresh undoes a team icon that is loaded or removed but not saved.**
       Team Settings changes the icon on the team itself as soon as it is loaded
