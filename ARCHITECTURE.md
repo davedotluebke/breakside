@@ -2488,7 +2488,7 @@ Two limits on what a page sees of an answer from another origin. It can read `Re
 
 Tests: `tests/unit/syncQueuePolicy.test.mjs`, `tests/scenarios/42-sync-queue-waits.spec.ts`.
 
-**What a refresh takes over.** At every refresh interval outside a game the app asks for the account's teams and their players (`syncUserTeams`, `store/sync.js`): on the teams screen each time, elsewhere only when a quick check has found that something changed on the server (`checkForUpdates`). A team or a player whose stored `updatedAt` is later than this device's is taken over, unless the answer can be from before a change made on this device (`answerMayPredateChange`: the change is still on the queue, or was not known to be stored when the question was asked). Without that rule a player just added could drop off this device's copy, and the upload for the next player then took them off the stored team as well. What is passed over is asked for again at the next interval, because another coach's change can be in it, too, and so is an answer that did not come (`askAgain`). The times alone do not tell:
+**What a refresh takes over.** At every refresh interval the app asks for the account's teams and their players (`syncUserTeams`, `store/sync.js`): on the teams screen each time, elsewhere only outside a game, and when a quick check has found that something changed on the server (`checkForUpdates`). A team or a player whose stored `updatedAt` is later than this device's is taken over, unless the answer can be from before a change made on this device (`answerMayPredateChange`: the change is still on the queue, or was not known to be stored when the question was asked). Without that rule a player just added could drop off this device's copy, and the upload for the next player then took them off the stored team as well. What is passed over is asked for again at the next interval, because another coach's change can be in it, too, and so is an answer that did not come (`askAgain`). The times alone do not tell:
 
 - An upload leaves this device's own `updatedAt` at its old value on purpose: were it moved, an upload that never arrives would hold off what other coaches change. Adding a player to a team or taking one off does not move it either. So the stored team often looks newer.
 - The server writes its times without a time zone, and the app reads them as local ones. To a device west of the server, a stored player looks hours newer than an edit made a moment ago.
@@ -2498,12 +2498,13 @@ The players' list only ever adds to a roster and updates it:
 - A player who was taken off here is not added again from an answer that can be from before that (`notePlayerTakenOff`). An erase counts as such a change to every team, stored already, and a team that was erased here is passed over for good (`teamsErasedHere`).
 - A player whom another coach took off stays on this device's copy, and its next change to the team puts them back on the stored one.
 
-An upload replaces the stored team as a whole, so of two coaches who change one team at the same moment, the later upload wins. Every change to a team has to be uploaded where it is made (`syncTeamToCloud`), or the next refresh undoes it. The one exception is a line made during a game: it stays on the device (`storeLines`, `teams/rosterManagement.js`), because no refresh runs then, and an upload would carry the team as it was when the game began.
+An upload replaces the stored team as a whole, so of two coaches who change one team at the same moment, the later upload wins. Every change to a team has to be uploaded where it is made (`syncTeamToCloud`), or the next refresh undoes it. A line made during a game stays on the device all the same (`storeLines`, `teams/rosterManagement.js`): only the teams screen refreshes then, so this device's copy of the team can be as old as the game, and an upload would undo what another coach has changed since.
 
 What a coach is in the middle of on a screen outlives a refresh:
 
 - The roster is drawn again after a refresh, and once more when its stats have loaded. The boxes that are ticked for a new line stay ticked (`updateTeamRosterDisplay({ keepTicks: true })`).
-- Team Settings puts a new or removed icon on the team at once and stores it with Save. A refresh in between can put the stored one back, so Save goes by what the settings show (`unsavedIcon`, `teams/teamSettings.js`).
+- The dialog for deleting a line goes by the line itself. Its place in the list can be another one after a refresh (`showDeleteLineDialog`).
+- Team Settings puts a new or removed icon on the team at once and stores it with Save. A refresh in between can put the stored one back, so the settings remember the one that is still to be saved (`unsavedIcons`, `teams/teamSettings.js`).
 
 Tests: `tests/scenarios/45-team-refresh.spec.ts`, `46-team-lines.spec.ts`.
 

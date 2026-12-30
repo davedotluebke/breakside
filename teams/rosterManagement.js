@@ -1065,9 +1065,10 @@ function addNewLine() {
  * are part of the stored team: a change that is made only here is undone by
  * the next refresh that takes the stored team over.
  *
- * During a game it stays on this device all the same. The teams are not
- * refreshed then (pollRosterOnce), and an upload carries the whole team: it
- * would undo what another coach has changed since the game began.
+ * During a game it stays on this device all the same. Only the teams screen
+ * refreshes then, so what this device has of the team can be as old as the
+ * game, and an upload carries all of it: it would undo what another coach has
+ * changed since.
  */
 function storeLines() {
     saveAllTeamsData();
