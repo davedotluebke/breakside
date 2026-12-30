@@ -15,6 +15,9 @@ const DB_VERSION = 1;
 const STORE = 'clips';
 
 let dbPromise = null;
+// How often the whole database was deleted under this page: at a sign-out,
+// or when the device changed hands (auth/deviceData.js deletes it by name).
+let deletions = 0;
 
 function openDb() {
     if (dbPromise) return dbPromise;
@@ -33,8 +36,15 @@ function openDb() {
         };
         req.onsuccess = () => {
             const db = req.result;
-            // A version bump from another tab closes us; reopen lazily.
-            db.onversionchange = () => { db.close(); dbPromise = null; };
+            // A version bump from another tab closes us; reopen lazily. No
+            // new version means the database is being deleted: that waits
+            // for this connection to close, and is counted, so that work
+            // already under way here does not make the database anew.
+            db.onversionchange = (event) => {
+                db.close();
+                dbPromise = null;
+                if (event && event.newVersion === null) deletions++;
+            };
             resolve(db);
         };
         req.onerror = () => { dbPromise = null; reject(req.error || new Error('IndexedDB open failed')); };
@@ -101,6 +111,7 @@ async function updateClip(id, patch) {
  * managing it.
  */
 async function enforceRetention({ maxBytes, maxAgeMs, now = Date.now() }) {
+    const deletedBefore = deletions;
     const clips = await listClips(); // newest first
     const removed = [];
     let keptBytes = 0;
@@ -114,7 +125,12 @@ async function enforceRetention({ maxBytes, maxAgeMs, now = Date.now() }) {
             keptBytes += clip.bytes || 0;
         }
     }
-    for (const id of removed) await deleteClip(id);
+    for (const id of removed) {
+        // The database was deleted meanwhile, these clips with it. Asking
+        // for one more would open it again, which makes an empty one.
+        if (deletions !== deletedBefore) break;
+        await deleteClip(id);
+    }
     return removed;
 }
 

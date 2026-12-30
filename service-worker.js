@@ -107,6 +107,16 @@ self.addEventListener('fetch', e => {
         return;
     }
 
+    // A PAGE is stored under its path alone, without its query. The query
+    // is read from the address by the page itself and never by the server,
+    // so one copy answers for every query (navigationFallbacks() below looks
+    // a page up under its bare path). And a query can carry what should not
+    // stay on the device after the visit: an invite's code, a share link's
+    // code. Any other file is stored as it was asked for.
+    const storeAs = e.request.mode === 'navigate'
+        ? requestUrl.origin + requestUrl.pathname
+        : e.request;
+
     // For our OWN (largely unversioned) assets, bypass the browser HTTP cache on
     // the network attempt so a redeploy is picked up immediately instead of the
     // browser handing back a stale cached landing.css/logo/etc.
@@ -119,7 +129,7 @@ self.addEventListener('fetch', e => {
                 const responseClone = networkResponse.clone();
                 caches.open(cacheName)
                     .then(cache => {
-                        cache.put(e.request, responseClone);
+                        cache.put(storeAs, responseClone);
                     });
             }
             return networkResponse;
@@ -186,8 +196,9 @@ function reloadRequest(request) {
  *
  *   1. the address as asked for;
  *   2. the same page without its query. The precache holds each page under
- *      its bare path, and a page reads its query from the address itself
- *      (/landing/join.html?code=...);
+ *      its bare path, a page that was loaded is stored under it too (the
+ *      fetch handler above), and a page reads its query from the address
+ *      itself (/landing/join.html?code=...);
  *   3. for a directory, its index file. The precache lists files, so it
  *      holds /landing/index.html and not /landing/, the address every link
  *      and redirect uses;

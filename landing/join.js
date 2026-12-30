@@ -178,24 +178,14 @@ async function getAuthHeaders() {
 // Invite Code Extraction
 // =============================================================================
 
+// The code goes into the address of this page's requests to the API, so it
+// is taken only when it has the shape of a code: landing/inviteCode.js
+// (loaded before this script) reads it from /join/{code} or ?code={code} and
+// answers null for anything else. If that script is missing, there is no code.
 function getInviteCodeFromURL() {
-    // URL format: /join/{code} or /landing/join.html?code={code}
-    const path = window.location.pathname;
-    
-    // Check path-based format first: /join/{code}
-    const joinMatch = path.match(/\/join\/([A-Za-z0-9]+)/);
-    if (joinMatch) {
-        return joinMatch[1].toUpperCase();
-    }
-    
-    // Check query param format: ?code={code}
-    const params = new URLSearchParams(window.location.search);
-    const codeParam = params.get('code');
-    if (codeParam) {
-        return codeParam.toUpperCase();
-    }
-    
-    return null;
+    return window.BREAKSIDE_INVITE_CODE
+        ? window.BREAKSIDE_INVITE_CODE.fromAddress(window.location.pathname, window.location.search)
+        : null;
 }
 
 // =============================================================================
@@ -214,7 +204,7 @@ async function fetchInviteInfo(code) {
             }
         } catch (_) { /* treat as anonymous */ }
 
-        const response = await fetch(`${API_BASE}/api/invites/${code}/info`, { headers });
+        const response = await fetch(`${API_BASE}/api/invites/${encodeURIComponent(code)}/info`, { headers });
 
         if (!response.ok) {
             // Tag the error with the HTTP status so callers classify on status,
@@ -322,14 +312,13 @@ async function redeemInvite() {
 
     try {
         const headers = await getAuthHeaders();
-        const response = await fetch(`${API_BASE}/api/invites/${inviteCode}/redeem`, {
+        const response = await fetch(`${API_BASE}/api/invites/${encodeURIComponent(inviteCode)}/redeem`, {
             method: 'POST',
             headers
         });
 
         if (response.status === 409) {
-            // Already a member — terminal success; clear the pending code.
-            localStorage.removeItem('pendingInviteCode');
+            // Already a member — terminal success.
             showAuthMessage("You're already on this team!", 'success');
             setTimeout(() => {
                 window.location.href = '/';   // not /app/: that path is not a route (see auth/auth.js resetPassword)
@@ -343,9 +332,6 @@ async function redeemInvite() {
         }
 
         const result = await response.json();
-
-        // Redemption succeeded — now it's safe to drop the pending invite code.
-        localStorage.removeItem('pendingInviteCode');
 
         // Show success state
         successTeamName.textContent = result.team?.name || inviteInfo?.teamName || 'the team';
@@ -481,11 +467,13 @@ signupForm?.addEventListener('submit', async (e) => {
 
 googleSignInBtn?.addEventListener('click', async () => {
     try {
-        // Store invite code in localStorage so we can use it after redirect
-        if (inviteCode) {
-            localStorage.setItem('pendingInviteCode', inviteCode);
+        // Google takes the visitor away and brings them back to a fresh load
+        // of this page. Leave that load a note that they chose this, for
+        // this invite, so that it can finish the join (landing/inviteCode.js).
+        if (inviteCode && window.BREAKSIDE_INVITE_CODE) {
+            window.BREAKSIDE_INVITE_CODE.keepForReturn(localStorage, inviteCode, Date.now());
         }
-        
+
         const { error } = await supabaseClient.auth.signInWithOAuth({
             provider: 'google',
             options: {
@@ -512,12 +500,30 @@ joinTeamBtn?.addEventListener('click', redeemInvite);
 // =============================================================================
 
 switchAccountBtn?.addEventListener('click', async () => {
+    const switchMessage = document.getElementById('switchMessage');
+    if (switchMessage) switchMessage.classList.add('hidden');
+    switchAccountBtn.disabled = true;
     try {
-        await supabaseClient.auth.signOut();
-        updateUIForUser(null);
-        prepareSignInCheck();
+        // Signing out here clears this device as signing out inside the app
+        // does (leaveDevice.js): the next account is to find nothing of this
+        // one's. False: there are changes on the device that never reached
+        // the server, and the visitor chose to stay signed in.
+        const left = await window.BREAKSIDE_LEAVE_DEVICE.signOutAndLeave({
+            auth: supabaseClient.auth,
+            userId: currentUser?.id || null,
+        });
+        if (left) {
+            updateUIForUser(null);
+            prepareSignInCheck();
+        }
     } catch (error) {
         console.error('Sign out error:', error);
+        if (switchMessage) {
+            switchMessage.textContent = error.message || 'Failed to sign out';
+            switchMessage.classList.remove('hidden');
+        }
+    } finally {
+        switchAccountBtn.disabled = false;
     }
 });
 
@@ -535,16 +541,16 @@ async function initialize() {
 
     // Get invite code from URL
     inviteCode = getInviteCodeFromURL();
-    
-    // Check for pending invite from Google OAuth redirect. Keep it in storage
-    // until redemption actually succeeds — on an OAuth return the Supabase
-    // session may still be hydrating from the URL hash, so clearing it now
-    // (before getSession resolves a user) would dead-end the join. redeemInvite()
-    // removes it once the team is joined.
-    const pendingCode = localStorage.getItem('pendingInviteCode');
-    if (pendingCode && !inviteCode) {
-        inviteCode = pendingCode;
-    }
+
+    // This page joins a team only when its visitor asks: by pressing Join
+    // Team, or by signing in or creating an account here, which the forms
+    // below finish themselves. Choosing Google is asking too, but it comes
+    // back as a fresh load, so the page left itself a note before the
+    // visitor went (landing/inviteCode.js). The note is taken here, on every
+    // load and whatever it says: it counts only for the invite this address
+    // names, only for a few minutes, and only once.
+    const backFromGoogle = !!window.BREAKSIDE_INVITE_CODE
+        && window.BREAKSIDE_INVITE_CODE.takeReturn(localStorage, inviteCode, Date.now());
 
     if (!inviteCode) {
         showError('No Invite Code', 'Please use the invite link shared with you.');
@@ -561,29 +567,24 @@ async function initialize() {
         if (session?.user) {
             updateUIForUser(session.user);
 
-            // If we just came from an OAuth redirect, auto-redeem now that the
-            // session resolved. The SIGNED_IN handler below also covers the case
-            // where the hash hadn't finished hydrating yet; redeemInProgress
-            // de-dupes the two paths.
-            if (pendingCode) {
-                redeemInvite();
-            }
+            // Back from Google for this invite: finish the join they asked
+            // for. The session that came with them is in place by now: the
+            // sign-in library reads the address before it answers. Anyone
+            // else who arrives signed in is shown the invite and the Join
+            // Team button.
+            if (backFromGoogle) redeemInvite();
         } else {
             // The sign-in forms are what this visitor sees.
             prepareSignInCheck();
         }
 
-        // Listen for auth changes. On a genuine sign-in (incl. OAuth return,
-        // which fires SIGNED_IN once the session hydrates from the hash),
-        // auto-redeem the invite so Google joins don't dead-end on a manual tap.
+        // Listen for auth changes, to show who is signed in, and for nothing
+        // else. A sign-in announced here is no reason to join: the sign-in
+        // library announces the session it already holds every time the page
+        // comes back into view, and whoever signs in in another tab.
         supabaseClient.auth.onAuthStateChange((event, session) => {
             console.log('Auth state changed:', event);
-            if (session?.user) {
-                updateUIForUser(session.user);
-                if (event === 'SIGNED_IN' && inviteCode) {
-                    redeemInvite();
-                }
-            }
+            if (session?.user) updateUIForUser(session.user);
         });
 
     } catch (error) {

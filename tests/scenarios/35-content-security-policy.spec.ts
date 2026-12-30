@@ -889,6 +889,56 @@ test.describe('the site under its content security policy, enforced', () => {
       await outside.close();
     }
   });
+
+  test('with the service worker in control, a page opened with a query is kept under its path alone', async ({ page, site, refused, unanswered }) => {
+    site.precache(['/', '/index.html']);
+    await stubFonts(page);
+    try {
+      // Registered by hand, from a page that starts nothing (see the test above).
+      await page.goto('/privacy.html');
+      await page.evaluate(async () => {
+        await navigator.serviceWorker.register('/service-worker.js');
+        await navigator.serviceWorker.ready;
+        if (!navigator.serviceWorker.controller) {
+          await new Promise(resolve => navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }));
+        }
+      });
+
+      // A page opened through the worker, with the kind of query a link to
+      // this site can carry.
+      await page.goto('/privacy.html?code=ABCD1234&share=a8f3e2b1c9d4');
+      await expect(page.locator('h1').first()).toBeVisible();
+      expect(await page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true);
+
+      const kept = () => page.evaluate(async () => {
+        const addresses: string[] = [];
+        for (const name of await caches.keys()) {
+          for (const request of await (await caches.open(name)).keys()) {
+            const url = new URL(request.url);
+            addresses.push(url.pathname + url.search);
+          }
+        }
+        return addresses.sort();
+      });
+      await expect.poll(kept).toContain('/privacy.html');
+      expect((await kept()).filter(address => address.includes('?'))).toEqual([]);
+
+      // That one copy answers for the page with any other query, when the
+      // network is away.
+      site.network(false);
+      await page.goto('/privacy.html?code=WXYZ5678', { waitUntil: 'commit' });
+      await expect(page.locator('h1').first()).toBeVisible();
+      expect(new URL(page.url()).search).toBe('?code=WXYZ5678');
+      expect(refused).toEqual([]);
+    } finally {
+      site.network(true);
+      await page.evaluate(async () => {
+        for (const registration of await navigator.serviceWorker.getRegistrations()) await registration.unregister();
+      }).catch(() => {});
+    }
+    // With the network gone no outside host answered either.
+    unanswered.length = 0;
+  });
 });
 
 // ─── The installed app with the network gone ────────────────────────────────

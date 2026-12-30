@@ -14,6 +14,7 @@
  *   ├── utils/                   # Utility functions
  *   │   ├── appAddress.js       # The app runs only at the root of its site (the first import)
  *   │   ├── landingHop.js       # Leaving for the landing page, and noticing a hop that came straight back
+ *   │   ├── signInReturn.js     # What a sign-in link left in the address: a reset to finish, or a failure to tell
  *   │   ├── helpers.js          # Pure utility functions and current state accessors
  *   │   ├── eventStats.js       # Player/team stats from game events (id-keyed)
  *   │   ├── gameFlow.js         # Score margin by point, runs, leads, halves (pure)
@@ -84,6 +85,7 @@ import { log } from './utils/logger.js';
 import './store/storageKeyMigration.js';
 import './auth/config.js';
 import './auth/signOutBackup.js';
+import './auth/deviceData.js';
 import './auth/captcha.js';
 import './auth/auth.js';
 import './auth/loginScreen.js';
@@ -179,6 +181,7 @@ import { matchShareRoute, startShareGuest } from './teams/shareGuest.js';
 // Deep links into the signed-in app (/?open=mail&team=<id>, from the held-mail notice).
 import { parseDeepLink, stripDeepLink } from './utils/deepLink.js';
 import { leaveForLanding, cameBackFromLanding, addressWithoutHopMark } from './utils/landingHop.js';
+import { readSignInReturn, isRecoverySession } from './utils/signInReturn.js';
 import './game/genderRatioDropdown.js';
 import './game/pointStats.js';
 import './game/undoLogic.js';
@@ -514,10 +517,12 @@ async function initializeApp() {
     const hasAuthCallback = window.location.hash.includes('access_token') ||
                            window.location.hash.includes('refresh_token') ||
                            window.location.hash.includes('error_description');
-    // The emailed password-reset link is one of those callbacks, tagged
-    // type=recovery. Read it now, before the hash is cleaned up below; the
-    // dialog it opens lives in teams/accountPassword.js.
-    const isPasswordRecovery = hasAuthCallback && /[#&]type=recovery(?:&|$)/.test(window.location.hash);
+    // What that link left in the address, read now: the sign-in library
+    // takes its part of the address away once it has read it. An emailed
+    // password reset of the older kind is one of these, tagged
+    // type=recovery; whether this load really is one is settled further
+    // down, once the library has taken a session (utils/signInReturn.js).
+    const signInReturn = readSignInReturn(window.location.hash, window.location.search);
     // The mark of a hop to the landing page that did not arrive there
     // (utils/landingHop.js). Read once and taken off the address at once, so
     // that it describes this load only: the next one may try again.
@@ -550,7 +555,12 @@ async function initializeApp() {
                     if (hasAuthCallback) {
                         history.replaceState(null, '', window.location.pathname);
                     }
-                    if (isPasswordRecovery) {
+                    // A reset only if the session now held is the one the
+                    // address carried as a reset. The tag alone, next to
+                    // whoever was signed in already, opens nothing: that
+                    // dialog does not ask for the current password
+                    // (teams/accountPassword.js).
+                    if (isRecoverySession(signInReturn, window.breakside.auth.getCurrentSession())) {
                         // Finish the reset before anything else asks for
                         // attention; the install prompt can wait for a
                         // later sign-in.
@@ -579,11 +589,13 @@ async function initializeApp() {
                 if (window.breakside?.loginScreen?.showAuthScreen) {
                     window.breakside.loginScreen.showAuthScreen();
                 }
-                // Say why when Supabase said: an expired reset link comes
-                // back as #error_description=Email+link+is+invalid+or+has+expired.
+                // Say why, when the link said that it failed (a reset link
+                // that has run out comes back with error_code=otp_expired):
+                // in a sentence of the app's own, chosen by that code. The
+                // address's own words are never shown.
                 const why = backFromLanding
                     ? LANDING_UNREACHABLE_MESSAGE
-                    : new URLSearchParams(window.location.hash.slice(1)).get('error_description');
+                    : signInReturn.message;
                 const authError = document.getElementById('authError');
                 if (why && authError) {
                     authError.textContent = why;
@@ -633,8 +645,9 @@ function handleAuthStateChange(event, user) {
             break;
         case 'PASSWORD_RECOVERY':
             // supabase-js fires this instead of SIGNED_IN for a reset-link
-            // session. The boot path normally opens the dialog first, from
-            // the URL hash; this is the backstop, and a no-op if it is up.
+            // session, once the sign-in service has confirmed it. The boot
+            // path normally opens the dialog first, for the session the
+            // address carried; this is the backstop, and a no-op if it is up.
             showChangePasswordDialog({ recovery: true });
             break;
     }

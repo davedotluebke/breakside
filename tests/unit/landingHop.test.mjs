@@ -315,7 +315,12 @@ test('the landing page takes the same mark off its own address', () => {
     const strip = landing.match(/if \(window\.location\.hash === '([^']+)'\) \{\s*history\.replaceState\(history\.state, '', window\.location\.pathname \+ window\.location\.search\);\s*\}/);
     assert.ok(strip, 'landing/landing.js no longer takes the mark off');
     assert.equal(strip[1], HOP_MARK);
-    // Before the page reads its address for anything else.
-    assert.ok(landing.indexOf(strip[0]) < landing.indexOf('window.location.hash.slice(1)'));
-    assert.ok(landing.indexOf(strip[0]) < landing.indexOf('type=recovery'));
+    // Before the script uses the address for anything else. (What a sign-in
+    // link left in the address is read earlier still, in the page's head;
+    // tests/unit/signInReturn.test.mjs has that the mark says nothing to
+    // that reader.)
+    const first = name => { const at = landing.indexOf(name); assert.ok(at > 0, `${name} is not in landing/landing.js`); return at; };
+    assert.ok(landing.indexOf(strip[0]) < first('window.BREAKSIDE_MAIL_LINK'));
+    assert.ok(landing.indexOf(strip[0]) < first('window.BREAKSIDE_SIGNIN_RETURN'));
+    assert.equal(landing.match(/window\.location\.hash/g).length, 1, 'landing/landing.js reads the fragment itself for the mark and nothing else');
 });

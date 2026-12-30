@@ -68,6 +68,44 @@ export function buildDiagnostics(s = {}) {
     return d;
 }
 
+/**
+ * Plain words for each line buildDiagnostics() can produce, for the sentence
+ * the dialog shows above its Send button. A line added there needs words
+ * here (tests/unit/feedbackInfo.test.mjs holds the two together).
+ */
+export const INCLUDED_WORDS = {
+    App: 'the app version',
+    Site: 'the site it came from',
+    'Running as': 'installed app or browser tab',
+    Device: 'your browser and device',
+    Viewport: 'screen size',
+    Online: 'online or offline',
+    Screen: 'the screen you are on',
+    Team: 'your current team',
+    Role: 'your role on the team',
+    Game: "the team's latest game",
+    Score: 'its score',
+    'Unsynced changes': 'unsynced changes',
+    'Local time': 'your local time and time zone',
+};
+
+/**
+ * One sentence naming everything that goes with a message: what the server
+ * adds from the account, then each line of these diagnostics. It is built
+ * from the same object the dialog sends, so it names what is sent this time
+ * and nothing else. A line with no words of its own is named by its label.
+ */
+export function describeIncluded(diagnostics = {}) {
+    const names = Object.keys(diagnostics || {})
+        .map(label => (Object.hasOwn(INCLUDED_WORDS, label) ? INCLUDED_WORDS[label] : label.toLowerCase()));
+    const fromAccount = 'Sent with your message: your name, account email and account ID';
+    if (!names.length) return `${fromAccount}.`;
+    let list = names[0];
+    if (names.length === 2) list = `${names[0]} and ${names[1]}`;
+    if (names.length > 2) list = `${names.slice(0, -1).join(', ')}, and ${names[names.length - 1]}`;
+    return `${fromAccount}, plus ${list}.`;
+}
+
 /** `Label: value` lines, for the mail body and the dialog's details list. */
 export function formatDiagnostics(diagnostics = {}) {
     return Object.entries(diagnostics).map(([k, v]) => `${k}: ${v}`).join('\n');

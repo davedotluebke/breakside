@@ -1065,7 +1065,11 @@ For parallel development, feature branches use git worktrees in `.worktrees/<fea
 The service worker implements a network-first strategy with cache fallback:
 
 1. Try network request first
-2. On success, cache the response
+2. On success, cache the response. A page (a navigation) is stored under its
+   path alone, without its query: the page reads its query from the address
+   itself, so one copy answers for every query, and a query can carry what
+   should not stay on the device after the visit (an invite's code, a share
+   link's code). Any other file is stored as it was asked for
 3. On failure (or timeout), serve from cache
 4. API calls to `api.breakside.pro` are never cached
 
@@ -1284,8 +1288,12 @@ menu's Give Feedback dialog in `ui/feedbackDialog.js`) delivers to the same
 <help@<base>>` (the list domain when no base domain is set), To the support
 address, Reply-To the signed-in user, and our loop marker. The body is the
 user's text, then their name, email and user ID, then the diagnostics the
-client attached (version, device, team and game IDs, sync state; the dialog
-shows the user the exact list). Nothing is stored, the send included, so a
+client attached (version, device, team and game IDs, sync state). The dialog
+names every one of them in a sentence above its Send button, built from the
+object it sends (`describeIncluded()` in `utils/feedbackInfo.js`), with the
+values folded away below it; a line added to `buildDiagnostics()` needs words
+in `INCLUDED_WORDS`, and `privacy.html` lists the same details. Nothing is
+stored, the send included, so a
 bounce of the message marks no contact. Limits are in memory:
 5 per account per hour and 60 server-wide, a failed send gives its slot
 back. Refusals map to 400 / 429 / 503 (no `help=` forward) / 502 (provider),
@@ -2774,7 +2782,7 @@ A third layer, a sibling of lineup narration, for the New Scrimmage / Edit Squad
 
 `narration/clipRecorder.js` keeps a copy of what a narration session heard and produced, so misheard clips can be replayed through the test harness (`breakside_server/tests/narration/`) instead of guessed at. It exists because the harness's scenarios are TTS-clean or synthetic and the real failures happen on sideline audio.
 
-- **Privacy contract** (mirrored in `privacy.html` § Voice narration): off by default; the Advanced Settings toggle (`narration.recordClips`) persists `true` only after the recorder's own disclosure is accepted (`confirmOptIn()`); clips live in this browser's IndexedDB (`narration/clipStore.js`, database `breakside-narration-clips`) and leave the device only through the coach's Export action (share sheet, else download). **There is no upload path** — that absence, not a deployment gate, is the guarantee; do not add one. Retention trims clips older than 30 days or beyond 200 MB total, after every save and at startup. A browser that has never saved a clip never opens the database: the first save sets a `localStorage` marker (`breakside_narration_clips_used`), and the startup trim, the manage dialog's listing and Export all / Delete all are all gated on it, so the feature leaves no trace on a device that did not opt in (pinned by `tests/scenarios/29-narration-clips.spec.ts`).
+- **Privacy contract** (mirrored in `privacy.html` § Voice narration): off by default; the Advanced Settings toggle (`narration.recordClips`) persists `true` only after the recorder's own disclosure is accepted (`confirmOptIn()`); clips live in this browser's IndexedDB (`narration/clipStore.js`, database `breakside-narration-clips`) and leave the device only through the coach's Export action (share sheet, else download). **There is no upload path** — that absence, not a deployment gate, is the guarantee; do not add one. Retention trims clips older than 30 days or beyond 200 MB total, after every save and at startup. A browser that has never saved a clip never opens the database: the first save sets a `localStorage` marker (`breakside_narration_clips_used`), and the startup trim, the manage dialog's listing and Export all / Delete all are all gated on it, so the feature leaves no trace on a device that did not opt in (pinned by `tests/scenarios/29-narration-clips.spec.ts`). Signing out, and another account opening the app on the device, delete the database and turn the toggle off (§ Whose data a device holds).
 - **Capture**: `realtimeSession.setAudioTap({onSessionStart, onAudioChunk, onSessionStop})` observes the outgoing PCM16 chunks *after* they are sent, so a clip is byte-identical to what OpenAI heard (the harness streams PCM16 at 24 kHz). `onSessionStop` fires exactly once per started session — normal stop, capture failure, or socket death (`aborted: true`). Which surface owns the session (`kind`: `events` | `lineup` | `squads`, else `unknown`) is inferred from each surface's `getPhase()`, all of which are `connecting` before they call `start()`, so no surface knows the recorder exists. The transcript is the session's own at stop (kept per utterance: § The transcript and the stop path), so a clip's audio and transcript describe the same session even when the recognizer left a word out. The clip also records which build heard it (`app`: version, build, deploy label).
 - **Context**: roster, on-field line and the slow pass's `game_context` are snapshotted at start, **for the two in-game surfaces only**. The squad picker opens from the team screen, where `currentGame()` is whichever game was open last; its first real clips (2026-11-25) came out carrying that stale game's id, score and line. A `squads` or `unknown` clip therefore has no game context, and the bundle writes `game_context: null` rather than inventing one.
 - **Results**: three bus channels carry the model's answer back to the clip of the session that produced it. `narrationFinalized` is published by the engine after `/finalize`. `lineupResolved` and `squadsResolved` are published in one place, the shared capture layer (`rosterNarration.js` `processTranscript`), on the channel each layer names in its spec (`resultChannel`). Those two carry the request as well as the response, which for squads is the whole picker state the pass was given (pool, who is here, who is pinned, squad names, current placement); the clip's roster is replaced by that pool.
@@ -2880,12 +2888,24 @@ the testing recipe are in [docs/dev-notes/password-change.md](docs/dev-notes/pas
 - **Reset (signed out)**: *Forgot password?* on either sign-in form sends
   `resetPasswordForEmail`. The link signs the user in with a recovery session
   and lands on `/` (from the app: `#access_token=…&type=recovery`) or
-  `/landing/?reset=true#…` (from the landing page). `main.js` reads the hash
-  before cleaning it and opens the same dialog in recovery mode (no
-  current-password field); `landing/landing.js` shows its own new-password
-  form. Both also listen for supabase-js's `PASSWORD_RECOVERY` event as a
-  backstop. An expired link arrives as `#error_description=…`, which both
-  pages display. That is the link Supabase's own mail templates make. With
+  `/landing/?reset=true#…` (from the landing page). Both pages read the
+  address as they open (`utils/signInReturn.js`; `landing/signInReturn.js`
+  is its classic twin, loaded in the landing page's head), before
+  supabase-js takes its part of the address away. Once supabase-js holds a
+  session, `main.js` opens the same dialog in recovery mode (no
+  current-password field) and `landing/landing.js` shows its own
+  new-password form, but only when that session is the one the address
+  carried with the `type=recovery` tag. supabase-js takes a session from an
+  address only after the sign-in service has confirmed it; the tag by
+  itself, next to whoever is signed in already, opens nothing, because an
+  address is text that anyone can write into a link and that form asks for
+  no current password. Both pages also listen for supabase-js's
+  `PASSWORD_RECOVERY` event as a backstop. A link that has run out arrives
+  as `#error=…&error_code=otp_expired&error_description=…`. Both pages say
+  so in a sentence of their own, chosen by the code, and never show the
+  address's words, for the same reason
+  (`tests/scenarios/40-sign-in-return.spec.ts`). That is the link Supabase's
+  own mail templates make. With
   the templates in `docs/sign-in-mail-templates.md` the link comes back as
   `#token_hash=…&type=recovery` instead and is finished on
   `/landing/confirm.html`, which has the new-password form itself
@@ -2925,6 +2945,40 @@ the testing recipe are in [docs/dev-notes/password-change.md](docs/dev-notes/pas
   In / Providers → Email*): set it to the same number, since the forms are
   only a courtesy in front of it. A stricter answer from Supabase comes back
   as `weak_password` and is shown as it is.
+
+### Whose data a device holds
+
+The app keeps a copy of a coach's teams, rosters and games in the browser (`teamsData`, the sync queue and the rest of `LOCAL_DATA_KEYS`), and that copy outlives a session on purpose: a coach whose sign-in runs out at a field with no signal keeps what was recorded. A tablet is also passed from one coach to the next. `auth/deviceData.js` holds the rules that keep the two apart. It is pure and storage-injected (`tests/unit/deviceData.test.mjs`); `tests/scenarios/44-device-changes-hands.spec.ts` drives the pages. **A new storage key that holds anything of a person's goes on one of that file's lists** (`LOCAL_DATA_KEYS` for teams, games and unsent work, `PERSONAL_KEYS` for the rest); one that is on neither outlives every sign-out.
+
+- **The stamp.** `breakside_local_data_owner` holds the id of the account the copy was loaded for. An account that signs in and finds its own id keeps the copy. One that finds no stamp takes the copy as its own: that is every device from before the stamp existed, and the one case where a copy can change owner. A device where someone left by a path that did not clear it, before this was built, hands that copy to whoever opens the app next.
+- **Another account's copy is removed before anything is loaded or sent** (`takeOver`), with no copy kept, together with what else on the device is one person's: the cached team icons, an unsent feedback draft, the invite page's return note, and saved narration clips with the switch that keeps them. When the copy holds changes that never reached the server (the queue and the dead letter, counted from storage), the newcomer is asked first with a native `confirm()` (*The question*, below). Cancel signs that session out again (scope `local`, this device only) and leaves everything for the account it belongs to.
+- **Leaving on purpose ends the session and clears the device there and then** (`endSession`, then `leave`): the app's Sign Out, the landing page's Sign Out, an invite page's *Use a different account*, and the sign-out that follows an account deletion. Each asks first when something never reached the server, and counts both kinds: changes still waiting to be sent, and changes the queue set aside after repeated errors, which it does not send again. They are counted on the device (`storedChanges()`), because every open page of the app has a queue of its own in memory, and one that only counted its own would erase what a second tab has written there without a word. The app's Sign Out tries its own queue once more before it asks, except when such changes of another tab are on the device (`waitingElsewhere()`): a page writes its whole queue, over whatever is stored. The stamp becomes `nobody`, which no account can claim, so that whatever a page still open in another tab writes back afterwards is removed at the next sign-in, the same account's included. A session that ends by itself (`SIGNED_OUT` from the library) clears nothing.
+- **The copy kept at sign-out** (`auth/signOutBackup.js`) is unchanged: written only when unsent work goes, for the account the stamp names, and gone after a day or at the next sign-in by anyone else.
+- **Clear Cache** (`clearLocalData()`) is not a change of hands and takes the copy only. No screen has a button for it at present; the function is kept for the handler in `teams/teamList.js`.
+- **The device's own preferences stay** through all of it: theme, panel states, the debug switch, the API override, export and statistics preferences, hints. They are nobody's data.
+
+**One door for a session.** `auth/auth.js` takes a session as the page's own in one function, `takeSession()`, whichever way it arrives: found at start-up, announced by supabase-js, or returned to the sign-in form. It decides with `onArrival()` and acts before `currentSession` is set, synchronously, so nothing runs between the decision and the session becoming usable. It never asks: a session that needs the question sends a running page back to its start. `initializeAuth()` settles the stored session itself (`settleStoredSession()`) and does not wait for `INITIAL_SESSION`: a decision that destroys data should not hang on the library's emission order. Test mode (`enableTestMode`) does not come through it, and stamps nothing.
+
+**The question** is put by a page that is starting, to somebody who is looking at it. A page that starts in the background waits until it is in view. Chrome answers `confirm()` with a no by itself, at once, in a tab that is not the one in front, and taken for an answer that would sign out whoever is just signing in, in the tab that is. For the same reason a no that comes back within 200 ms is not believed the first time: the question is put again at the next sign of a person (focus, a tap, a key), and what comes back then counts. The other tabs go on meanwhile, so everything is read again after each wait and each answer, and an answer counts only for the question it was given to. A browser test that dismisses this dialog has to take as long as a person would (`A_QUICK_READER_MS` in the spec).
+
+**A running page never changes account.** supabase-js keeps one session per browser profile, shared by every tab, and `getSession()` reads it from storage each time. A page that is running for one account holds that account's teams and queue in memory. When a session for another account turns up, by an event or by `getFreshSession()` / `forceRefreshSession()` finding one, the page stops handing out tokens (`isAuthenticated()` goes false) and reloads; the fresh page settles ownership at start-up as above. `updatePassword()` checks the same thing first, because `updateUser()` acts on whatever session the library holds.
+
+The same goes for the device. The store and sync modules read the local copy into memory as they load, before anything is known about a session, so `auth/auth.js` notes the stamp the device carried at that moment (`memoryGoesWith`) and compares it with the stamp there now (`handedOver()`): when the page comes back into view or out of the Back button's memory, when another tab changes the stamp (the `storage` event), and whenever a session is taken or handed out. If they differ the page reloads. A page that slept through a sign-out in another tab would otherwise wake with the first account's teams on its screen. So would one that heard of it: such a page has nobody signed in and leaves for the landing page, and the Back button can still bring it back with everything it had in memory. The check therefore does not ask whether anyone is signed in on the page; and a page with nobody signed in is handed no session by `getFreshSession()` or `forceRefreshSession()`, whatever the library holds. The stamp on the device is not enough by itself: a page that was waiting in the background while another tab took the device over finds the stamp of the very account it is about to start for, and still has the first account's data in memory.
+
+**Ending a session.** `endSession()` in `auth/deviceData.js` is what every sign-out goes through, in the app and on the landing pages. A sign-out has two halves, telling the service and taking the session off the device, and the library's `signOut()` does both, in that order. It is not used, because of two things it does:
+
+- A session that has run out is renewed before the service is told, and when that fails for want of a network the library returns early and leaves the session where it is. `getSession()` then answers `null` with an error, which looks like signed out, and the next page that has a network renews it and is signed in.
+- The second half comes whenever the service answers, and takes away whatever session the device holds by then. A page that stopped waiting has gone on to its sign-in form in the meantime, so that can be the next person's.
+
+So the helper does the halves apart. It tells the service (`admin.signOut()` with the session's own token) and waits five seconds at most; then it takes the session off the device through the library's own `_removeSession()`, which tells the other tabs too. What the service answers after that changes nothing, and a renewal still in flight does not bring the session back. When the wait is given up the service may not have been told, as with no network at all: the session is gone from the device all the same. This leans on three names the library does not document (`storage`, `storageKey`, `_removeSession`); `tests/unit/endSession.test.mjs` runs the helper against the copy in `vendor/`, so replacing that copy shows whether it still holds.
+
+In the app the session goes before the data, and the page's own listeners are told last (`leaveDevice()` in `auth/auth.js`): `main.js` leaves for the landing page on `SIGNED_OUT`, so the library's own event is held back until the device is clear. If the session cannot be taken off the device, nothing is cleared and Sign Out says that it failed.
+
+**The landing pages** are classic scripts and do not run the app. Their sign-out buttons go through `landing/leaveDevice.js`, which loads `auth/deviceData.js`, `auth/signOutBackup.js` and `store/storageKeyMigration.js` with `import()` when the button is pressed. It asks first when unsent changes are on the device (the page cannot try to sync them), ends the session, then clears. If the modules cannot be loaded it does not sign out and says so: a sign-out there must never leave the data behind without a word. Signing in on those pages needs nothing: the copy is settled when the app is opened.
+
+**Narration clips.** `forgetClips()` deletes the IndexedDB database by name and turns `narration.recordClips` off, since the switch is a consent the next person has not given. The used-marker goes only once the database is gone, so a deletion that could not finish is tried again at the next leave. `narration/clipStore.js` closes its connection when told the database is being deleted and counts it, so that a start-up trim already under way does not open the database again and leave an empty one.
+
+**Not done here.** Service-worker caches are not cleared at sign-out: pages are stored by path and API answers are never stored (§ Offline Support), and clearing them would take the offline start away. Signing out works with no network, and with one that stalls, for the reason above: the session is gone from the device, though the service may not have been told.
 
 ### Sign-in check
 
@@ -3786,6 +3840,8 @@ env var away, and the abuse case is unchanged.
 auth/
 ├── config.js         # Supabase URL and public (publishable) API key; the sign-in check's site key
 ├── auth.js           # Supabase client, session management
+├── deviceData.js     # Whose data the device holds, and what goes when it changes hands (§ Whose data a device holds)
+├── signOutBackup.js  # The copy kept for a day when a sign-out removes unsent work
 ├── captcha.js        # The sign-in check (§ Sign-in check)
 └── loginScreen.js    # Login/signup UI component
 
@@ -3799,7 +3855,7 @@ Exported via `window.breakside.auth`:
 - `getCurrentUser()` - Get current user object
 - `getAuthHeaders()` - Get `Authorization: Bearer {token}` header
 - `signIn(email, password)` - Sign in
-- `signOut()` - Sign out and redirect to landing
+- `signOut()` - Sign out and clear the device (§ Whose data a device holds); `main.js` then leaves for the landing page
 
 ---
 

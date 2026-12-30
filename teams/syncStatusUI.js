@@ -7,6 +7,7 @@ import {
     API_BASE_URL, getSyncStatus, processSyncQueue, syncUserTeams, pullFromCloud,
     getSyncQueueItems, clearSyncQueue,
 } from '../store/sync.js';
+import { storedChanges, waitingElsewhere, aboutSetAside } from '../auth/deviceData.js';
 import { populateCloudTeamsAndGames } from './teamList.js';
 import { showControllerToast } from '../game/controllerState.js';
 import { escapeHtml, escapeAttr, safeNumber } from '../utils/escapeHtml.js';
@@ -135,11 +136,57 @@ function resetSignOutButton() {
 }
 
 /**
+ * What this device holds that the cloud does not: changes waiting to be sent,
+ * and changes the queue gave up on and set aside after repeated errors
+ * (store/sync.js). A sign-out erases both.
+ *
+ * Of the ones that wait, `here` are in this page's own queue, and `elsewhere`
+ * are on the device and not in it: a second tab of the app has a queue of its
+ * own, and wrote them since this page read the list.
+ */
+function unsyncedChanges() {
+    const own = getSyncQueueItems();
+    const elsewhere = waitingElsewhere(localStorage, own);
+    return {
+        here: own.length,
+        elsewhere,
+        waiting: own.length + elsewhere,
+        setAside: storedChanges(localStorage).setAside,
+    };
+}
+
+/** Why there are unsynced changes, and what would help, for the question below. */
+function whyUnsynced(unsynced, isOnline) {
+    const setAside = aboutSetAside(unsynced);
+    if (unsynced.waiting === 0) return setAside;
+
+    let aboutWaiting;
+    if (unsynced.elsewhere > 0) {
+        // A page that starts now reads the other tab's changes with the list,
+        // and sends them. It has to start before the connection is back: this
+        // page then sends its own at once, and writes its list over theirs.
+        const one = unsynced.elsewhere === 1;
+        let which = one ? 'it is' : 'they are';
+        if (unsynced.here > 0) which = `${unsynced.elsewhere} of them ${one ? 'is' : 'are'}`;
+        aboutWaiting = isOnline
+            ? `${which[0].toUpperCase()}${which.slice(1)} from another tab of the app. `
+                + `Opening the app in a new tab first would let ${one ? 'it' : 'them'} sync.`
+            : `You're offline, and ${which} from another tab of the app. `
+                + `Opening the app in a new tab first, and then reconnecting, would let ${unsynced.waiting === 1 ? 'it' : 'them'} sync.`;
+    } else if (!isOnline) {
+        aboutWaiting = 'You\'re offline. Reconnecting first would let them sync.';
+    } else {
+        aboutWaiting = 'Syncing them just now didn\'t clear them — tap the Online status and use "View / Clear…" to see why.';
+    }
+    return setAside ? `${setAside} About the rest: ${aboutWaiting}` : aboutWaiting;
+}
+
+/**
  * Gate sign-out on not silently destroying unsynced work.
  *
- * signOut() → clearLocalData() wipes teamsData and the sync queue, so a coach
- * who recorded a tournament with no signal and then tapped Sign Out lost the
- * games *and* the queue that would have uploaded them — no prompt, no warning.
+ * signOut() wipes teamsData and the sync queue, so a coach who recorded a
+ * tournament with no signal and then tapped Sign Out lost the games *and* the
+ * queue that would have uploaded them — no prompt, no warning.
  * (docs/offline-no-account-audit.md § 6.)
  *
  * When items are pending we first try to drain the queue, which is what the
@@ -150,19 +197,22 @@ function resetSignOutButton() {
  * @returns {Promise<boolean>} true if it's safe to proceed with signing out.
  */
 async function confirmSignOutWithPending() {
-    let pending = getSyncStatus().pendingCount || 0;
-    if (pending === 0) return true;
+    let unsynced = unsyncedChanges();
+    if (unsynced.waiting + unsynced.setAside === 0) return true;
 
     const isOnline = navigator.onLine;
 
     // Online: push first. processSyncQueue() attempts every queued item once
     // before returning (its 5s timer only re-tries what's left), so the count
-    // immediately after is an honest "what's genuinely stuck".
-    if (isOnline) {
+    // immediately after is an honest "what's genuinely stuck". It may be the
+    // try after which an item is set aside, so both are counted again. Not
+    // with another tab's changes on the device: the try ends with this page
+    // writing its own list over theirs, and nothing would be left to ask about.
+    if (isOnline && unsynced.here > 0 && unsynced.elsewhere === 0) {
         const btn = document.getElementById('signOutBtn');
         if (btn) {
             btn.disabled = true;
-            btn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Syncing ${safeNumber(pending)}...`;
+            btn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Syncing ${safeNumber(unsynced.here)}...`;
         }
         try {
             await processSyncQueue();
@@ -171,18 +221,15 @@ async function confirmSignOutWithPending() {
         }
         resetSignOutButton();
 
-        pending = getSyncStatus().pendingCount || 0;
-        if (pending === 0) return true;
+        unsynced = unsyncedChanges();
     }
 
-    const noun = pending === 1 ? 'change has' : 'changes have';
-    const reason = isOnline
-        ? 'Syncing them just now didn\'t clear them — tap the Online status and use "View / Clear…" to see why.'
-        : 'You\'re offline. Reconnecting first would let them sync.';
+    const total = unsynced.waiting + unsynced.setAside;
+    if (total === 0) return true;
 
     return confirm(
-        `${pending} ${noun} not synced to the cloud yet.\n\n` +
-        `${reason}\n\n` +
+        `${total} ${total === 1 ? 'change has' : 'changes have'} not synced to the cloud yet.\n\n` +
+        `${whyUnsynced(unsynced, isOnline)}\n\n` +
         'Signing out erases all local data on this device, including these ' +
         'unsynced changes. This cannot be undone.\n\n' +
         'Sign out anyway?'

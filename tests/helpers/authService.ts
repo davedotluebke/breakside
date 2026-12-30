@@ -15,6 +15,10 @@
  *   POST /token?grant_type=password  400 invalid_credentials, so the page
  *                                    stays where it is; a password listed in
  *                                    `accept` gets a session instead
+ *   POST /token?grant_type=refresh_token
+ *                                    a new session for the account whose
+ *                                    refresh token it is; 400
+ *                                    refresh_token_not_found for any other
  *   POST /recover                    {}
  *   POST /resend                     {}
  *   POST /verify                     a session for a token hash listed in
@@ -23,8 +27,19 @@
  *                                    otp_expired for any other, and for the
  *                                    same one again
  *   POST /logout                     204
- *   GET, PUT /user                   the sample user
+ *   GET, PUT /user                   the sample user; with `knownTokens`,
+ *                                    403 bad_jwt for a session that is not
+ *                                    one of them
+ *   GET /authorize                   with `google`: straight back to the page
+ *                                    the request names, with a session in
+ *                                    the fragment, as the real service sends
+ *                                    a visitor back once Google has let them
+ *                                    in; without it, 404
  *   anything else                    404, so a call nobody expected shows up
+ *
+ * Every address is one account, with one id and one session, except
+ * SECOND_ACCOUNT, which is another: for specs where two people use one
+ * device.
  *
  * With `requireToken`, sign-up, password sign-in, reset and resend behave
  * like a project that has its challenge switch on: a request without a
@@ -54,6 +69,18 @@ export interface AuthServiceOptions {
    * kind it was made for ('signup', 'recovery', …). Each works once.
    */
   mailLinks?: Record<string, string>;
+  /**
+   * The sessions the service made, by their access tokens. With this, a
+   * request about any other session is refused, as the real service refuses
+   * one it did not make. Without it every session is taken for a good one.
+   */
+  knownTokens?: string[];
+  /**
+   * The address of the account a Google sign-in comes back as. The page
+   * leaves for the sign-in service (GET /authorize), which would hand the
+   * visitor to Google; the stand-in sends them straight back.
+   */
+  google?: string;
 }
 
 /** The challenge token a recorded call carried, or undefined. */
@@ -72,9 +99,14 @@ function json(route: Route, status: number, body: unknown) {
   });
 }
 
+/** The one address that is an account of its own; every other is the sample user. */
+export const SECOND_ACCOUNT = 'tara@example.org';
+
+const isSecond = (email: string) => email === SECOND_ACCOUNT;
+
 export function sampleUser(email: string) {
   return {
-    id: '00000000-0000-4000-8000-000000000001',
+    id: isSecond(email) ? '00000000-0000-4000-8000-000000000002' : '00000000-0000-4000-8000-000000000001',
     aud: 'authenticated',
     role: 'authenticated',
     email,
@@ -85,13 +117,14 @@ export function sampleUser(email: string) {
   };
 }
 
-function sessionFor(email: string) {
+/** The session the stand-in service gives the account with this address. */
+export function sessionFor(email: string) {
   return {
-    access_token: 'stub-access-token',
+    access_token: isSecond(email) ? 'stub-access-token-2' : 'stub-access-token',
     token_type: 'bearer',
     expires_in: 3600,
     expires_at: Math.floor(Date.now() / 1000) + 3600,
-    refresh_token: 'stub-refresh-token',
+    refresh_token: isSecond(email) ? 'stub-refresh-token-2' : 'stub-refresh-token',
     user: sampleUser(email),
   };
 }
@@ -151,6 +184,15 @@ export async function stubAuthService(page: Page, options: AuthServiceOptions = 
         msg: 'Invalid login credentials',
       });
     }
+    if (call.method === 'POST' && call.path === '/token' && call.query.includes('grant_type=refresh_token')) {
+      const whose = ['sam@example.org', SECOND_ACCOUNT].find(email => sessionFor(email).refresh_token === body?.refresh_token);
+      if (whose) return json(route, 200, sessionFor(whose));
+      return json(route, 400, {
+        code: 400,
+        error_code: 'refresh_token_not_found',
+        msg: 'Invalid Refresh Token: Refresh Token Not Found',
+      });
+    }
     if (call.method === 'POST' && call.path === '/recover') return json(route, 200, {});
     // The real service answers a resend the same way whether or not the
     // address has an account that is waiting for the mail.
@@ -175,7 +217,29 @@ export async function stubAuthService(page: Page, options: AuthServiceOptions = 
       return route.fulfill({ status: 204, headers: CORS });
     }
     if ((call.method === 'GET' || call.method === 'PUT') && call.path === '/user') {
+      const bearer = (request.headers()['authorization'] || '').replace(/^Bearer\s+/i, '');
+      if (options.knownTokens && !options.knownTokens.includes(bearer)) {
+        return json(route, 403, {
+          code: 403,
+          error_code: 'bad_jwt',
+          msg: 'invalid JWT: unable to parse or verify signature',
+        });
+      }
       return json(route, 200, sampleUser('sam@example.org'));
+    }
+    if (call.method === 'GET' && call.path === '/authorize' && options.google) {
+      const session = sessionFor(options.google);
+      const fragment = new URLSearchParams({
+        access_token: session.access_token,
+        expires_at: String(session.expires_at),
+        expires_in: String(session.expires_in),
+        refresh_token: session.refresh_token,
+        token_type: session.token_type,
+      });
+      return route.fulfill({
+        status: 302,
+        headers: { location: `${url.searchParams.get('redirect_to')}#${fragment}` },
+      });
     }
     return json(route, 404, { code: 404, msg: `No stub for ${call.method} ${call.path}` });
   });
