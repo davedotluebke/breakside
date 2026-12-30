@@ -2349,10 +2349,11 @@ handler in `main.py`), the browser sees a real 500 instead of an opaque
 network `TypeError` the sync layer would misread as "offline".
 
 A restore writes a version back as the current state, and it can be undone.
-When no version holds the game as it stands (it was saved while no version
-could be written, or was changed in place since: its phase, a squad, its end),
-that is stored as a version first. When it cannot be, the restore is refused
-with a `503` and nothing changes.
+When the newest version is not the game as it stands (it was saved while no
+version could be written, or was changed in place since: its phase, a squad,
+its end), that is stored as a version first. When it cannot be, and no older
+version holds it either, the restore is refused with a `503` and nothing
+changes.
 
 ### What the server takes from a client
 

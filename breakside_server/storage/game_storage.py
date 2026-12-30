@@ -228,22 +228,27 @@ class NoVersionKept(Exception):
     not be stored as one. Nothing was changed."""
 
 
-def _keep_replaced(versions_dir: Path, current_file: Path, existing: dict) -> int:
-    """See to it that a version holds the stored game before a restore
-    replaces it, and return the bytes that took.
+def _keep_replaced(versions_dir: Path, current_file: Path, existing: dict,
+                   room: bool) -> int:
+    """See to it that a version holds the stored game when a restore has
+    replaced it, and return the bytes that took.
 
-    One does, to the byte, unless the game was saved while no version could
-    be written, or was changed in place since (its phase, a squad, its end).
+    The newest does, to the byte, unless the game was saved while no version
+    could be written, or was changed in place since (its phase, a squad, its
+    end). With ``room`` the restore writes a version of its own and older ones
+    are pruned after it, so only the newest counts. Without, it does neither,
+    and any version will do.
 
     Raises:
         NoVersionKept: None does, and none could be stored.
     """
     try:
         stored = current_file.read_bytes()
-        for version in sorted(versions_dir.glob("*.json"), reverse=True):
+        versions = sorted(versions_dir.glob("*.json"), reverse=True)
+        for version in versions[:1] if room else versions:
             if _size(version) == len(stored) and version.read_bytes() == stored:
                 return 0
-        if not room_for_versions():
+        if not room:
             raise NoVersionKept("the disk is nearly full")
         kept = versions_dir / f"{_unique_version_file(versions_dir)}.json"
         atomic_write_json(kept, existing)
@@ -394,6 +399,8 @@ def save_game_version(game_id: str, game_data: dict,
             # the real error.
             pass
 
+        # Asked once: what is kept, written and pruned follows from one answer.
+        room = room_for_versions()
         grew = 0
         decision = None
         if existing is not None and merge_pending_lines and authoritative_game_data:
@@ -428,11 +435,11 @@ def save_game_version(game_id: str, game_data: dict,
             # First write for this game (nothing to merge against), or a
             # merge_pending_lines=False restore (snapshot written verbatim).
             if existing is not None:
-                grew += _keep_replaced(versions_dir, current_file, existing)
+                grew += _keep_replaced(versions_dir, current_file, existing, room)
             final_data = game_data
 
         path, written = _write_game_version(game_dir, versions_dir, current_file,
-                                            game_id, final_data)
+                                            game_id, final_data, room)
         grew += written
 
     if outcome is not None:
@@ -582,9 +589,10 @@ def _unique_version_file(versions_dir: Path) -> str:
 
 
 def _write_game_version(game_dir: Path, versions_dir: Path, current_file: Path,
-                        game_id: str, game_data: dict) -> Tuple[str, int]:
+                        game_id: str, game_data: dict, room: bool) -> Tuple[str, int]:
     """Persist game_data as a new timestamped version + current.json.
 
+    Without ``room`` (room_for_versions) no version is written or pruned.
     The version backup is best-effort: a failed backup write (e.g. a
     root-owned ``versions/`` dir — the real 2026-07-03 staging incident) is
     logged loudly but does NOT fail the save. current.json — the state the
@@ -605,7 +613,7 @@ def _write_game_version(game_dir: Path, versions_dir: Path, current_file: Path,
     # so a crash/concurrent read never sees a torn JSON file.
     backup_ok = False
     grew = -_size(current_file)
-    if not room_for_versions():
+    if not room:
         logger.error(
             "VERSION BACKUP FAILED for game %s: the disk is nearly full. The "
             "sync continues (current.json is still updated) but NO restore "

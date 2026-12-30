@@ -899,6 +899,26 @@ class TestRoomOnTheDisk:
             assert self.restore(client, version).status_code == 200
             assert self.goals() == (goals, [2, 7])
 
+    def test_a_restore_does_not_count_on_a_version_that_it_prunes(self, client, free, monkeypatch):
+        """Brought back with little room, a game is held by an old version
+        alone. The next restore has room, so it writes one of its own and
+        thins out the old ones."""
+        from storage import game_storage
+        limit(monkeypatch, KEEP_FREE_DISK_BYTES=1000)
+        # The three newest are kept, and the last of a day before them.
+        monkeypatch.setattr(game_storage, "_prune_versions", functools.partial(
+            game_storage._prune_versions, max_versions=3))
+        for goals in range(1, 7):
+            assert sync(client, 1, scores={"team": goals, "opponent": 1}).status_code == 200
+        assert self.goals() == (6, [3, 4, 5, 6])
+        oldest, _, five, _ = self.folder("versions")
+        free["free"] = 999
+        assert self.restore(client, oldest).status_code == 200
+        assert self.goals() == (3, [3, 4, 5, 6])
+        free["free"] = 1000
+        assert self.restore(client, five).status_code == 200
+        assert self.goals() == (5, [5, 6, 3, 5])
+
     def test_a_version_that_does_not_exist_is_not_found_with_little_room_either(
             self, client, free, monkeypatch):
         limit(monkeypatch, KEEP_FREE_DISK_BYTES=1000)
