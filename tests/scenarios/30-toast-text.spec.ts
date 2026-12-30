@@ -16,7 +16,9 @@
 import { test, expect, Page, APIRequestContext } from '@playwright/test';
 import { BACKEND_URL, TEST_PARAMS } from '../helpers/constants';
 import { goToApp, setupTeamWithPlayers, startGame } from '../helpers/app';
-import { coachHeaders, waitForGameOnServer, waitForMultiCoachSeen } from '../helpers/controllerApi';
+import {
+  coachHeaders, takeRoleFrom, waitForGameOnServer, waitForMultiCoachSeen, waitForPageRoles,
+} from '../helpers/controllerApi';
 
 const toasts = (page: Page) => page.locator('#toastContainer .toast');
 
@@ -88,7 +90,7 @@ test.describe('toast text', () => {
 
     const gameId = await getGameId(page);
     await waitForGameOnServer(request, gameId, COACH_A);
-    expect((await pingAsCoach(request, gameId, COACH_A)).ok()).toBeTruthy();
+    await waitForPageRoles(page);
     expect((await pingAsCoach(request, gameId, COACH_B)).ok()).toBeTruthy();
     await waitForMultiCoachSeen(page);
 
@@ -104,12 +106,7 @@ test.describe('toast text', () => {
     await expect(prompt).toBeHidden({ timeout: 3_000 });
 
     // A role taken without this coach asking: a plain toast naming who took it.
-    const release = await request.post(`${BACKEND_URL}/api/games/${gameId}/release`, {
-      headers: coachHeaders(COACH_A),
-      data: { role: 'lineCoach' },
-    });
-    expect(release.ok()).toBeTruthy();
-    expect((await claimRole(request, gameId, COACH_B, 'line')).ok()).toBeTruthy();
+    await takeRoleFrom(request, gameId, COACH_A, COACH_B, 'line');
     const tookOver = toasts(page).filter({ hasText: 'took over Next Line' });
     await expect(tookOver).toBeVisible({ timeout: 8_000 });
     await expect(tookOver.locator('.toast-message')).toHaveText(`${COACH_B_NAME} took over Next Line`);

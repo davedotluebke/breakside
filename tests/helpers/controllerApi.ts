@@ -2,7 +2,7 @@
  * Shared helpers for specs that drive the controller API directly
  * (multi-coach roles, sleep/wake recovery).
  *
- * These exist to close two timing races that made specs 03/04 flaky:
+ * These exist to close the timing races that made such specs flaky:
  *
  * 1. Game creation is offline-first. startNewGame() enqueues the game's first
  *    POST /api/games/{id}/sync and shows the game screen immediately; if a
@@ -26,7 +26,13 @@
  *    that drives "coach B" purely through the API never makes B *connected* at
  *    all, so the page under test stays backed off and every assertion about
  *    reacting quickly races that gap. Ping as B like a real second app would,
- *    then waitForMultiCoachSeen before asserting multi-coach timing.
+ *    then waitForMultiCoachSeen before asserting multi-coach timing. Let the
+ *    page get its own roles before B arrives (waitForPageRoles), or B may be
+ *    forgotten again before the page has asked who is there.
+ *
+ * 4. A role that changes hands by a release and a claim is held by nobody in
+ *    between, and a page that pings just then reports something else.
+ *    takeRoleFrom moves it in one step.
  */
 import { expect, APIRequestContext, Page } from '@playwright/test';
 import { BACKEND_URL } from './constants';
@@ -100,6 +106,62 @@ export async function waitForRolesVacant(
       },
     )
     .toBe('vacant');
+}
+
+/**
+ * Wait until the page's own coach holds both roles, which the page learns from
+ * the answer to its first ping.
+ *
+ * Wait for this before another coach arrives. The page sends that ping 5 s
+ * after the game opens, and the backend under test forgets a coach after
+ * STALE_TIMEOUT_S, which is 5 s too. A coach B who has pinged just once by
+ * then is about to be forgotten, or already is, when the page asks who is
+ * there, and waitForMultiCoachSeen waits for somebody who is gone. Once it has
+ * its roles the page pings at least every two seconds, and one ping from B is
+ * enough.
+ */
+export async function waitForPageRoles(page: Page, timeout = 15_000) {
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const state = (window as any).getControllerState?.();
+          return state?.isActiveCoach === true && state?.isLineCoach === true;
+        }),
+      {
+        message: 'the page never got its roles',
+        timeout,
+        intervals: [250],
+      },
+    )
+    .toBe(true);
+}
+
+/**
+ * Move a role from the page's coach to another one, in one step and without
+ * the page having asked or agreed: the other coach asks for the role, and the
+ * holder's yes is given over the API.
+ *
+ * Not by a release and a claim. In between nobody holds the role; a page that
+ * pings just then says "You no longer hold …", has nothing left to lose when
+ * the claim lands, and never says who took over.
+ */
+export async function takeRoleFrom(
+  request: APIRequestContext,
+  gameId: string,
+  holder: string,
+  taker: string,
+  role: 'active' | 'line',
+) {
+  const asked = await request.post(`${BACKEND_URL}/api/games/${gameId}/claim-${role}`, {
+    headers: coachHeaders(taker),
+  });
+  expect((await asked.json()).status, `${holder} should hold the role`).toBe('handoff_requested');
+  const agreed = await request.post(`${BACKEND_URL}/api/games/${gameId}/handoff-response`, {
+    headers: coachHeaders(holder),
+    data: { accept: true },
+  });
+  expect(agreed.ok(), 'the role should change hands').toBeTruthy();
 }
 
 /**
