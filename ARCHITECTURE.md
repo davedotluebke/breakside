@@ -1667,7 +1667,7 @@ below).
 - `GET /api/games/{game_id}` - Get current game state
 - `GET /api/games` - List all games (list metadata includes each game's `phase`)
 - `PATCH /api/games/{game_id}/phase` - Update only a game's `phase` label (retroactive event-phase labeling). Metadata-only write — does **not** create a version backup like a full sync does
-- `DELETE /api/games/{game_id}` - Delete game
+- `DELETE /api/games/{game_id}` - Delete a game, with its version backups and its share links, and take it off its event's list (§ Share Links, "How long a link lasts")
 
 #### Teams
 - `POST /api/teams` - Create a team, or update one by ID (the roster is admitted entry by entry: § Player records and rosters)
@@ -1876,6 +1876,11 @@ behind it is therefore nobody's membership: no role, no place among the
 team's members. Erasing a team, deleting one and deleting an account each end
 by taking out whatever is still filed under that team's or that account's ID,
 so the index does not name it afterwards.
+
+The share links' one files a link under its hash, which is what a guest's
+request brings, and under the game or the event it opens. Deleting a game
+deletes its links, the records and what is filed about them (§ Share Links,
+"How long a link lasts").
 
 ### Roster Snapshots
 
@@ -3449,6 +3454,34 @@ event payload carries the team's `viewerStatsLevel` like a game's does,
 and the lock applies to the event screen, every game opened from it, and
 the Export dialog. `test_shares.py::TestEventShares` pins the server
 contract; `tests/unit/eventShare.test.mjs` the pure helpers.
+
+**How long a link lasts.** Until its date passes or a coach turns it off
+(410 from then on), or until what it opens is deleted (404, the answer to a
+link that never was).
+
+- *A game's own links go with the game.* Deleting a game deletes its share
+  records and what the look-up file has about them, the links that had run
+  out or been turned off included (`share_storage.delete_game_shares`, called
+  by `game_storage.delete_game`, so a team erase does it for each of the
+  team's games). They are deleted rather than marked revoked: a record names
+  the game, by an ID made of its date and the two teams' names, and the list
+  that a revoked link's record is kept for (`GET /api/games/{id}/shares`)
+  goes with the game. A device that still holds the game stores it anew with
+  its next sync, under the same ID; that is a new game to the server, and it
+  has no link until a coach makes one.
+- *A link to the game's event stays.* It is the event's, and shows whichever
+  games the event lists and the server holds. A deleted game is off the list,
+  so it is off the page and a 404 through the link; the event's stamp moves,
+  so a page that is open drops it at the next poll; the other games open as
+  before, and an event whose games are all deleted is a page with no games.
+  A game that is stored again and names the event is on the list again, and
+  so on the page.
+
+Which links are a game's is read from the records themselves, since the
+look-up file is worked out from them. The records go before their entries, so
+a delete that stops between the two leaves entries that lead nowhere and not
+a link that opens something. `test_share_links_after_delete.py` pins all of
+this.
 
 **Public listing exists but is disabled (2026-09-07).** The share flow once
 had a second, separate opt-in: `POST /api/games/{id}/share?listed=true` (a
