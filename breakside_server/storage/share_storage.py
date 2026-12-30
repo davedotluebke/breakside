@@ -25,6 +25,10 @@ An event share covers whichever games the event lists at the time of each
 request, so a game added to the event after the link was made is reachable
 through it, and a game removed from the event is not.
 
+A game share lasts no longer than its game: deleting the game deletes its
+shares (``delete_game_shares``, called by ``game_storage.delete_game``). An
+event share is the event's, and stays when one of the event's games goes.
+
 "listed" is deliberately separate from the link itself existing: a coach
 sharing a URL with parents is NOT publishing the game. Only listed=true
 shares appear in the public games endpoint. Shares created before the flag
@@ -365,6 +369,73 @@ def delete_share(share_id: str) -> bool:
     _share_file(share_id).unlink()
 
     return True
+
+
+def _records_of_game(game_id: str) -> List[Path]:
+    """The files of the share records that open ``game_id`` by their own
+    word. Read from the folder and not through the index, which is worked out
+    from the records and can lack one. An event share opens an event, and a
+    file that does not read as a share record opens nothing."""
+    records: List[Path] = []
+    if not SHARES_DIR.exists():
+        return records
+    for share_file in SHARES_DIR.glob("*.json"):
+        if share_file.name.startswith("_"):
+            continue  # The index
+        try:
+            with open(share_file, "r") as f:
+                share = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if (isinstance(share, dict) and share_kind(share) == "game"
+                and share.get("gameId") == game_id):
+            records.append(share_file)
+    return records
+
+
+def delete_game_shares(game_id: str) -> int:
+    """
+    Delete every share link to a game: the records, and what the index files
+    under the game. Called by ``game_storage.delete_game``.
+
+    The records are deleted and not marked revoked. What a revoked link's
+    record is kept for is the list of the game's links
+    (``GET /api/games/{id}/shares``), and that list goes with the game; the
+    record names the game, by an ID made of its date and the two teams'
+    names; and a game stored later under the same ID is a new game, which has
+    no link until a coach makes one.
+
+    Links to the game's event are left. Such a link opens the event, and
+    shows the event's games that are stored.
+
+    The records go first, since it is a record that opens something: stopped
+    in between, this leaves entries of the index that lead nowhere. Under the
+    lock every writer of the index holds. Writes nothing when there is
+    nothing to take.
+
+    Args:
+        game_id: The game ID
+
+    Returns:
+        How many share records were deleted
+    """
+    with _index.lock():
+        records = _records_of_game(game_id)
+        for share_file in records:
+            share_file.unlink(missing_ok=True)
+
+        index = _index.load()
+        filed = index.get("byGame", {}).pop(game_id, None)
+        # Entries that lead to no record: those of the records deleted here,
+        # and those the index filed under the game with none behind them.
+        gone = {share_file.stem for share_file in records}
+        gone.update(share_id for share_id in filed or [] if not share_exists(share_id))
+        by_hash = index.get("byHash", {})
+        kept = {hash_: share_id for hash_, share_id in by_hash.items() if share_id not in gone}
+        if filed is not None or len(kept) != len(by_hash):
+            index["byHash"] = kept
+            _index.save(index)
+    return len(records)
 
 
 def rebuild_share_index() -> Dict[str, Any]:

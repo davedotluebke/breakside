@@ -2273,7 +2273,9 @@ def _delete_stored_under_team(team_id: str, held: Dict[str, Any]) -> None:
     """Delete what ``_stored_under_team`` listed, memberships aside (they go
     last: until then a coach of the team can ask for the erase again)."""
     for game_id in held["games"]:
-        game_storage.delete_game(game_id)
+        game_storage.delete_game(game_id)  # Its share links go with it.
+    # What is left: the links to the team's events, and any that names a game
+    # of the team that is not stored.
     for share_id in sorted(held["shares"]):
         share_storage.delete_share(share_id)
     for invite_id in sorted(held["invites"]):

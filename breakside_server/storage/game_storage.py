@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 import shutil
 
-from . import tombstones
+from . import share_storage, tombstones
 from ._config import config
 from .file_utils import atomic_write_json
 from .game_conflict import play_token, resolve_divergence
@@ -808,19 +808,22 @@ def game_exists(game_id: str) -> bool:
 
 def delete_game(game_id: str) -> bool:
     """
-    Delete a game and all its versions, and take it out of the index.
+    Delete a game and all its versions, take it out of the index, and delete
+    its share links.
 
-    The index follows the files: once the game's current file is gone the
-    game is on no list of the index (``remove_game_from_index``), and that
-    holds when the folder could only be removed in part, and when there was
-    no folder and only rows. A game whose current file is still there after
-    a failed delete keeps its rows: it is still a game.
+    The index and the links follow the files: once the game's current file is
+    gone the game is on no list of the index (``remove_game_from_index``) and
+    no link opens it (``share_storage.delete_game_shares``), and that holds
+    when the folder could only be removed in part, and when there was no
+    folder and only rows or links. A game whose current file is still there
+    after a failed delete keeps both: it is still a game.
 
     Under the save lock, as every other change to a game is. A save of this
     game that is under way finishes first, and what it stored and indexed
     goes with the game; one that begins afterwards stores the game anew and
-    indexes it. Without the lock a delete in the middle of a save could take
-    out the rows that the save was about to write, or leave them.
+    indexes it, with no link to it. Without the lock a delete in the middle
+    of a save could take out the rows that the save was about to write, or
+    leave them.
 
     Args:
         game_id: Unique game identifier
@@ -840,7 +843,10 @@ def delete_game(game_id: str) -> bool:
                 shutil.rmtree(game_dir)
         finally:
             if not (game_dir / "current.json").exists():
-                remove_game_from_index(game_id)
+                try:
+                    remove_game_from_index(game_id)
+                finally:
+                    share_storage.delete_game_shares(game_id)
     return existed
 
 
