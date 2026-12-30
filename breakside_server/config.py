@@ -186,7 +186,7 @@ def _int_setting(name: str, default: int, minimum: int = 0,
 # empty, the slow pass is skipped and all provisional events are confirmed.
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
-NARRATION_SLOW_MODEL = os.getenv("NARRATION_SLOW_MODEL", "claude-sonnet-4-5-20250929")
+NARRATION_SLOW_MODEL = os.getenv("NARRATION_SLOW_MODEL", "claude-haiku-4-5")
 
 # -----------------------------------------------------------------------------
 # What one narration request may carry

@@ -1679,7 +1679,7 @@ below).
 
 #### AI Narration
 - `POST /api/narration/token` - Mint an ephemeral OpenAI Realtime API session token (so the browser can open a WebSocket without seeing the real API key)
-- `POST /api/narration/finalize` - Run the slow-pass: take the accumulated transcript + roster + game context, return a list of `ADD` operations from Claude Sonnet describing the events found in the narration
+- `POST /api/narration/finalize` - Run the slow-pass: take the accumulated transcript + roster + game context, return a list of `ADD` operations from Claude describing the events found in the narration
 - `POST /api/narration/lineup` - Work out the next line from a spoken line call (§ Lineup Narration)
 - `POST /api/narration/squads` - Work out the two squads of a scrimmage from a spoken call (§ Squad Narration)
 
@@ -2313,7 +2313,7 @@ A floating microphone button at the bottom of the game screen lets a coach narra
 The architecture is a **two-pass hybrid**, with the fast pass currently configured for **transcription only** (the structured-extraction fast pass is preserved behind a feature flag for future revisit):
 
 - **Fast pass** (during recording): browser streams audio to OpenAI's Realtime API via a WebSocket. The transcript streams back live and is shown in a floating panel above the mic button — the coach sees they're being heard in real time.
-- **Slow pass** (on stop): the accumulated transcript is POSTed to `/api/narration/finalize`, which calls Claude Sonnet with a structured prompt. Claude returns a list of `ADD` operations (one per event found), which the frontend applies through the same code paths the manual Key Play dialog uses (`ensurePossessionExists`, stat updates, event log, possession transitions).
+- **Slow pass** (on stop): the accumulated transcript is POSTed to `/api/narration/finalize`, which calls Claude with a structured prompt. Claude returns a list of `ADD` operations (one per event found), which the frontend applies through the same code paths the manual Key Play dialog uses (`ensurePossessionExists`, stat updates, event log, possession transitions).
 
 ### Why this split
 
@@ -2365,7 +2365,7 @@ Tests: `tests/unit/transcriptItems.test.mjs` (the item bookkeeping, on the event
 Four routes are mounted under `/api/narration/`, two of them in `breakside_server/narration.py`:
 
 - **`POST /token`** — receives `{transcription_model}` (one of the two models Advanced Settings offers; no other field selects anything), asks OpenAI for a client secret (`POST https://api.openai.com/v1/realtime/client_secrets` with `session.type: "transcription"` and the server's `OPENAI_API_KEY`) and returns `{token, expires_at, mode, model}`. The browser opens its Realtime WebSocket with the token and never sees the key. The token can open a session for thirty seconds after it is made (§ Narration limits). Auth: `require_any_recorder`, a Coach or Stat Keeper of at least one team. It cannot ask about a particular game, because the route is called before one exists (the scrimmage picker). `NARRATION_USE_LEGACY_SESSIONS=1` in the server's environment mints for a conversational `gpt-realtime` session instead, the far more expensive kind the fast-pass experiments used; nothing in a request can select it.
-- **`POST /finalize`** — receives `{game_id, transcript, roster, provisional_events, game_context}`, builds a structured prompt (see below), calls Claude Sonnet via the Anthropic Messages API, parses the response, returns `{operations: [...]}`. Auth: `require_body_game_recorder`, a Coach or Stat Keeper of the team whose game the body names. Falls back to confirming all provisionals if `ANTHROPIC_API_KEY` is unset, so the feature degrades gracefully.
+- **`POST /finalize`** — receives `{game_id, transcript, roster, provisional_events, game_context}`, builds a structured prompt (see below), calls Claude via the Anthropic Messages API, parses the response, returns `{operations: [...]}`. Auth: `require_body_game_recorder`, a Coach or Stat Keeper of the team whose game the body names. Falls back to confirming all provisionals if `ANTHROPIC_API_KEY` is unset, so the feature degrades gracefully.
 
 The other two are `POST /lineup` (`narration_lineup.py`, § Lineup Narration, same auth as `/finalize`) and `POST /squads` (`narration_squads.py`, § Squad Narration, auth on the body's `teamId`). What a request to any of the four may carry, how many of them reach a provider, and what a caller is told when a provider fails is in § Narration limits.
 
@@ -2409,7 +2409,7 @@ The fast-pass `AMEND` operation is intentionally not emitted by the prompt; corr
 
 - `OPENAI_API_KEY` — required for the narration feature to work at all (token endpoint)
 - `ANTHROPIC_API_KEY` — required for the slow pass to actually emit events (without it, the endpoint returns `{operations: []}`); `/lineup` and `/squads` answer 503 without it
-- `NARRATION_SLOW_MODEL` — optional override for the Claude model used by the slow pass; defaults to `claude-sonnet-4-5-20250929`
+- `NARRATION_SLOW_MODEL` — optional override for the Claude model used by the slow pass; defaults to `claude-haiku-4-5`
 - `NARRATION_LINEUP_MODEL` — optional override for the model of `/lineup` and `/squads`; defaults to the slow pass's
 - `NARRATION_USE_LEGACY_SESSIONS` — `1` mints tokens for a conversational session instead of a transcription one (§ Backend endpoints); leave it unset
 - the bounds and budgets of the next section, each a variable of the same name as its setting in `breakside_server/config.py`
@@ -2501,9 +2501,9 @@ A gender group (16 characters) and a count such as a score or a line size (0 to 
   About $0.36 instead of $0.18 per hour of mic time. Results and the harness
   that produced them are on branch `stt-swap`
   (`docs/narration-stt-model-eval-2026-10.md`).
-- Slow pass (Claude Sonnet, ~1-3K tokens per possession): $0.01-0.03 per call —
-  now the *majority* of narration spend
-- A typical full game (~25 possessions, sporadic narration): roughly $0.35-1 total
+- Slow pass (Claude Haiku, ~1-3K tokens per possession): $0.003-0.01 per call —
+  about half of narration spend
+- A typical full game (~25 possessions, sporadic narration): roughly $0.20-0.50 total
 
 See `docs/narration-stt-research-2026-07.md` for the July 2026 STT landscape
 research (pricing, latency, on-device options) behind these numbers.

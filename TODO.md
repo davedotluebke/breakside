@@ -1080,7 +1080,9 @@ matching, short delta toasts. Field-verified on production. Remaining:
       written, so this is its first confirmation that it both runs and passes.
       Model coverage checks out against `_lineup_model()`: the built-in default
       (`claude-sonnet-4-5-20250929`) and production's Haiku override are both in
-      the matrix. Run it before shipping any lineup prompt or model change:
+      the matrix. *(Since then that Sonnet model was retired: the built-in
+      default is `claude-haiku-4-5`, and it is the one model in the matrix.)* Run
+      it before shipping any lineup prompt or model change:
 
       ```bash
       cd breakside_server && NARRATION_LIVE_TESTS=1 python3 -m pytest test_narration_lineup.py -k live -q
@@ -1091,9 +1093,10 @@ matching, short delta toasts. Field-verified on production. Remaining:
       and same-normalized roster names ("Jamal 23" vs "Jamal 40") refuse
       fuzzy matching — the model must emit the exact spelling.
 - [ ] **If Haiku lineup quality regresses** (watch retraction-style compound
-      subs), pin `NARRATION_LINEUP_MODEL=claude-sonnet-4-5-20250929` in
+      subs), set `NARRATION_LINEUP_MODEL` to a larger model in
       `/etc/breakside/env` + restart — the per-pass override exists for
-      exactly this; Sonnet was 18/18 on every eval round.
+      exactly this. Add that model to `_EVAL_MODELS` and run the live matrix
+      first; the Sonnet 4.5 that was 18/18 on every eval round is retired.
 - [ ] Optional: Playwright e2e over the `window.lineupNarration._applyResult`
       seam (unit tests + live eval + manual field tests covered everything
       so far; the seam was built for this).

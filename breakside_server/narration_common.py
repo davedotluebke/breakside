@@ -70,7 +70,7 @@ def _lineup_model() -> str:
     return (
         os.getenv("NARRATION_LINEUP_MODEL")
         or os.getenv("NARRATION_SLOW_MODEL")
-        or "claude-sonnet-4-5-20250929"
+        or "claude-haiku-4-5"
     )
 
 

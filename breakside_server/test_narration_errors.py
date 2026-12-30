@@ -354,6 +354,16 @@ class TestTheModelRoutes:
         assert str(request.url) == "https://api.anthropic.com/v1/messages"
         assert request.headers["x-api-key"] == ANTHROPIC_KEY
 
+    @pytest.mark.parametrize("route", ROUTES)
+    def test_the_model_asked_when_no_setting_names_one(self, client, narration_data, model,
+                                                       monkeypatch, route):
+        for setting in ("NARRATION_SLOW_MODEL", "NARRATION_LINEUP_MODEL"):
+            monkeypatch.delenv(setting, raising=False)
+        model.reply = said(ROUTES[route].good_reply)
+        send(client, narration_data, route)
+        (request,) = model.requests
+        assert json.loads(request.content)["model"] == "claude-haiku-4-5"
+
     @pytest.mark.parametrize("unmatched", [None, "Zork", 7, True, {"name": "Zork"}, [None], [[], {}]],
                              ids=json.dumps)
     @pytest.mark.parametrize("route", ["lineup", "squads"])

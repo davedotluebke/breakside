@@ -10,7 +10,7 @@ Two endpoints support the two-pass hybrid narration pipeline:
 
   POST /api/narration/finalize
     Accepts the accumulated transcript + provisional events from the client
-    and asks a higher-quality model (Claude Sonnet) to review and issue
+    and asks a Claude model (NARRATION_SLOW_MODEL) to review and issue
     corrections as a list of operations (CONFIRM / AMEND / RETRACT / ADD).
 
 Authorization differs between the two, because only one of them names a game:
@@ -435,7 +435,7 @@ async def finalize_narration(
     """
     Run the slow-pass review over the full transcript.
 
-    Uses Claude Sonnet (Anthropic API) if an ANTHROPIC_API_KEY is set;
+    Uses Claude (Anthropic API) if an ANTHROPIC_API_KEY is set;
     otherwise returns a no-op response that confirms all provisionals (the
     fast-pass events stand on their own).
 
@@ -678,10 +678,10 @@ No prose, no markdown fences — just the JSON.
 
 async def _call_claude_finalize(api_key: str, prompt: str) -> List[Dict[str, Any]]:
     """
-    Call Claude Sonnet via the Anthropic REST API. Returns a list of
+    Call Claude via the Anthropic REST API. Returns a list of
     operations. Raises on failure — caller decides the fallback.
     """
-    model = os.getenv("NARRATION_SLOW_MODEL", "claude-sonnet-4-5-20250929")
+    model = os.getenv("NARRATION_SLOW_MODEL", "claude-haiku-4-5")
 
     async with httpx.AsyncClient(timeout=30.0, transport=_transport) as client:
         resp = await client.post(

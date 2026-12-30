@@ -891,7 +891,7 @@ _LIVE_SCENARIOS = [
      lambda d: d.autos == [] and d.rest == "Y" and d.squads["X"] == ["Alice"] and len(d.squads["Y"]) == 15),
 ]
 
-_LIVE_MODELS = ["claude-haiku-4-5", "claude-sonnet-4-5-20250929"]
+_LIVE_MODELS = ["claude-haiku-4-5"]
 
 
 @pytest.mark.live_llm
@@ -904,7 +904,7 @@ _LIVE_MODELS = ["claude-haiku-4-5", "claude-sonnet-4-5-20250929"]
 def test_live_squads_eval_matrix(sc, model, monkeypatch):
     """The shipping gate for squads prompt/contract changes. Run with:
     NARRATION_LIVE_TESTS=1 pytest test_narration_squads.py -k live -v
-    (56 calls, about two minutes, a few cents). One retry absorbs transient
+    (28 calls for each model in _LIVE_MODELS, about a minute, a few cents). One retry absorbs transient
     API timeouts."""
     import asyncio
     from narration_squads import _call_claude_squads
