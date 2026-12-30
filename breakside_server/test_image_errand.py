@@ -10,9 +10,11 @@ Run: cd breakside_server && python -m pytest test_image_errand.py -v
 """
 import asyncio
 import base64
+import datetime
 import json
 import signal
 import socketserver
+import ssl
 import statistics
 import subprocess
 import sys
@@ -118,8 +120,8 @@ def far_side():
 @pytest.fixture
 def program(far_side, tmp_path, monkeypatch):
     """Start the real program with ``extra`` lines run before it begins, and
-    every name leading to the far side above. Returns the processes that were
-    started, each with the arguments it was started with."""
+    every name leading to the far side above (or to ``port``). Returns the
+    processes that were started, each with the arguments it was started with."""
     started = []
     real = subprocess.Popen
 
@@ -128,7 +130,7 @@ def program(far_side, tmp_path, monkeypatch):
         started.append((process, kwargs))
         return process
 
-    def set_up(extra=""):
+    def set_up(extra="", port=None):
         script = tmp_path / "errand.py"
         script.write_text(textwrap.dedent('''
             import importlib.util, sys
@@ -139,7 +141,7 @@ def program(far_side, tmp_path, monkeypatch):
             async def here(host):
                 return "127.0.0.1:{port}"
             image_fetch.public_address_of = here
-        ''').format(path=image_fetch.__file__, port=far_side.port)
+        ''').format(path=image_fetch.__file__, port=port or far_side.port)
             + textwrap.dedent(extra) + "\nimage_fetch.main()\n")
         monkeypatch.setattr(image_errand, "_PROGRAM", [sys.executable, "-I", "-B", str(script)])
         monkeypatch.setattr(image_errand.subprocess, "Popen", recording)
@@ -244,6 +246,94 @@ class TestTheProgram:
         before = image_errand._limits()["max_memory"]
         monkeypatch.setattr(config, "IMAGE_MAX_PIXELS", 2 * config.IMAGE_MAX_PIXELS)
         assert image_errand._limits()["max_memory"] > before
+
+
+# =============================================================================
+# Over https
+# =============================================================================
+
+class TlsFarSide(FarSide):
+    """The same far side behind a certificate; keeps the names it was asked
+    for in the handshake."""
+
+    def __init__(self, certificate):
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(certificate)
+        self.names = []
+        self.context.sni_callback = lambda _socket, name, _context: self.names.append(name)
+        super().__init__()
+
+    def get_request(self):
+        connection, address = super().get_request()
+        return self.context.wrap_socket(connection, server_side=True), address
+
+
+class TestOverHttps:
+    """The connection goes to an address, so the name has to be said and
+    checked by the program itself: in the handshake, against the certificate,
+    and in the request."""
+
+    @staticmethod
+    def _signed(folder, *names):
+        """An authority of the test's own, and a certificate and key for each
+        of ``names`` that it has signed. Returns their files."""
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+
+        def certificate(name, key, issuer, issuer_key, authority):
+            subject = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, name)])
+            builder = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer or subject)
+                       .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                       .not_valid_before(now - datetime.timedelta(days=1))
+                       .not_valid_after(now + datetime.timedelta(days=1))
+                       .add_extension(x509.BasicConstraints(ca=authority, path_length=None), critical=True))
+            if not authority:
+                builder = builder.add_extension(x509.SubjectAlternativeName([x509.DNSName(name)]), critical=False)
+            return builder.sign(issuer_key, hashes.SHA256())
+
+        def pem(thing):
+            return thing.public_bytes(serialization.Encoding.PEM)
+
+        authority_key = ec.generate_private_key(ec.SECP256R1())
+        authority = certificate("Test Authority", authority_key, None, authority_key, True)
+        (folder / "authority.pem").write_bytes(pem(authority))
+        files = []
+        for name in names:
+            key = ec.generate_private_key(ec.SECP256R1())
+            file = folder / f"{name}.pem"
+            file.write_bytes(pem(certificate(name, key, authority.subject, authority_key, False))
+                             + key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                 serialization.NoEncryption()))
+            files.append(file)
+        return folder / "authority.pem", files
+
+    @pytest.mark.parametrize("certificate,trusted,fetched", [
+        ("example.com", True, True), ("other.example", True, False), ("example.com", False, False),
+    ], ids=["the site's own", "another site's", "from an authority nobody knows"])
+    def test_the_certificate_has_to_be_the_sites(self, program, tmp_path, caplog, certificate, trusted, fetched):
+        authority, [file] = self._signed(tmp_path, certificate)
+        server = TlsFarSide(file)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        try:
+            program(f"import certifi; certifi.where = lambda: {str(authority)!r}" if trusted else "",
+                    port=server.port)
+            url = "https://example.com/picture.png"
+            if fetched:
+                assert asyncio.run(image_errand.icon_from(url, "coach-1")).startswith("data:image/png;base64,")
+                assert "Host: example.com" in server.asked[0]
+            else:
+                with caplog.at_level("INFO"), pytest.raises(Refused) as caught:
+                    asyncio.run(image_errand.icon_from(url, "coach-1"))
+                assert (caught.value.status, caught.value.detail) == (400, NOT_FOUND)
+                assert "(ConnectError)" in caplog.text and server.asked == []
+            assert server.names == ["example.com"], "the name is said in the handshake"
+        finally:
+            server.closing.set()
+            server.shutdown()
+            server.server_close()
 
 
 # =============================================================================
