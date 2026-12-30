@@ -1065,7 +1065,11 @@ For parallel development, feature branches use git worktrees in `.worktrees/<fea
 The service worker implements a network-first strategy with cache fallback:
 
 1. Try network request first
-2. On success, cache the response
+2. On success, cache the response. A page (a navigation) is stored under its
+   path alone, without its query: the page reads its query from the address
+   itself, so one copy answers for every query, and a query can carry what
+   should not stay on the device after the visit (an invite's code, a share
+   link's code). Any other file is stored as it was asked for
 3. On failure (or timeout), serve from cache
 4. API calls to `api.breakside.pro` are never cached
 

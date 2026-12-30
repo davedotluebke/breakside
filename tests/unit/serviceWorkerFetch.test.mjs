@@ -16,6 +16,11 @@
  * round and round (tests/scenarios/35-content-security-policy.spec.ts runs
  * that in a browser).
  *
+ * And what is stored: a page goes into the cache under its path alone. Its
+ * query is read from the address by the page itself, so one copy answers for
+ * every query; and a query can carry what should not stay on the device
+ * after the visit (an invite's code, a share link's code).
+ *
  * The worker is evaluated from its real source (no copy) inside a vm context
  * with stubbed `self` / `caches` / `fetch`, so this exercises the shipped
  * handler. The stamp step only rewrites two declarations
@@ -57,6 +62,8 @@ class FakeResponse {
  * @param {(req: FakeRequest) => Promise<FakeResponse>} opts.fetch - the network
  * @param {Object<string, FakeResponse>} [opts.cached] - cache contents keyed by URL
  * @returns {{dispatch: (req: FakeRequest) => Promise<FakeResponse|undefined>, puts: string[]}}
+ *   puts: the address each stored response was stored under, in order. What
+ *   is stored can be found again: it goes into `cached` under that address.
  */
 function loadWorker({ fetch, cached = {}, RequestCtor = FakeRequest }) {
     const handlers = {};
@@ -69,7 +76,13 @@ function loadWorker({ fetch, cached = {}, RequestCtor = FakeRequest }) {
             url.hash = '';
             return cached[url.href];
         },
-        put: async (req, res) => { puts.push(req.url); },
+        // As a real cache stores: under a Request or under an address.
+        put: async (key, res) => {
+            const url = new URL(typeof key === 'string' ? key : key.url, ORIGIN + '/');
+            url.hash = '';
+            puts.push(typeof key === 'string' ? key : key.url);
+            cached[url.href] = res;
+        },
         add: async () => {},
     };
     const context = {
@@ -311,4 +324,59 @@ test('this origin\'s own files are still answered here, and cached when they loa
     // Fetched past the browser's HTTP cache, so a redeploy shows at once.
     assert.deepEqual(seen, [[ORIGIN + '/boot.js', 'reload']]);
     assert.deepEqual(puts, [ORIGIN + '/boot.js']);
+});
+
+// ── What a page is stored under ─────────────────────────────────────────
+
+/** The worker stores after it has answered; give that a turn to happen. */
+const stored = () => new Promise(resolve => setTimeout(resolve, 5));
+
+test('a page is stored under its path alone, whatever query it was opened with', async () => {
+    const page = new FakeResponse('page');
+    const w = loadWorker({ fetch: async () => page });
+    const opened = [
+        ['/?share=a8f3e2b1c9d4', '/'],
+        ['/landing/join.html?code=ABCD1234', '/landing/join.html'],
+        ['/landing/join.html?code=WXYZ5678&api=http://localhost:8005', '/landing/join.html'],
+        ['/landing/?reset=true', '/landing/'],
+        ['/index.html?open=mail&team=Team-A-1a2b', '/index.html'],
+        ['/landing/confirm.html?next=%2Flanding%2Fjoin.html%3Fcode%3DABCD1234', '/landing/confirm.html'],
+        ['/docs.html', '/docs.html'],
+        ['/', '/'],
+    ];
+    for (const [address] of opened) {
+        assert.equal(await w.dispatch(nav(ORIGIN + address)), page, address);
+        await stored();
+    }
+    assert.deepEqual(w.puts, opened.map(([, path]) => ORIGIN + path));
+    for (const key of w.puts) assert.ok(!/[?#]/.test(key), `${key} keeps a query`);
+});
+
+test('that one copy answers for the page with any query once the network is away', async () => {
+    let network = async () => new FakeResponse('the join page, as loaded');
+    const w = loadWorker({ fetch: req => network(req), cached: { [ORIGIN + '/index.html']: shell } });
+    const loaded = await w.dispatch(nav(ORIGIN + '/landing/join.html?code=ABCD1234'));
+    await stored();
+    network = offline;
+    for (const address of ['/landing/join.html?code=ABCD1234', '/landing/join.html?code=WXYZ5678', '/landing/join.html']) {
+        assert.equal((await w.dispatch(nav(ORIGIN + address))).body, loaded.body, address);
+    }
+    // And a share link opened in the app leaves the shell's copy, nothing of its own.
+    network = async () => new FakeResponse('the app, as loaded');
+    await w.dispatch(nav(ORIGIN + '/?share=a8f3e2b1c9d4'));
+    await stored();
+    network = offline;
+    assert.equal((await w.dispatch(nav(ORIGIN + '/?share=ffffffffffff'))).body, 'the app, as loaded');
+    assert.deepEqual(w.puts, [ORIGIN + '/landing/join.html', ORIGIN + '/']);
+});
+
+test('a file that is not a page is stored as it was asked for', async () => {
+    // Only a navigation is stored under its bare path: for any other file
+    // the copy that answers later is looked up by the address as asked for.
+    const file = new FakeResponse('file');
+    const w = loadWorker({ fetch: async () => file });
+    await w.dispatch(new FakeRequest(ORIGIN + '/css/base.css'));
+    await w.dispatch(new FakeRequest(ORIGIN + '/css/base.css?v=2'));
+    await stored();
+    assert.deepEqual(w.puts, [ORIGIN + '/css/base.css', ORIGIN + '/css/base.css?v=2']);
 });
