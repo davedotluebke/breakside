@@ -973,3 +973,16 @@ class TestWhenTheLookUpFileAndTheRecordsDisagree:
             "byHash": {links[name]["hash"]: links[name]["id"] for name in ("a2", "event", "b1")},
             "byGame": {GAME_A2: [links["a2"]["id"]], GAME_B1: [links["b1"]["id"]]},
             "byEvent": {world["event"]: [links["event"]["id"]]}}
+
+
+def test_storage_that_no_fixture_redirects_is_not_the_checkouts():
+    """Every test that stores a new game reaches the share storage, also where
+    its fixtures redirect the games only. The run's own data directory is
+    there for that (``pytest_configure`` in ``conftest.py``)."""
+    import config
+    from storage import share_storage
+
+    checkout = Path(config.__file__).resolve().parent.parent
+
+    for path in (config.DATA_DIR, share_storage.SHARES_DIR, share_storage.INDEX_FILE):
+        assert checkout not in Path(path).resolve().parents
