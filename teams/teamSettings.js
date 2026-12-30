@@ -950,7 +950,18 @@ function saveSquadNames() {
     }
 }
 
+/**
+ * Icons that were loaded or removed here and not saved yet: team id → data
+ * URL, null for "removed". They are on their team as well, but a refresh can
+ * put the stored one back there before Save is pressed.
+ */
+const unsavedIcons = new Map();
+
 function loadTeamIdentity() {
+    // One from an earlier visit is shown again, and still to be saved, unless
+    // the team has the stored one back.
+    if (unsavedIcons.get(currentTeam.id) !== currentTeam.iconUrl) unsavedIcons.delete(currentTeam.id);
+
     const symbolInput = document.getElementById('teamSymbolInput');
     const iconUrlInput = document.getElementById('teamIconUrlInput');
     const iconPreviewContainer = document.getElementById('iconPreviewContainer');
@@ -1035,6 +1046,7 @@ async function fetchAndCacheIcon() {
     }
     
     const url = urlInput.value.trim();
+    const teamId = currentTeam.id;
     
     // Validate URL format
     try {
@@ -1072,6 +1084,8 @@ async function fetchAndCacheIcon() {
         }
         
         const data = await response.json();
+        // The coach may have gone on to another team while it loaded.
+        if (currentTeam?.id !== teamId) return;
 
         // The server hands the picture back inline; that is the only form an
         // icon is kept or drawn in (utils/escapeHtml.js safeIconUrl).
@@ -1086,6 +1100,7 @@ async function fetchAndCacheIcon() {
 
             // Save to team and update preview
             currentTeam.iconUrl = dataUrl;
+            unsavedIcons.set(currentTeam.id, dataUrl);
             const saved = saveOriginalIconUrl(currentTeam.id, url);
 
             if (iconPreview) {
@@ -1126,6 +1141,7 @@ function clearTeamIcon() {
     const iconStatus = document.getElementById('iconStatus');
     
     currentTeam.iconUrl = null;
+    unsavedIcons.set(currentTeam.id, null);
     
     // Clear the cached original URL
     const cache = readIconCache();
@@ -1165,7 +1181,10 @@ function saveTeamIdentity() {
         symbolInput.value = symbol;
     }
     
-    // Icon is already saved when fetched, just update timestamp
+    if (unsavedIcons.has(currentTeam.id)) {
+        currentTeam.iconUrl = unsavedIcons.get(currentTeam.id);
+        unsavedIcons.delete(currentTeam.id);
+    }
     currentTeam.updatedAt = new Date().toISOString();
     
     // Save to local storage

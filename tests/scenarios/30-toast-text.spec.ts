@@ -17,7 +17,7 @@ import { test, expect, Page, APIRequestContext } from '@playwright/test';
 import { BACKEND_URL, TEST_PARAMS } from '../helpers/constants';
 import { goToApp, setupTeamWithPlayers, startGame } from '../helpers/app';
 import {
-  coachHeaders, takeRoleFrom, waitForGameOnServer, waitForMultiCoachSeen, waitForPageRoles,
+  answerHandoff, coachHeaders, takeRoleFrom, waitForGameOnServer, waitForMultiCoachSeen, waitForPageRoles,
 } from '../helpers/controllerApi';
 
 const toasts = (page: Page) => page.locator('#toastContainer .toast');
@@ -102,8 +102,7 @@ test.describe('toast text', () => {
     await expect(prompt.locator('.toast-message')).toHaveText(`${COACH_B_NAME} wants to take over Play-by-Play`);
     await expect(prompt.locator('.toast-message strong').first()).toHaveText(COACH_B_NAME);
     await expect(prompt.locator('.toast-message b, .toast-message i'), 'a name is text, never an element').toHaveCount(0);
-    await prompt.locator('.accept-btn').click();
-    await expect(prompt).toBeHidden({ timeout: 3_000 });
+    await answerHandoff(page, 'accept');
 
     // A role taken without this coach asking: a plain toast naming who took it.
     await takeRoleFrom(request, gameId, COACH_A, COACH_B, 'line');

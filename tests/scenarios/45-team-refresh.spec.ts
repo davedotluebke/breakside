@@ -12,6 +12,9 @@
  *
  * Each test puts a refresh into one of these gaps. What another coach changed
  * is still taken over, if need be by the next refresh.
+ *
+ * Nor does a refresh take away what the coach is in the middle of on a screen:
+ * the ticks for a new line, an icon that waits for Save.
  */
 import { test, expect, Page } from '@playwright/test';
 import { TEST_PARAMS, BACKEND_URL } from '../helpers/constants';
@@ -125,7 +128,54 @@ async function confirmErase(page: Page) {
   await page.click('#eraseCancelBtn');
 }
 
+const rosterRow = (page: Page, name: string) => page.locator('#rosterList tr', { hasText: name });
+const tickBox = (page: Page, name: string) => rosterRow(page, name).locator('input[type="checkbox"]');
+
+/** Make a line of the players who are ticked, as a coach does it. */
+async function createLine(page: Page, name: string) {
+  await page.fill('.line-name-input', name);
+  await page.click('.add-line-button');
+}
+
+/** The team's lines with their players, as this device has them. */
+function linesHere(page: Page, teamId: string): Promise<string[]> {
+  return page.evaluate(id => (window as any).teams.find((t: any) => t.id === id)
+    .lines.map((line: any) => `${line.name}: ${line.players.join(', ')}`), teamId);
+}
+
+/** From any screen of the team to its settings. */
+async function openTeamSettings(page: Page) {
+  await page.click('#appMenuBtn');
+  await page.click('#menuAppTeamSettings');
+  await expect(page.locator('#teamSettingsScreen')).toBeVisible();
+}
+
+/** Load an icon in the team's settings; the picture comes at once. */
+async function loadIcon(page: Page, icon: string) {
+  await page.route('**/api/proxy-image', route => route.fulfill({ json: { dataUrl: icon } }));
+  await page.fill('#teamIconUrlInput', 'https://icons.example/team.png');
+  await page.click('#fetchIconBtn');
+  await expect(page.locator('#iconStatus')).toContainText('Icon loaded');
+}
+
+/** Press Save under the team's short name and icon, and wait until it is stored. */
+async function saveIdentity(page: Page) {
+  await page.click('#saveIdentityBtn');
+  await everythingStored(page);
+}
+
 const refresh = (page: Page) => page.evaluate(() => (window as any).syncUserTeams());
+
+/**
+ * The app's clock strikes: a refresh interval is over. On the roster screen
+ * two loops look for updates; whichever finds some refreshes the teams and
+ * draws the roster again.
+ */
+const intervalPasses = (page: Page, loop: 'autoSync' | 'rosterPoll') => page.evaluate(due => {
+  // The app starts this one once a coach has signed in; test mode skips that.
+  (window as any).startAutoSync();
+  document.dispatchEvent(new CustomEvent('breakside:power-tick', { detail: { due: [due] } }));
+}, loop);
 
 /** What the app does at every refresh interval: it refreshes if a quick check finds updates. */
 const refreshIfDue = (page: Page) => page.evaluate(async () => {
@@ -441,5 +491,205 @@ test.describe('a refresh of the teams', () => {
       await refreshIfDue(page);
       return rosterHere(page, teamId);
     }).toEqual(['Alice 9']);
+  });
+
+  for (const loop of ['autoSync', 'rosterPoll'] as const) {
+    test(`leaves the ticks for a new line on the roster (${loop})`, async ({ page }) => {
+      const teamId = await teamWithAlice(page);
+      const { playerIds: [aliceId] } = await storedTeam(page, teamId);
+      await addPlayer(page, 'Bob', '11', 'MMP');
+      await everythingStored(page);
+
+      await tickBox(page, 'Alice').check();
+      await storeElsewhere(page, teamId, [{ id: aliceId, name: 'Alice', gender: 'FMP', number: 9 }]);
+      await intervalPasses(page, loop);
+      await expect(rosterRow(page, 'Alice')).toContainText('Alice (9)');
+      await tickBox(page, 'Bob').check();
+      await createLine(page, 'Handlers');
+
+      expect(await linesHere(page, teamId)).toEqual(['Handlers: Alice, Bob']);
+      // They were for this line. The next one starts without.
+      await expect(tickBox(page, 'Alice')).not.toBeChecked();
+    });
+  }
+
+  // The roster shows the players at once, and their stats when the team's
+  // games have loaded. That draws it again, too, and a refresh can come before.
+  test('leaves the ticks for a new line on the roster while its stats load', async ({ page }) => {
+    const teamId = await teamWithAlice(page);
+    const { playerIds: [aliceId] } = await storedTeam(page, teamId);
+    await page.reload();
+    await expect(page.locator('#selectTeamScreen')).toBeVisible({ timeout: 10_000 });
+    const games = await holdAnswers(page, /\/api\/games(\?|$)/);
+    await page.evaluate(async id => {
+      const { teams, setCurrentTeam } = await import('/store/storage.js' as string);
+      setCurrentTeam(teams.find((t: any) => t.id === id));
+      const { showEditRosterScreen } = await import('/screens/navigation.js' as string);
+      showEditRosterScreen('selectTeamScreen');
+    }, teamId);
+    await tickBox(page, 'Alice').check();
+
+    await storeElsewhere(page, teamId, [{ id: aliceId, name: 'Alice', gender: 'FMP', number: 9 }]);
+    await intervalPasses(page, 'rosterPoll');
+    await expect(rosterRow(page, 'Alice')).toContainText('Alice (9)');
+    await expect(tickBox(page, 'Alice')).toBeChecked();
+    const drawnBefore = await tickBox(page, 'Alice').elementHandle();
+
+    games.release();
+    await expect.poll(() => drawnBefore!.evaluate(box => box.isConnected)).toBe(false);
+    await expect(tickBox(page, 'Alice')).toBeChecked();
+  });
+
+  test('does not take away a line that was just made', async ({ page }) => {
+    const teamId = await teamWithAlice(page);
+    await tickBox(page, 'Alice').check();
+    await createLine(page, 'Handlers');
+    await everythingStored(page);
+    await makeStoredTeamNewer(page, teamId);
+
+    await refresh(page);
+    expect(await linesHere(page, teamId)).toEqual(['Handlers: Alice']);
+  });
+
+  test('does not bring back a line that was just deleted', async ({ page }) => {
+    const teamId = await teamWithAlice(page);
+    await storeElsewhere(page, teamId, [], { lines: [{ name: 'Handlers', players: ['Alice'], lastUsed: null }] });
+    await refresh(page);
+    expect(await linesHere(page, teamId)).toEqual(['Handlers: Alice']);
+
+    await page.click('.delete-line-button');
+    await page.check('#line-0');
+    await page.click('.delete-line-dialog .delete');
+    await everythingStored(page);
+    await makeStoredTeamNewer(page, teamId);
+
+    await refresh(page);
+    expect(await linesHere(page, teamId)).toEqual([]);
+  });
+
+  // The dialog lists the lines as they were when it was opened. A line is not
+  // edited but made anew, so another coach's change moves the others up.
+  for (const [what, changed, left] of [
+    ['has another place by now', ['Zone: Alice', 'Deep: Alice'], ['Deep: Alice']],
+    ['was made anew meanwhile', ['Handlers: Alice', 'Zone: Alice, Bob'], ['Handlers: Alice', 'Zone: Alice, Bob']],
+  ]) {
+    test(`does not have another line deleted when the chosen one ${what}`, async ({ page }) => {
+      const teamId = await teamWithAlice(page);
+      const storeLines = (lines: string[]) => storeElsewhere(page, teamId, [], {
+        lines: lines.map(line => {
+          const [name, players] = line.split(': ');
+          return { name, players: players.split(', '), lastUsed: null };
+        }),
+      });
+      await storeLines(['Handlers: Alice', 'Zone: Alice']);
+      await refresh(page);
+      await page.click('.delete-line-button');
+      await page.check('#line-1');
+      await storeLines(changed as string[]);
+
+      await refresh(page);
+      await page.click('.delete-line-dialog .delete');
+      await expect(page.locator('.delete-line-dialog')).toHaveCount(0);
+      await everythingStored(page);
+      expect(await linesHere(page, teamId)).toEqual(left);
+      expect((await storedTeam(page, teamId)).lines.map((line: any) => `${line.name}: ${line.players.join(', ')}`)).toEqual(left);
+    });
+  }
+
+  test.describe('while the settings of a team are open', () => {
+    // Two pictures of one pixel.
+    const RED = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mO4IycHAALyARlNudhnAAAAAElFTkSuQmCC';
+    const BLUE = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mOQs7kDAAGyATfBjyy7AAAAAElFTkSuQmCC';
+
+    test('leaves a new icon to be saved', async ({ page }) => {
+      const teamId = await teamWithAlice(page);
+      await openTeamSettings(page);
+      await loadIcon(page, RED);
+      await makeStoredTeamNewer(page, teamId);
+
+      await refresh(page);
+      await saveIdentity(page);
+      expect((await storedTeam(page, teamId)).iconUrl).toBe(RED);
+    });
+
+    test('leaves a removed icon to be saved', async ({ page }) => {
+      const teamId = await teamWithAlice(page);
+      await storeElsewhere(page, teamId, [], { iconUrl: RED });
+      await refresh(page);
+      await openTeamSettings(page);
+      await page.click('#clearIconBtn');
+      await expect(page.locator('#iconStatus')).toHaveText('Icon removed');
+
+      await refresh(page);
+      await saveIdentity(page);
+      expect((await storedTeam(page, teamId)).iconUrl).toBeNull();
+    });
+
+    test('leaves a new icon to be saved after a look at the email lists', async ({ page }) => {
+      const teamId = await teamWithAlice(page);
+      await openTeamSettings(page);
+      await loadIcon(page, RED);
+      await page.click('#openTeamMailBtn');
+      await page.click('#backFromTeamMailBtn');
+      await expect(page.locator('#iconPreview')).toHaveAttribute('src', RED);
+      await makeStoredTeamNewer(page, teamId);
+
+      await refresh(page);
+      await saveIdentity(page);
+      expect((await storedTeam(page, teamId)).iconUrl).toBe(RED);
+    });
+
+    // A picture can take a while to load, and the coach goes on meanwhile.
+    test('does not have an icon saved for another team than it was loaded for', async ({ page }) => {
+      await teamWithAlice(page);
+      const picture = gate();
+      await page.route('**/api/proxy-image', async route => {
+        await picture.opened;
+        await route.fulfill({ json: { dataUrl: RED } });
+      });
+      await openTeamSettings(page);
+      await page.fill('#teamIconUrlInput', 'https://icons.example/team.png');
+      await page.click('#fetchIconBtn');
+      await page.click('#backFromSettingsBtn');
+      await page.click('#backFromStartGameBtn');
+      const uploaded = page.waitForRequest(r => TEAM_UPLOADS.test(r.url()) && r.method() === 'POST');
+      await createTeam(page, 'Another Team');
+      const otherId = (await uploaded).postDataJSON().id as string;
+      await openTeamSettings(page);
+
+      picture.open();
+      await expect(page.locator('#fetchIconBtn')).toBeEnabled();
+      await expect(page.locator('#iconPreviewContainer')).toBeHidden();
+      await saveIdentity(page);
+      expect((await storedTeam(page, otherId)).iconUrl).toBeNull();
+    });
+
+    // An icon is saved once. After that the stored one counts again.
+    test("does not put a saved icon over another coach's with the next save", async ({ page }) => {
+      const teamId = await teamWithAlice(page);
+      await openTeamSettings(page);
+      await loadIcon(page, RED);
+      await saveIdentity(page);
+      await storeElsewhere(page, teamId, [], { iconUrl: BLUE });
+
+      await refresh(page);
+      await page.fill('#teamSymbolInput', 'RTT');
+      await saveIdentity(page);
+      expect(await storedTeam(page, teamId)).toMatchObject({ teamSymbol: 'RTT', iconUrl: BLUE });
+    });
+
+    test('does not keep an icon that was not saved for the next visit', async ({ page }) => {
+      const teamId = await teamWithAlice(page);
+      await openTeamSettings(page);
+      await loadIcon(page, RED);
+      await page.click('#backFromSettingsBtn');
+      await storeElsewhere(page, teamId, [], { iconUrl: BLUE });
+
+      await refresh(page);
+      await openTeamSettings(page);
+      await page.fill('#teamSymbolInput', 'RTT');
+      await saveIdentity(page);
+      expect(await storedTeam(page, teamId)).toMatchObject({ teamSymbol: 'RTT', iconUrl: BLUE });
+    });
   });
 });

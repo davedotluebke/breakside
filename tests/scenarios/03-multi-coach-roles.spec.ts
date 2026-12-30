@@ -13,7 +13,7 @@ import {
   setupTeamWithPlayers, startGame, selectAllPlayers, startPoint, weScoreSkip, expectScore,
 } from '../helpers/app';
 import {
-  takeRoleFrom, waitForGameOnServer, waitForMultiCoachSeen, waitForPageRoles,
+  answerHandoff, takeRoleFrom, waitForGameOnServer, waitForMultiCoachSeen, waitForPageRoles,
 } from '../helpers/controllerApi';
 
 // ─── API helpers for Coach B ────────────────────────────────────────────────
@@ -219,8 +219,7 @@ test.describe('multi-coach roles', () => {
     await expect(toast).toContainText('wants to take over');
 
     // Deny via the UI; server keeps the role with A and clears the handoff.
-    await toast.locator('.deny-btn').click();
-    await expect(toast).toBeHidden({ timeout: 3_000 });
+    await answerHandoff(page, 'deny');
     const afterDeny = await getControllerState(request, gameId, COACH_A);
     expect(afterDeny.state.activeCoach.userId).toBe(COACH_A);
     expect(afterDeny.state.pendingHandoff).toBeNull();
@@ -231,8 +230,7 @@ test.describe('multi-coach roles', () => {
     await expect(toast).toBeVisible({ timeout: 6_000 });
     // Accept this one via the UI: role transfers, and the DELIBERATE loss
     // must NOT fire the "took over" toast (suppression check below).
-    await toast.locator('.accept-btn').click();
-    await expect(toast).toBeHidden({ timeout: 3_000 });
+    await answerHandoff(page, 'accept');
     const afterAccept = await getControllerState(request, gameId, COACH_B);
     expect(afterAccept.state.activeCoach.userId).toBe(COACH_B);
     await page.waitForTimeout(2_500); // window in which a wrong loss toast would appear

@@ -308,7 +308,14 @@ function effectiveRosterScope() {
     return rosterStatsScope;
 }
 
-function updateTeamRosterDisplay() {
+/**
+ * Show the current team's roster with its stats.
+ *
+ * @param {{ keepTicks?: boolean }} [options] - keepTicks: the boxes that are
+ *   ticked for a new line (addNewLine) stay ticked. For a redraw that the
+ *   coach did not ask for, such as the one after a refresh.
+ */
+function updateTeamRosterDisplay({ keepTicks = false } = {}) {
     const teamRosterHeader = document.getElementById('teamRosterHeader');
     if (teamRosterHeader) {
         if (currentTeam && currentTeam.name) {
@@ -378,7 +385,7 @@ function updateTeamRosterDisplay() {
         // Sync: the current game is in memory.
         const byId = (typeof getGamePlayerStats === 'function' && currentGame())
             ? getGamePlayerStats(currentGame()) : newIdTable();
-        renderRosterTable(scope, byId, false);
+        renderRosterTable(scope, byId, false, keepTicks);
         return;
     }
 
@@ -391,18 +398,18 @@ function updateTeamRosterDisplay() {
         : 'all:' + (currentTeam && currentTeam.id ? currentTeam.id : '');
 
     if (_rosterStatsCache.key === key) {
-        renderRosterTable(scope, _rosterStatsCache.byId, false);
+        renderRosterTable(scope, _rosterStatsCache.byId, false, keepTicks);
         return;
     }
 
-    renderRosterTable(scope, newIdTable(), true);
+    renderRosterTable(scope, newIdTable(), true, keepTicks);
     const statsPromise = (scope === 'event')
         ? (typeof getEventPlayerStats === 'function' ? getEventPlayerStats(currentEvent) : Promise.resolve(newIdTable()))
         : (typeof getTeamPlayerStats === 'function' ? getTeamPlayerStats(currentTeam) : Promise.resolve(newIdTable()));
     statsPromise.then(byId => {
         _rosterStatsCache = { key, byId };
         if (effectiveRosterScope() === scope) {
-            renderRosterTable(scope, byId, false);
+            renderRosterTable(scope, byId, false, true);
         }
     });
 }
@@ -412,12 +419,18 @@ function updateTeamRosterDisplay() {
  * @param {string} scope - 'all' | 'event' | 'game'
  * @param {Object} statsById - playerId → stats (accumulateGameStats shape)
  * @param {boolean} loading - true while async event stats are still loading
+ * @param {boolean} keepTicks - leave the boxes ticked that are ticked now
  */
-function renderRosterTable(scope, statsById, loading) {
+function renderRosterTable(scope, statsById, loading, keepTicks) {
     const rosterElement = document.getElementById('rosterList');
     if (!rosterElement) {
         console.warn('Roster list element not found.');
         return;
+    }
+    const ticked = new Set();
+    if (keepTicks) {
+        rosterElement.querySelectorAll('.active-checkbox:checked')
+            .forEach(box => ticked.add(box.dataset.playerId));
     }
     rosterElement.innerHTML = '';
 
@@ -518,6 +531,8 @@ function renderRosterTable(scope, statsById, loading) {
         const checkbox = document.createElement('input');
         checkbox.type = 'checkbox';
         checkbox.classList.add('active-checkbox');
+        checkbox.dataset.playerId = player.id;
+        checkbox.checked = ticked.has(player.id);
 
         const nameClasses = ['roster-name-column', 'roster-sticky-name'];
         const genderClasses = ['roster-gender-column'];
@@ -1016,8 +1031,9 @@ function addNewLine() {
         return;
     }
     
-    // Get selected players
-    const selectedPlayers = Array.from(document.querySelectorAll('.active-checkbox:checked'))
+    // Get selected players. Only those on the roster: a game's lineup has
+    // boxes of the same kind.
+    const selectedPlayers = Array.from(document.querySelectorAll('#rosterList .active-checkbox:checked'))
         .map(checkbox => {
             const row = checkbox.closest('tr');
             const displayText = row ? row.querySelector('.roster-name-column').textContent : null;
@@ -1041,7 +1057,24 @@ function addNewLine() {
     if (lineNameInput) {
         lineNameInput.value = '';
     }
+    storeLines();
+}
+
+/**
+ * Store the team after a change to its lines, and show its roster. The lines
+ * are part of the stored team: a change that is made only here is undone by
+ * the next refresh that takes the stored team over.
+ *
+ * During a game it stays on this device all the same. The teams are refreshed
+ * then only on the teams screen and at the start of the app, so what this
+ * device has of the team can be as old as the game, and an upload carries all
+ * of it: it would undo what another coach has changed since.
+ */
+function storeLines() {
     saveAllTeamsData();
+    const game = currentGame();
+    const duringGame = game && !game.gameEndTimestamp;
+    if (currentTeam.id && !duringGame) syncTeamToCloud(currentTeam);
     updateTeamRosterDisplay();
 }
 
@@ -1070,7 +1103,10 @@ function showDeleteLineDialog() {
     const radioContainer = document.createElement('div');
     radioContainer.classList.add('delete-line-radio-container');
     
-    currentTeam.lines.forEach((line, index) => {
+    // The lines as they are listed here. A refresh can bring another coach's
+    // while the dialog is open, so Delete looks for the chosen one again.
+    const listed = [...currentTeam.lines];
+    listed.forEach((line, index) => {
         const radioDiv = document.createElement('div');
         radioDiv.classList.add('delete-line-radio-option');
         
@@ -1120,10 +1156,13 @@ function showDeleteLineDialog() {
     confirmButton.addEventListener('click', () => {
         const selectedRadio = dialog.querySelector('input[name="lineToDelete"]:checked');
         if (selectedRadio) {
-            const index = parseInt(selectedRadio.value);
-            currentTeam.lines.splice(index, 1);
-            saveAllTeamsData();
-            updateTeamRosterDisplay();
+            const chosen = listed[parseInt(selectedRadio.value)];
+            const index = currentTeam.lines.findIndex(line =>
+                line.name === chosen.name && line.players.join() === chosen.players.join());
+            if (index !== -1) {
+                currentTeam.lines.splice(index, 1);
+                storeLines();
+            }
         }
         document.body.removeChild(overlay);
     });
@@ -1984,7 +2023,7 @@ async function pollRosterOnce() {
                 // The sync may have updated player attributes even if counts didn't change
                 if (result.success) {
                     if (typeof updateTeamRosterDisplay === 'function') {
-                        updateTeamRosterDisplay();
+                        updateTeamRosterDisplay({ keepTicks: true });
                     }
                     log('✅ Roster: Refreshed display after sync');
                 }

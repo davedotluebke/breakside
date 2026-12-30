@@ -975,22 +975,32 @@ mostly earns that; the app *shell* does not. Four problems, roughly by severity:
       refresh allows for.) The repair has two halves: times with a zone from
       the server, and the old ones read as being in the server's zone.
 
-- [ ] **A refresh undoes a team icon that is loaded or removed but not saved.**
-      Team Settings changes the icon on the team itself as soon as it is loaded
-      or removed (`fetchAndCacheIcon()` and `clearTeamIcon()`,
-      `teams/teamSettings.js`), before Save. A refresh in between brings the
-      stored icon back, and Save then uploads that one. The dialog could keep
-      the new icon to itself until Save.
+- [ ] **A player added during a game can take another coach's off the team.**
+      During a game the teams are refreshed only on the teams screen and at the
+      start of the app (`autoSyncOnce()` and `pollRosterOnce()` rest), and an
+      upload stores the whole team. When two coaches each add somebody while a
+      game is on, the stored team has only the one who was added last, until
+      the next change from the other device brings theirs back. A change made without a connection, or right after a
+      game, can do the same. The upload could ask for the stored team first and
+      keep whoever is on it and was not taken off here (`takenOffHere`,
+      `store/sync.js`). A line made during a game stays on the device for this
+      reason (`storeLines()`, `teams/rosterManagement.js`), so a later refresh
+      can still remove it. That goes for every game this device has not seen
+      end: when another coach ended it, until it is opened here again. With
+      such an upload a line could be stored at once like any other.
 
-- [ ] **A refresh clears the ticks on the roster screen.** When the check for
-      updates finds some, the refresh that follows draws the roster again
-      (`pollRosterOnce()`, `teams/rosterManagement.js`; `autoSyncOnce()`,
-      `store/sync.js`), with new boxes that are not ticked. The button for a new
-      line goes by the ticks on the screen (`addNewLine()`), so a line can be
-      saved with only the players ticked since then. This follows any change
-      within one interval, this device's own included. The roster could be
-      drawn again only when the refresh changed something (`synced`, `updated`
-      and `players` of its result), and keep the ticks when it is.
+- [ ] **Adding a player clears the ticks for a new line.** So does sorting the
+      roster, another scope or stats level, and an edit of a player: each draws
+      the roster again (`updateTeamRosterDisplay()`), and only a redraw that the
+      coach did not ask for keeps the ticks (`keepTicks`).
+
+- [ ] **A team icon counts before Save is pressed.** Team Settings puts it on
+      the team as soon as it is loaded or removed (`fetchAndCacheIcon()`,
+      `clearTeamIcon()`, `teams/teamSettings.js`). Without Save it shows on this
+      device until a refresh puts the stored one back, and any other change to
+      the team stores it for everybody. The settings could keep it to themselves
+      until Save; "Icon loaded and cached!" would then have to say that Save is
+      still to come.
 
   **Worth knowing about the upgrade path generally:** upgrading does *not* itself
   delete data. `forceAppUpdate()` clears Cache Storage only, and the SW's
