@@ -221,6 +221,10 @@ const DEAD_LETTER_KEY = 'syncDeadLetter';
 let isOnline = navigator.onLine;
 let isSyncing = false;
 let syncQueue = loadSyncQueue();
+// When each entity last went on the queue, by type and id, on the
+// performance.now() clock. The queue forgets a change once it is stored; this
+// does not (changedHereSince).
+const lastQueuedAt = new Map();
 
 // The queue sends nothing before this moment, on the performance.now() clock.
 // Set when a server asks for a wait (holdSyncQueueAsAsked); 0, or in the
@@ -297,6 +301,7 @@ function addToSyncQueue(type, action, id, data) {
         timestamp: Date.now(),
         retryCount: 0
     });
+    lastQueuedAt.set(`${type}:${id}`, performance.now());
     
     saveSyncQueue();
     log(`📝 Queued ${action} for ${type} ${id}`);
@@ -320,6 +325,17 @@ function getPendingSyncCount() {
  */
 function hasPendingSync(type, id) {
     return syncQueue.some(item => item.type === type && item.id === id);
+}
+
+/**
+ * Whether what the server answers to a question asked at `askedAt`
+ * (performance.now()) can be from before a change to the entity made on this
+ * device: the change is still waiting to be stored, or was made after the
+ * question. The `updatedAt` in the answer does not tell, because a change
+ * leaves the one on this device at its old value (syncTeamToCloud).
+ */
+function changedHereSince(type, id, askedAt) {
+    return hasPendingSync(type, id) || (lastQueuedAt.get(`${type}:${id}`) ?? -Infinity) >= askedAt;
 }
 
 // After this many failed attempts a queue item is assumed to be permanently
@@ -2305,6 +2321,7 @@ async function syncUserTeams() {
     
     try {
         // Fetch teams the user has access to
+        const askedAt = performance.now();
         const response = await authFetch(`${API_BASE_URL}/api/auth/teams`);
         
         if (!response.ok) {
@@ -2387,7 +2404,12 @@ async function syncUserTeams() {
                     (!localTeam.iconUrl && serverTeam.iconUrl)
                 );
                 
-                if (serverUpdated > localUpdated) {
+                if (changedHereSince('team', serverTeam.id, askedAt)) {
+                    // Taking this over would undo the change on this device,
+                    // and the next upload would carry the loss to the server:
+                    // a player just added was gone from the stored team.
+                    log(`⏭️ Keeping team ${serverTeam.name}: changed on this device since`);
+                } else if (serverUpdated > localUpdated) {
                     log(`🔄 Updating team: ${serverTeam.name} (server is newer)`);
                     
                     // Update local team with server data
