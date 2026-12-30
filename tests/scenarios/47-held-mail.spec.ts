@@ -189,6 +189,38 @@ test.describe('held messages', () => {
   });
 });
 
+test('the icons of the screen can be seen on their cards, in either theme', async ({ page, request }) => {
+  const slug = await teamWithLists(page);
+  await receive(request, `${slug}@${DOMAIN}`, 'Practice');
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate(async (to) => {
+      const { setPreference, applyTheme } = await import('/utils/theme.js');
+      setPreference(to);
+      applyTheme(to);
+    }, theme);
+    await openEmailLists(page);
+    await expect(page.locator('.mail-held')).toHaveCount(1);
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    // Each icon's contrast with the nearest background painted behind it.
+    const contrasts = () => page.locator('#teamMailContent .icon-button:visible').evaluateAll(buttons => buttons.map((button) => {
+      const rgb = (colour: string) => (colour.match(/[\d.]+/g) || []).map(Number);
+      const luminance = (colour: string) => {
+        const [r, g, b] = rgb(colour).map(v => (v / 255 <= 0.03928 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      };
+      let behind: Element | null = button;
+      while (behind && rgb(getComputedStyle(behind).backgroundColor)[3] === 0) behind = behind.parentElement;
+      const [light, dark] = [luminance(getComputedStyle(button).color), luminance(getComputedStyle(behind!).backgroundColor)]
+        .sort((a, b) => b - a);
+      return [button.getAttribute('data-action') || 'copy', Math.round(((light + 0.05) / (dark + 0.05)) * 10) / 10] as const;
+    }));
+    // A colour fades in when the theme changes.
+    await expect.poll(async () => (await contrasts()).filter(([, ratio]) => ratio < 3), { message: `too faint in the ${theme} theme` }).toEqual([]);
+    expect(new Set((await contrasts()).map(([what]) => what)))
+      .toEqual(new Set(['copy', 'preview-held', 'discard', 'edit-contact', 'toggle-status', 'remove-contact']));
+  }
+});
+
 test('the activity log says in words why a message did not go out', async ({ page, request }) => {
   const slug = await teamWithLists(page);
   await receive(request, `${slug}@${DOMAIN}`, 'Practice');

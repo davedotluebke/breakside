@@ -1714,6 +1714,14 @@
    from above; only the mail-specific pieces live here.
    ========================================================================= */
 
+/* An icon on this screen (look at a message, edit, pause, deliver again, copy)
+   takes the text's colour. The global button rule (css/base.css) writes it
+   white, which cannot be seen on a card in the light theme. The red ones and
+   the one in the search box have a colour of their own. */
+#teamMailContent .icon-button:not(.remove-member-btn, .mail-search-clear) {
+    color: var(--text-primary);
+}
+
 .mail-address-row {
     display: flex;
     flex-wrap: wrap;
