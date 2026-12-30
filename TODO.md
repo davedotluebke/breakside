@@ -15,6 +15,40 @@ Sections, in roughly priority order:
 
 ## Active
 
+### 🧱 Limits on the server, and devices that change hands (shipped 2026-12-29: backend, 2.34.2 and 2.35.0)
+
+Design: ARCHITECTURE.md § How much an account or a team may make or use,
+§ Narration limits, § Whose data a device holds.
+
+- [x] The server checks the shape and size of what it is sent, counts what an
+      account creates in a day, and bounds what narration may cost. The app's
+      sync queue waits when the server says to, and holds while nobody is
+      signed in (2.34.2).
+- [x] Signing out clears the device, and another account is asked before it
+      takes over changes that never reached the server (2.35.0). Pages,
+      scripts and stylesheets are served with `Cache-Control: no-cache`.
+- [ ] **Try a voiced lineup on a phone (Dave).** The speech token now asks the
+      provider for a 30-second lifetime, and that has only run against a
+      stand-in. If the server log says the provider refused `expires_after`,
+      set `NARRATION_SPEECH_TOKEN_SECONDS=0`.
+- [ ] **Try the take-over question on a real tablet (Dave):** record with no
+      signal as one account, close the app, sign in as another. The question
+      should name the number of changes.
+- [ ] **Google sign-in, the way back** (branch `google-sign-in-return`, on
+      staging, not merged): waits for a real Google sign-in on staging from
+      the landing page, from an invite link, and from an iPhone's home screen.
+- [ ] A limit's sentence is not shown everywhere: a refused share link says
+      "check your connection", and a refused event shows the raw answer.
+- [ ] When the server refuses the request that works a narration out, the app
+      shows the server's sentence and does not try again. Keep the transcript
+      and offer another try, so that the coach need not say it again.
+- [ ] Find out when the provider retires `gpt-4o-transcribe`, the default
+      transcription model, and choose what follows it before that day.
+- [ ] Try `claude-haiku-5-5` for the slow pass: the lineup matrix first, then
+      a phone.
+- [ ] `tests/scenarios/05-offline-reconnection.spec.ts` (line 39) sometimes
+      needs its second try on a busy machine.
+
 ### 🧪 Field-test the two features shipped 2026-07-26 (share links + set tracking)
 
 - [ ] **Share link opened in iOS Safari asked for a login, then rendered unstyled**
@@ -954,7 +988,10 @@ mostly earns that; the app *shell* does not. Four problems, roughly by severity:
         `game/controllerState.js` should read "needs an account" and hide
         cleanly. This is exactly where the docs claim's second half — *"cloud
         sync, multi-coach, and share links need one"* — stops being aspirational.
-  - [ ] **2d. Don't burn the sync queue while anonymous.** `processSyncQueue()`
+  - [x] **2d. Don't burn the sync queue while anonymous.** ***(DONE in 2.34.2,
+        2026-12-29: `queueMaySend()` in `store/sync.js` holds the queue while
+        nobody is signed in, a 401 is a wait and not a failed try, and the
+        queue starts again at the next sign-in.)*** `processSyncQueue()`
         (`store/sync.js:314`) is gated on `isOnline` but **not** on
         `isAuthenticated()`. An anonymous-but-online user's queued items would
         401, retry five times at 5s intervals (`MAX_SYNC_RETRIES`, line 255), and
@@ -1776,7 +1813,7 @@ Bigger asks, deferred until current themes settle.
 - [ ] User profile settings (update display name)
 - [x] Google OAuth login
 - [ ] Apple OAuth login
-- [ ] Custom SMTP for Supabase emails (branded sender)
+- [x] Custom SMTP for Supabase emails (branded sender): on since 2026-12-29
 - [ ] **Brand the OAuth consent screen (before going wide).** Google sign-in
       currently shows the raw Supabase project domain
       (`mfuziqztsfqaqnnxjcrr.supabase.co`), surfaced as a "Will appear as…" note
@@ -1803,7 +1840,10 @@ Bigger asks, deferred until current themes settle.
 
 ### Infrastructure
 - [ ] WebSocket upgrade for real-time sync
-- [ ] Rate limiting and abuse prevention
+- [x] Rate limiting and abuse prevention: in the server itself since
+      2026-12-29 (counts and daily allowances per account, ARCHITECTURE.md
+      § How much an account or a team may make or use). Limits per address in
+      the web server in front of it are each deployment's own.
 - [ ] "Publish" games to make them searchable/discoverable
 - [ ] Git-based backup and version history
 - [x] **e2e tests: stop hardcoding ports 3099/8100.** Done (G7): `tests/helpers/constants.ts` now derives per-worktree ports from a hash of the repo root path (frontend 3100–3899, backend 8200–8999, same slot), overridable via `BREAKSIDE_E2E_FRONTEND_PORT`/`BREAKSIDE_E2E_BACKEND_PORT`; the config, helpers, and specs all import from it, and global-setup logs the derived ports each run. `scripts/dev-server.sh` now honors `$BREAKSIDE_PORT` (CLI arg still wins; bare invocation still defaults to 3000).
