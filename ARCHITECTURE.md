@@ -446,6 +446,7 @@ A handful of non-obvious cascade and box-model details have bitten layout work i
 - **Global `button { padding: 10px 15px; margin: 10px; }`** lives in [css/base.css](css/base.css). Every panel button inherits both. When a custom button looks too tall, too narrow, or has unexpected gaps, it's almost always the inherited `margin: 10px` (not just padding). Override **both** in the panel/component scope: e.g. `.panel-playByPlayFull button { margin: 0; }`. Forgetting this was the root cause of the Full PBP row-height debugging episode.
   - **Recurring symptom: `<button>`s and `<div>`s in the same flex container space differently.** A flex/grid layout that mixes the two — e.g. a column of `<div>` chips followed by `<button>` modifiers, or a button row relying on `gap` — will look unevenly spaced and overflow, because only the buttons carry the inherited `margin: 10px` (flex margins are *not* collapsed, and they stack on top of `gap`). The buttons appear "spaced more widely" than the divs, and a `gap`-based row wraps sooner than its measured widths predict. Both the Field-tab pull modifier overflow and the score-dialog action row wrapping to extra rows were this. Fix: `margin: 0` on the button elements in that scope and let `gap` (or the chips' own spacing) do the work.
 - **Global `input[type="text"], input[type="number"], select { padding: 8px; margin: 10px; }`** in [css/tables.css](css/tables.css) outranks a single-class component rule: `input[type="text"]` is (0,1,1), `.my-input` is (0,1,0). A component input with `width: 100%` then overflows its container by the 20px of margin, and its own padding silently never applies. Use two classes (`.edit-player-field .edit-player-input`). Similarly, `.modal-content` is restyled in three stylesheets, and [css/teams-manage.css](css/teams-manage.css) loads last with `max-width: 400px`, so a dialog's own `max-width` needs `.modal-content.my-dialog-content`. The Edit Player dialog hit both (2026-09-29).
+- **An icon button is white until something says otherwise.** The same global rule gives every `<button>` `color: var(--white)`, and `.icon-button` clears the background but sets no color. On a dark card that looks right, and the app is dark by default, so nobody notices; on a card of the light theme the icon cannot be seen at all. Several buttons of the Email Lists screen were like that until 2026-12-30. Give the scope a color that follows the theme (`#teamMailContent .icon-button { color: var(--text-primary); }`), and look at a new screen in both themes.
 - **Reusable button presets carry their own size.** `.pbp-start-point-btn` (in [ui/panelSystem.css](ui/panelSystem.css)) is a "loud CTA" preset (16px/20px padding, 1.2rem font, 12px radius) designed for the PBP panel where it's the only thing competing for space. Reusing it in denser contexts requires slimming via a sibling class — see `.line-tab-start-point-btn`. Setting only `display` is not enough.
 - **`width: 100%` on flex/grid children resolves against the *containing block including its padding*.** When a 100%-width child overflows on the right, the fix is usually to drop `width: 100%`, use `align-self: stretch`, and add `box-sizing: border-box`. The "They turnover / They score" buttons in Full PBP hit this.
 - **Flex/grid children with their own min-content won't shrink below it** unless you give them `min-width: 0` (flex) or `minmax(0, …fr)` (grid columns). If a 60/40 split is rendering more like 75/25, this is why. Full PBP migrated from flex to grid for exactly this reason.
@@ -1398,9 +1399,12 @@ parent exists only there), and any team member it belongs to. The route is
 `POST /api/teams/{id}/mail/lookup` with `{"email": …}`: a question and not
 a change, but a log of requests keeps the URL and never the body, and an
 address someone looked up has no place in such a log. The same route by GET
-with `?email=` gives the same answer; it is what the app still calls, and
-it can go once no app in use does. A sender's name in the activity log or
-on a held message is a button that puts their address into the search.
+with `?email=` gives the same answer, for copies of the app from before it
+asked by POST, and can go once none of them is in use. What holds for the
+lookup holds for every request the app makes: no script of the site puts
+an email address in a URL (`tests/unit/addressInUrl.test.mjs`). A sender's
+name in the activity log or on a held message is a button that puts their
+address into the search.
 
 **Policy order.** A message the list already has is left alone (The same
 message twice, below). Then: an end to the headers (one whose headers go on
@@ -1549,6 +1553,21 @@ added only when the message then goes out: where the delivery is refused
 after all (with the sender on the list it would pass a limit), or the
 provider fails the send, or anything else stops it, the new contact is
 taken out again, so a coach who asked for both gets both or neither.
+
+**What the screen says of it.** The server gives a reason as a key
+(`unverified-sender`, `team-hourly-limit`), and `teams/mailReasons.js`, pure
+and unit-tested, has the words: a label, which a held message and the
+activity log share, and for a held message a line on what a coach can do
+about it, where that is not plain from the label. The unit test reads the
+keys out of `policy.py`, `relay.py` and `limits.py`, so one that is added
+there without words here fails it; a key the app does not know, from a
+server newer than the page, is shown as it is. "Add & deliver" is offered
+where the server would add the sender and nowhere else (`mayAddSender`): the
+sender is not in the directory, the message gives an address as its sender,
+and the sender check passed or was never made. For any other stranger's
+message the row says that it could not be confirmed who sent it, and points
+to the form that adds a person by hand. On a phone the words have the row's
+whole width, with the buttons below them.
 
 **The same message twice.** The queue hands a message over again when an
 attempt at it failed or the process stopped part-way, and now and then for
@@ -1902,7 +1921,11 @@ the relay, API, poller (fake SQS/S3) and erasure hooks end to end;
 `test_mail_guards.py` covers Names, the sender check, senders never
 verified, odd headers, text that cannot be decoded, what a message costs,
 delivering a held message, repeats, the limits, held mail that is full, the
-notices, and whose contacts a failure marks.
+notices, and whose contacts a failure marks. The screen's own rules are in
+`tests/unit/mailReasons.test.mjs`, `mailDelivery.test.mjs`,
+`mailSearch.test.mjs` and `mailAddressInput.test.mjs`, and
+`tests/scenarios/47-held-mail.spec.ts` has held messages, the activity log
+and the lookup in a browser.
 
 ### Server File Structure
 
@@ -2087,6 +2110,7 @@ below).
 - `POST/PATCH/DELETE /api/teams/{team_id}/mail/contacts[/{id}]` - Directory contacts (guardian / player / manager / other)
 - `POST /api/teams/{team_id}/mail/aliases/sync` - Give roster players without an address one
 - `GET /api/teams/{team_id}/mail/quarantine[/{id}]`, `POST …/{id}/release`, `DELETE …/{id}` - Held mail; a release that cannot be made as things stand answers 409 with the reason in `detail`, and the message stays held
+- `POST /api/teams/{team_id}/mail/lookup` - What the lists do with mail from and to one address (`{"email"}`; by GET with `?email=` for older copies of the app)
 - `GET /api/teams/{team_id}/mail/log?limit=` - Activity log; each tracked send carries its delivery counts
 - `GET /api/teams/{team_id}/mail/log/{log_id}/delivery` - One message, recipient by recipient: delivered (and how long it took), delayed, bounced, or no report yet
 - `POST /api/teams/{team_id}/mail/test` - Email the requesting coach from the team address (429 past the hourly limit)
