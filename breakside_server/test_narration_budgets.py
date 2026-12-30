@@ -145,6 +145,13 @@ class TestPerUserPerDay:
         take()
         assert model_calls.take("alice").retry_after == 15 * 3600
 
+    def test_the_daily_refusals_say_when_the_day_ends(self):
+        """The day is a UTC day. For a coach it ends at some hour of the
+        afternoon or the night, so the sentence names it."""
+        for sentence in (DAY_REACHED, CLOSED_FOR_THE_DAY):
+            assert "00:00 UTC" in sentence
+            assert "today" not in sentence
+
 
 class TestTheCeiling:
     def test_all_users_together_then_closed_for_everyone(self, clock, allow):

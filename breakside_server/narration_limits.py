@@ -226,11 +226,16 @@ MINUTE = 60
 DAY = 24 * 60 * 60
 
 # Fixed text for the refusals. The app shows the token route's answer to the
-# coach as it comes, so these are sentences a coach can act on.
+# coach as it comes, so these are sentences a coach can act on. The day that
+# is counted is a UTC day, which ends in the afternoon or the evening for a
+# coach in the Americas: the two daily sentences say when, and do not say
+# "today".
 TOO_FAST = "Too many narrations in a short time. Wait a minute and try again."
-DAY_REACHED = "This account has reached its narration limit for today."
+DAY_REACHED = (
+    "This account has reached its narration limit for the day. Narration is back at 00:00 UTC."
+)
 CLOSED_FOR_THE_DAY = (
-    "Narration is off for the rest of the day: its daily limit for all users has been reached."
+    "Narration has reached its limit for the day for all users. It is back at 00:00 UTC."
 )
 
 

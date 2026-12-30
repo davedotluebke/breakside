@@ -267,7 +267,7 @@ NARRATION_MODEL_CALLS_PER_USER_PER_MINUTE = _int_setting(
 NARRATION_MODEL_CALLS_PER_USER_PER_DAY = _int_setting(
     "NARRATION_MODEL_CALLS_PER_USER_PER_DAY", 1500)
 # The ceiling for all users together. When it is reached, narration is
-# closed for the rest of the day: the model routes refuse, and so does the
+# closed for the rest of that UTC day: the model routes refuse, and so does the
 # speech-token route, so that nobody records what could not be worked out.
 # 0 closes narration's model side without touching a key.
 NARRATION_MODEL_CALLS_PER_DAY = _int_setting("NARRATION_MODEL_CALLS_PER_DAY", 3000)
