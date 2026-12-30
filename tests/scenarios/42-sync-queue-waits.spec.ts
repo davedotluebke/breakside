@@ -1,15 +1,23 @@
 /**
- * The sync queue and a server that asks it to wait
+ * The sync queue: a server that asks it to wait, and a page with no one
+ * signed in
  *
  * A queued change that the server answers with 429, 502, 503 or 504 has not
  * failed: the server, or the proxy in front of it, asks the client to wait.
  * The change keeps its place in the queue and its tries, the queue holds off
  * for as long as the answer asks (its Retry-After header, or five seconds
  * doubling to sixty), and nothing that asks for a pass in the meantime sends
- * anything. Every other answer still counts toward the five tries a change
- * has before it is set aside. The rules are store/syncQueuePolicy.js
- * (tests/unit/syncQueuePolicy.test.mjs); store/sync.js applies them, and this
- * spec watches it do so. See ARCHITECTURE.md § Offline Support.
+ * anything. A 401 is treated the same way: it asks for a sign-in, and says
+ * nothing about the change. Every other answer still counts toward the five
+ * tries a change has before it is set aside.
+ *
+ * The queue is sent for whoever is signed in. A page with no session (the
+ * app's own sign-in screen) and a share link's guest view send nothing from
+ * it, and a session that comes back starts it again.
+ *
+ * The rules are store/syncQueuePolicy.js (tests/unit/syncQueuePolicy.test.mjs);
+ * store/sync.js applies them, and this spec watches it do so. See
+ * ARCHITECTURE.md § Offline Support.
  *
  * The answers are made up here, on the way back from the test backend: a
  * route answers the sync request in the server's place until the test lets it
@@ -24,6 +32,8 @@ import {
   setupTeamWithPlayers, startGame, selectAllPlayers, startPoint, weScoreSkip, expectScore,
 } from '../helpers/app';
 import { coachHeaders } from '../helpers/controllerApi';
+import { keepToThisMachine, sampleUser, stubAuthService } from '../helpers/authService';
+import { openAppSignInScreen } from '../helpers/authPages';
 
 const COACH = 'queue-wait-coach';
 const QUEUE_KEY = 'breakside_sync_queue';
@@ -49,14 +59,28 @@ async function openApp(page: Page) {
 /**
  * Put values into localStorage before the app loads. store/sync.js reads the
  * queue once, when the module is evaluated, so a change "left from earlier"
- * has to be there first.
+ * has to be there first. Once for the tab: a later load of the page finds
+ * what the app made of them.
  */
 async function seedStorage(page: Page, entries: Record<string, unknown>) {
   await page.addInitScript((seed) => {
     try {
+      if (sessionStorage.getItem('seeded-by-the-test')) return;
       for (const [key, value] of Object.entries(seed)) localStorage.setItem(key, JSON.stringify(value));
+      sessionStorage.setItem('seeded-by-the-test', 'yes');
     } catch { /* about:blank */ }
   }, entries);
+}
+
+/** Everything the page sends that would change something on the server, as "METHOD /path". */
+function watchWrites(page: Page): string[] {
+  const writes: string[] = [];
+  page.on('request', (request) => {
+    if (request.url().startsWith(`${BACKEND_URL}/api/`) && !['GET', 'OPTIONS'].includes(request.method())) {
+      writes.push(`${request.method()} ${new URL(request.url()).pathname}`);
+    }
+  });
+  return writes;
 }
 
 /** A change to a game, as the queue holds one. */
@@ -180,14 +204,7 @@ test.describe('the sync queue, when the server asks it to wait', () => {
 
   test('while the wait is on nothing is sent, whoever asks for a pass', async ({ page }) => {
     await seedStorage(page, { [QUEUE_KEY]: [queuedGame('wait-g1')] });
-
-    // Everything the page sends that would change something on the server.
-    const writes: string[] = [];
-    page.on('request', (request) => {
-      if (request.url().startsWith(`${BACKEND_URL}/api/`) && !['GET', 'OPTIONS'].includes(request.method())) {
-        writes.push(`${request.method()} ${new URL(request.url()).pathname}`);
-      }
-    });
+    const writes = watchWrites(page);
     await page.route('**/api/games/*/sync', route =>
       answer(route, 503, { ...READABLE, 'retry-after': '60' }, 'Service unavailable'));
 
@@ -273,6 +290,7 @@ test.describe('ending a game and editing squads from the team card, when the ser
       '/api/games/squad-g1/scrimmage': [429],
       '/api/games/end-g2/end': [403],
       '/api/games/squad-g2/scrimmage': [403],
+      '/api/games/end-g3/end': [401],
     };
     await page.route(/\/api\/games\/[^/]+\/(end|scrimmage)$/, (route) => {
       const path = new URL(route.request().url()).pathname;
@@ -280,6 +298,7 @@ test.describe('ending a game and editing squads from the team card, when the ser
       const status = (answers[path] || []).shift() ?? 200;
       if (status === 429) return answer(route, 429, { ...READABLE, 'retry-after': '2' }, 'Too many requests');
       if (status === 403) return answer(route, 403, CORS, 'Not a coach of this team');
+      if (status === 401) return answer(route, 401, CORS, 'Authentication required');
       return route.fulfill({
         status: 200, headers: CORS, contentType: 'application/json',
         body: JSON.stringify({ gameEndTimestamp: '2026-01-01T00:00:00.000Z' }),
@@ -329,12 +348,164 @@ test.describe('ending a game and editing squads from the team card, when the ser
           rosterSnapshot: { players: [] }, team: 'Team A', opponent: 'Team B', scrimmageName: null,
         });
       } catch (e) { messages.push((e as Error).message); }
+      // So is a request for a sign-in, here: the caller is told.
+      try { await endGameOnCloud('end-g3', '2026-01-01T00:00:00.000Z'); } catch (e) { messages.push((e as Error).message); }
       return messages;
     });
-    expect(refused).toHaveLength(2);
+    expect(refused).toHaveLength(3);
     expect(refused[0]).toMatch(/^Server returned 403/);
     expect(refused[1]).toMatch(/^Server returned 403/);
+    expect(refused[2]).toMatch(/^Server returned 401/);
     expect(await getQueue(page)).toEqual([]);
+  });
+});
+
+// ── a server that asks for a sign-in ────────────────────────────────────
+
+test.describe('the sync queue, when the server asks for a sign-in', () => {
+  test('answers of 401, however many, leave a change queued; it goes when the server takes it', async ({ page }) => {
+    await seedStorage(page, { [QUEUE_KEY]: [queuedGame('signin-g1')] });
+
+    // The answers name a second to wait, to keep this short. Without the
+    // header the waits are the five seconds doubling to sixty, as above.
+    let asked = 0;
+    let letThrough = false;
+    await page.route('**/api/games/*/sync', (route) => {
+      if (letThrough) {
+        return route.fulfill({ status: 200, headers: CORS, contentType: 'application/json', body: JSON.stringify({ status: 'ok' }) });
+      }
+      asked += 1;
+      return answer(route, 401, { ...READABLE, 'retry-after': '1' }, 'Authentication required');
+    });
+
+    await openApp(page);
+    await recordToasts(page);
+    await networkIsBack(page);
+    await expect.poll(() => asked, { message: 'the queue kept asking', timeout: 30_000 }).toBeGreaterThan(5);
+
+    const waiting = await queued(page, 'game', 'signin-g1');
+    expect(waiting, 'the change is still in the queue').toBeTruthy();
+    expect(waiting.retryCount, 'and has used none of its tries').toBe(0);
+    expect(waiting.lastError).toBe('Server returned 401 and asks for a sign-in; next try in 1 s');
+    expect(await getSetAside(page), 'nothing was set aside').toEqual([]);
+    expect((await toastsSeen(page)).filter(text => SET_ASIDE_TOAST.test(text))).toEqual([]);
+    expect(await isOnline(page)).toBe(true);
+
+    letThrough = true;
+    await expect.poll(() => getQueue(page), { timeout: 15_000 }).toEqual([]);
+    expect(await getSetAside(page)).toEqual([]);
+
+    // A stored change ends the run of such answers. The next one, naming no
+    // time the page can read, is the first of a new run: five seconds, where
+    // the seventh in a row would have been sixty.
+    await page.route('**/api/players', route => answer(route, 429, CORS, 'Too many requests'));
+    await page.evaluate(async () => {
+      const { syncPlayerToCloud } = await import('/store/sync.js');
+      await syncPlayerToCloud({ id: 'Kris-w8t2', name: 'Kris', createdAt: new Date().toISOString() });
+    });
+    await expect.poll(async () => (await queued(page, 'player', 'Kris-w8t2'))?.lastError)
+      .toBe('Server returned 429 and asks to wait; next try in 5 s');
+  });
+});
+
+// ── a page with no one signed in ────────────────────────────────────────
+
+test.describe('the sync queue, with no one signed in', () => {
+  test('the sign-in screen sends nothing from the queue; signing in sends it', async ({ page, request }) => {
+    await keepToThisMachine(page);
+    await stubAuthService(page, { accept: ['a-password'] });
+
+    // A team made on this device earlier and never synced.
+    const made = '2026-01-01T00:00:00.000Z';
+    const team = { id: 'Team-C-q42c', name: 'Team C', playerIds: [], lines: [], createdAt: made, updatedAt: made };
+    await seedStorage(page, {
+      [QUEUE_KEY]: [{ type: 'team', action: 'create', id: team.id, data: team, timestamp: Date.now(), retryCount: 0 }],
+    });
+    const writes = watchWrites(page);
+    const sentAs: (string | undefined)[] = [];
+    page.on('request', (sent) => {
+      if (sent.method() === 'POST' && sent.url() === `${BACKEND_URL}/api/teams`) sentAs.push(sent.headers()['authorization']);
+    });
+
+    await openAppSignInScreen(page);
+    // The teams screen asks the queue for a pass at every refresh tick. Keep
+    // the ticks from the app, so that whatever sends the change after the
+    // sign-in below can only be the session that came.
+    await page.evaluate(() => {
+      document.addEventListener('breakside:power-tick', event => event.stopImmediatePropagation(), true);
+    });
+
+    // No one is signed in: asking for a pass sends nothing.
+    await networkIsBack(page);
+    await askForAPass(page);
+    expect(writes).toEqual([]);
+    const held = await queued(page, 'team', team.id);
+    expect(held, 'the change is still in the queue').toBeTruthy();
+    expect(held.retryCount, 'untried').toBe(0);
+    expect(held.lastError).toBeUndefined();
+    expect(await getSetAside(page)).toEqual([]);
+
+    // Someone signs in, and the queue goes by itself.
+    await page.fill('#loginEmail', 'sam@example.org');
+    await page.fill('#loginPassword', 'a-password');
+    await page.click('#loginForm button[type="submit"]');
+
+    await expect.poll(() => getQueue(page), { message: 'the queue went', timeout: 15_000 }).toEqual([]);
+    expect(sentAs, 'once, as the person who signed in').toEqual(['Bearer stub-access-token']);
+    expect(await getSetAside(page)).toEqual([]);
+
+    // With sign-in switched off the test backend files every request without
+    // a test header under its default user.
+    const stored = await request.get(`${BACKEND_URL}/api/teams/${team.id}`, { headers: coachHeaders('test-user') });
+    expect(stored.ok()).toBeTruthy();
+    expect((await stored.json()).name).toBe('Team C');
+  });
+
+  test("a share link's guest view sends nothing from the queue, even in a browser a coach is signed in on", async ({ page }) => {
+    // A coach's browser: their session, and a change that has not synced yet.
+    const config = await (await page.request.get('/auth/config.js')).text();
+    const project = /https:\/\/([a-z0-9]+)\.supabase\.co/.exec(config)![1];
+    await seedStorage(page, {
+      [QUEUE_KEY]: [queuedGame('guest-g1')],
+      [`sb-${project}-auth-token`]: {
+        access_token: 'stub-access-token',
+        refresh_token: 'stub-refresh-token',
+        token_type: 'bearer',
+        expires_in: 3600,
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+        user: sampleUser('sam@example.org'),
+      },
+    });
+    await keepToThisMachine(page);
+    await stubAuthService(page);
+    const writes = watchWrites(page);
+    await page.route(`${BACKEND_URL}/api/share/**`, route => route.fulfill({
+      status: 200, headers: CORS, contentType: 'application/json',
+      body: JSON.stringify({ event: { name: 'Autumn Cup', phases: [], status: 'open' }, games: [], version: 'v1' }),
+    }));
+
+    // The link is opened in that browser.
+    await page.goto(`/?share=abc123&api=${encodeURIComponent(BACKEND_URL)}`);
+    await expect(page.locator('#shareEventScreen')).toBeVisible({ timeout: 10_000 });
+
+    await networkIsBack(page);
+    await askForAPass(page);
+    expect(writes).toEqual([]);
+
+    // The guest view does not sign anyone in, so there is no session on it.
+    // That is one reason it sends nothing; being a guest view is another, and
+    // holds by itself: with a session put on the page, still nothing goes.
+    await page.evaluate(() => (window as any).breakside.auth.enableTestMode('queue-wait-coach'));
+    expect(await page.evaluate(() => (window as any).breakside.auth.isAuthenticated())).toBe(true);
+    await networkIsBack(page);
+    await askForAPass(page);
+    expect(writes).toEqual([]);
+
+    const held = await queued(page, 'game', 'guest-g1');
+    expect(held, 'the change is still in the queue').toBeTruthy();
+    expect(held.retryCount, 'untried').toBe(0);
+    expect(held.lastError).toBeUndefined();
+    expect(await getSetAside(page)).toEqual([]);
   });
 });
 
