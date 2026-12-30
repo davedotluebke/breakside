@@ -406,7 +406,8 @@ class TestRelay:
         with pytest.raises(KeyError):
             relay.release_quarantine(tid, held["id"])
         # next message from them relays directly
-        results = relay.process_inbound(raw_mail("New Parent <newp@x.test>", f"parents-cudo@{DOMAIN}"), envelope_recipients=[f"parents-cudo@{DOMAIN}"])
+        results = relay.process_inbound(raw_mail("New Parent <newp@x.test>", f"parents-cudo@{DOMAIN}", subject="Thanks"),
+                                        envelope_recipients=[f"parents-cudo@{DOMAIN}"])
         assert results[0].action == "relay"
 
     def test_player_alias_copies_guardians_and_coaches(self, configured):
@@ -1537,7 +1538,9 @@ class TestSubdomainSpelling:
         from mail import relay
         from storage import mail_storage as ms
         for to in (f"coach@cudo.{BASE}", f"coach-cudo@{DOMAIN}"):
-            results = relay.process_inbound(raw_mail("Mom Smith <mom@x.test>", to), envelope_recipients=[to])
+            # two messages: the same one a second time would be a repeat for the list
+            results = relay.process_inbound(raw_mail("Mom Smith <mom@x.test>", to, subject=f"For {to}"),
+                                            envelope_recipients=[to])
             assert (results[0].action, results[0].address) == ("relay", f"coaches-cudo@{DOMAIN}")
             assert sorted(with_base["outbox"].sent()[-1]["recipients"]) == ["coach2@x.test", "coach@x.test"]   # a parent writing in is not a coach
             assert ms.read_mail_log(with_base["team_id"], 1)[0]["list"] == "coaches-cudo"
@@ -2063,7 +2066,7 @@ class TestWhichOfTheServersOwnMailCanLeaveAMark:
     notice of a held message, a forward and Give Feedback are sent without
     a record, and a notice about one of them marks nothing."""
 
-    def test_a_list_message_marks_the_address_in_every_team_that_has_it(self, configured):
+    def test_a_list_message_marks_the_address_in_the_team_that_sent_it_and_no_other(self, configured):
         from mail import policy
         from storage import mail_storage as ms
         tid, other = configured["team_id"], configured["other_team"]
@@ -2076,9 +2079,10 @@ class TestWhichOfTheServersOwnMailCanLeaveAMark:
         line = ms.read_mail_log(tid, 1)[0]
         assert (line["action"], line["reason"], line["from"], line["relayedId"], line["subject"]) == \
             ("bounce", "hard", "mom@x.test", row["id"], "Hotel block")
-        # the second team's contact with that address, and its log: as before
-        assert ms.get_mail_contact(other, theirs["id"])["bounces"]["mom@x.test"]["kind"] == "hard"
-        assert [(e["action"], e["from"], e["relayedId"]) for e in ms.read_mail_log(other, 5)] == [("bounce", "mom@x.test", None)]
+        # the second team keeps the same address as a contact: what the first
+        # team's mail met there is not its business, and it is left as it was
+        assert ms.get_mail_contact(other, theirs["id"])["bounces"] == {}
+        assert ms.read_mail_log(other, 5) == []
         # and the send's own record says what became of that copy
         by = {r["email"]: r["status"] for r in ms.mail_delivery_status(tid, row)["recipients"]}
         assert by["mom@x.test"] == "bounced" and by["dad@x.test"] == "pending"

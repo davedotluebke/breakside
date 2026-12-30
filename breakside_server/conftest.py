@@ -288,3 +288,30 @@ def narration_data(tmp_path):
     app.dependency_overrides.clear()
     for mod, name, original in saved:
         setattr(mod, name, original)
+
+
+@pytest.fixture(autouse=True)
+def fresh_mail_counts():
+    """No test starts with another test's mail counts.
+
+    How much mail a team has sent, how many notices its coaches have had
+    and how many dropped messages its log has taken are counted in memory
+    (``mail/limits.py``, ``mail/relay.py``), and the sending counts are
+    filled from the data directory when first asked for. The relay also
+    remembers the forwards it has made and the sends it could not write
+    down. Each test starts and ends with none of it.
+    """
+    from mail import limits, relay
+
+    def forget():
+        limits.reset()
+        relay._notify_times.clear()
+        relay._unannounced.clear()
+        relay._told_full.clear()
+        relay._unsent_rows.clear()
+        relay._forwarded.clear()
+        relay._unrecorded.clear()
+
+    forget()
+    yield
+    forget()

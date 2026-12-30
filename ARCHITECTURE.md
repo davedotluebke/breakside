@@ -1280,7 +1280,43 @@ is a *list* address, so a coach writing to a list from the support
 identity is not a loop. A forward has no team and is sent without a record:
 its only trace is the journal line, and a bounce of its recipient, or a
 complaint from them, marks no contact and never suppresses the next one
-(Bounces, below).
+(Bounces, below). A message the queue hands over again is not forwarded
+again; with nothing on disk to say that it was, the relay remembers the
+forwards it has made for as long as the server runs, a day at most
+(`relay._forwarded`).
+
+**Names.** A team's address name (the slug) is held to two rules that a
+player's or an event's name is not. It may not carry a word of
+`addresses.SLUG_WORDS` whole between its hyphens (the service's own name,
+the words the lists are made of, and words such as `support` or `billing`):
+the name is the first thing a recipient reads in the From line of the
+team's mail, in either spelling, and it should read as a team. A name the
+list refuses by mistake can be written without the hyphen (`moralsupport`).
+And two teams may not hold names of which one is the other with something
+in front (`alice-teama` beside `teama`; `addresses.slugs_clash`, checked in
+`_claim_slug` whichever of the two comes second): in the list spelling an
+address such as `alice-teama@` could then be read two ways, as the longer
+team's own or as the player `alice` of the shorter, and each address should
+have one reading. For the same reason a new name may not turn a player's
+address into an event list's, another team's or the team's own
+(`alice-teamc`, when a team `alice` has an event list `teamc`): an event
+address is matched first, so `update_mail_settings` looks at every player's
+address under the new name. And a player is never given an address name
+whose address an event list already has (`ensure_player_aliases` takes the
+next free one). A name a team already holds is not judged again when its
+other settings are saved, so a rule added later locks no team out of its
+own settings. The display name is one line of at most 60 characters
+(`DISPLAY_NAME_MAX`). Everything that goes into a header of an outgoing
+message passes through `addresses.one_line`, which turns each run of
+control characters, line separators and marks that turn the direction of
+text (a name that ended in one would make the address behind it read
+backwards) into one space: when a display name, a subject tag, a contact's
+or an event's name is saved, and again when a message is written, which
+also covers what was saved before the rule and the relayed message's own
+subject and sender name, where an encoded word can decode to a line break.
+The mail library refuses to hand over an address header with such a name in
+it, so `rewrite.header_text` then reads it from the text as it stands in
+the message.
 
 **In-app feedback** (`POST /api/feedback`, `mail/feedback.py`, the app
 menu's Give Feedback dialog in `ui/feedbackDialog.js`) delivers to the same
@@ -1362,63 +1398,330 @@ parent exists only there), and any team member it belongs to. A
 sender's name in the activity log or on a held message is a button that
 puts their address into the search.
 
-**Policy order.** Loop guards (our own `X-Breakside-List`, `Precedence:
-list|bulk`, `Auto-Submitted`, mail from a list address) and automated-mail
-guards (`multipart/report` delivery reports, `mailer-daemon`/`postmaster`
-senders, the SMTP null sender; dropped with an `auto-*` reason, never held,
-since the bounce itself arrives as a notification) → SES verdicts
-(spam/virus FAIL dropped; DMARC FAIL or SPF+DKIM FAIL quarantined even from
-a known sender, since that is what a spoof looks like) → sender must be in
-the directory → the list's post policy → recipients expanded, deduplicated,
-the author included, minus opt-outs, paused/alumni and hard-bounced
-addresses.
-Unknown senders are **quarantined, never bounced** (bouncing to unknown
-senders is backscatter); coaches get a rate-limited notice and release or
-discard from the screen. The notice carries the opening of the author's
-own text (`rewrite.excerpt`: quoted lines, the reply's quote header and
-anything after a signature delimiter dropped, 300 characters cut at a
-word) so the coaches can tell whose question it is without opening the
-app, and a deep link that opens the team's Email Lists screen
-(`relay.review_url`, `/?open=mail&team={id}`, § URL Structure). Held mail
-expires after 14 days.
+**Policy order.** A message the list already has is left alone (The same
+message twice, below). Then: an end to the headers (one whose headers go on
+past `rewrite.HEADERS_MAX`, 100 KB, is dropped as `headers-too-long`, with
+a row in the team's log) → loop guards (our own `X-Breakside-List`,
+`Precedence: list|bulk`, `Auto-Submitted`, mail from a list address) and
+automated-mail guards (`multipart/report` delivery reports,
+`mailer-daemon`/`postmaster` senders, the SMTP null sender; dropped with an
+`auto-*` reason, never held, since the bounce itself arrives as a
+notification) → SES verdicts (spam/virus
+FAIL dropped; DMARC FAIL or SPF+DKIM FAIL quarantined even from a known
+sender, and with that reason whatever else the message would be held for,
+so that the notice the coaches read says so) → the list is on → sender must
+be in the directory → the list's post policy → recipients expanded,
+deduplicated, the author included, minus opt-outs, paused/alumni and the
+addresses the team has a hard bounce or a complaint on record for (nobody
+on the list: dropped as `no-recipients`; people on it and every address
+they have marked: held as `no-working-address`, because a coach can clear a
+mark and deliver the message then) → the sender check (next paragraph) →
+the sending limits (Limits, below). Unknown senders are **quarantined,
+never bounced** (bouncing to unknown senders is backscatter); coaches get a
+notice and release or discard from the screen. The notice carries the
+opening of the author's own text (`rewrite.excerpt`: quoted lines, the
+reply's quote header and anything after a signature delimiter dropped, 300
+characters cut at a word) so the coaches can tell whose question it is
+without opening the app, and a deep link that opens the team's Email Lists
+screen (`relay.review_url`, `/?open=mail&team={id}`, § URL Structure). It
+says that the sender's name and address, the subject and the opening are
+the message's own words, which Breakside did not write and has not checked.
+A team's coaches get at most `relay.NOTIFY_MAX_PER_HOUR` (5) notices an
+hour: the last of them says that it is the last for about an hour, the
+messages held meanwhile are counted, and the next notice says how many
+there were, one whose own notice could not be made or sent among them (a
+message is held whatever becomes of its notice). A notice's lines are
+wrapped at 72 characters, the held message's sender and subject lines
+included (they are as long as their sender likes), so the body goes out as
+plain text, with each address in one piece. The link is the one line that
+is never broken: where a long team id makes it longer than a line of mail
+may be, the mail library encodes the body instead, which every mail program
+reads back. A coach's address that the team has a hard bounce or a
+complaint on record for gets no notice (Bounces, below). Held mail expires
+after 14 days.
 
-**From rewrite.** Yahoo, AOL and Apple publish DMARC `p=reject`, so a relayed
-message must not keep the author's From. Like Google Groups we send
+**Whose word a From line is.** The directory lookup goes by the From
+header, and a From header is only what a message says about itself.
+`policy.sender_check` says what the receiving service's checks make of it.
+It is `pass` when DMARC passes; or when SPF passes and the envelope
+sender's domain is the From address's domain, or one is a subdomain of the
+other (`domains_align`: DMARC's relaxed alignment by labels, without a
+public-suffix list, which this server does not carry); or when DKIM passes
+and the message carries exactly one signature, made by such a domain (the
+service says only that *a* signature verified, and with one there is no
+doubt which; a signature that does not name one domain and only one, as a
+plain domain name, is a signature all the same, and counts). It is `fail`
+for a DMARC FAIL or for SPF and DKIM both FAIL, and `unverified` for
+everything else: a check that is named and came back without an answer, and
+a message whose headers are not plain. The second is there because the
+checks are about the message as the receiving service read it, while the
+sender is looked up by the From line as this server's mail library reads
+it, and the library reads a malformed header block without complaint and
+settles on one reading of it. `rewrite.plain_author` says whether there was
+only one to settle on:
+
+- Every line of the header block is `Name: value` or the continuation of
+  one, with something in it besides blanks and with no stray carriage
+  return or NUL, and every one ends in CRLF, the empty line after them
+  included. Mail travels with CRLF, and the receiving service stores it as
+  it came. (Only in a message with no carriage return anywhere are bare
+  line feeds the line ends: a store that changed them changed them all, and
+  mail as it travels always has some.)
+- There is one From line, of at most 1,000 characters.
+- It holds one address: `name <local@domain>`, `local@domain`, or the
+  address as its own name (`local@domain <local@domain>`). The name is in
+  quotes, or free of the characters that mean something in an address line;
+  a comma or a colon that a program left inside an encoded word is part of
+  the name. A comment is fine as long as it holds no address, and after the
+  address there is nothing but comments.
+
+Mail programs write exactly that. A second address beside the bracketed one
+or in a comment, or a header name with a space before its colon (a header
+to some readers, the end of the headers to others) does not pass, and the
+journal has a line for such a message ("can be read more than one way"). An
+address longer than any mailbox has (`addresses.ADDRESS_MAX`, 254
+characters) is nobody's: such a message is a stranger's, and its log row
+names the envelope sender instead. The check is `None` only when the
+verdicts are absent or name none of the three checks (a message fed in by
+hand, a deployment that does not scan), in which case the message is judged
+as if the check did not exist. The result is kept on the log row and on the
+held record (`senderCheck`). System forwards keep the rule they had
+(above): nobody reviews held mail for a forward.
+
+A message that would be relayed on a known sender's word and is
+`unverified` is held with reason `unverified-sender`, unless all of that
+sender's mail is like it. Some domains publish none of the checks, and then
+nothing ever ties a message to an address there. So once the last
+`UNVERIFIED_IN_A_ROW` (3) messages from the address that went out on the
+team's lists were `unverified` as well and came the same way, whether the
+relay sent them or a coach delivered them, the next one goes out too
+(`relay._never_verified`). They came the same way when the same domain
+answers for them, as a rule that of the mail service they are written with,
+or none does (`policy.answering_domain`: the From line's own when the
+checks tie the message to it, else the one whose server sent it, or that
+signed it; the row and the held record keep it as `sentBy`, without the
+names of hosts: `mx1.example.co.uk` is `example.co.uk`). The coaches are
+asked about such a sender three times and not about every message, and the
+notice of a held one says so. The question is answered from the team's
+activity log (`storage.last_mail_from`: one row for each message, however
+many lists it went to, from the newest twelve months). A message that is
+tied to its sender ends the row, and so does one that the checks speak
+against; one whose headers are not plain never goes out by this rule and
+never counts for it (its row and its held record have `oddHeaders`, and the
+notice advises asking the sender). A row from before the result was kept is
+judged by the verdicts it has, and counts only when none of them is a PASS.
+With `UNVERIFIED_IN_A_ROW=0` every unverified message is held;
+`BREAKSIDE_MAIL_UNVERIFIED_SENDERS=relay` holds none of them, for a
+deployment that would rather not ask.
+
+**Delivering a held message.** `relay.release_quarantine` sends a held
+message to the list it was held for, **in the team that holds it**. The
+record names the kind of list and, for a player's or an event's address,
+which one, and `_held_target` looks for that list in the holding team's
+directory and nowhere else: a team that has changed its address name since
+delivers to its own list under the new name, and a name that has passed to
+another team leads to no other team. The coach's review answers one
+question, whether this sender may post this message. Everything else is
+decided again as for a message that has just arrived: the list is on, it
+has recipients, the limits have room. When the message cannot be delivered
+as things stand it stays held, nothing is sent and no second notice goes
+out; the route answers 409 with a sentence for the coach (`ReleaseRefused`,
+`RELEASE_REFUSALS`). A team's held messages are delivered one at a time
+(`storage.mail_release_lock`), so two requests for the same message (a
+button pressed twice, two coaches at once) deliver it once, and the second
+finds it gone. A message held because the checks speak against it can still
+be delivered by a coach, who may know that it is genuine (a school's mail
+system that forwards without signing);
+`BREAKSIDE_MAIL_RELEASE_FAILED_CHECKS=refuse` turns that off for a
+deployment that would have such mail sent again instead. "Deliver and add
+sender" adds the address in the held message's own From line: of the
+request only the kind, the name and the linked players are used. It is
+refused when the message gives no address as its sender (the envelope's is
+the sending server's, not the author's), and when the sender check did not
+pass, because adding the address takes the From line at its word for every
+later message; the coach can still deliver the message on its own, and add
+the address under Contacts when they know whose it is. And the sender is
+added only when the message then goes out: where the delivery is refused
+after all (with the sender on the list it would pass a limit), or the
+provider fails the send, or anything else stops it, the new contact is
+taken out again, so a coach who asked for both gets both or neither.
+
+**The same message twice.** The queue hands a message over again when an
+attempt at it failed or the process stopped part-way, and now and then for
+no reason at all. A message is known by `rewrite.message_key`: a hash of
+its Message-ID, author address, Date and Subject, or of its bytes when it
+has no Message-ID. So two stored copies of one message (which differ in the
+Received lines each delivery added) are one message; without a Message-ID
+they are two. Every `sent` line that a relay adds to Delivery tracking
+carries the key, and each provider call is written down as soon as it
+returns (`send_batches(…, on_batch=)`). A second attempt therefore sends
+only to the addresses not on record as having the message for that list
+(`relay._have`), and the row it writes names every provider id, the earlier
+attempt's included, so the row's delivery view shows everyone. When there
+is no record, because the disk would not take it or because the provider
+gave the send no id to record it by, the provider has the call all the
+same: the relay goes on, and keeps who it went to in memory
+(`relay._unrecorded`, a day at most), where a second attempt finds it for
+as long as the server runs. Two gaps are left. A server that stops after a
+provider call and before the line about it repeats that one call, 50
+addresses at most. And a list is known by its key, which carries the team's
+address name, so a message half sent when a team changes its name starts
+again under the new one. A list whose log already shows the message relayed
+or released is left alone: the result is `drop` / `duplicate`, with a
+journal line and no row (`mail_log_shows`). Both questions are asked of the
+two newest monthly files only (`_REPEAT_MONTHS`), since a message comes
+round again within days, and only a line that holds the key is read as a
+record. A message already held for a list is not held a second time and
+brings no second notice; if the first attempt got no further than holding
+it, the second adds the row to the log and sends the notice. A sender who
+means to send the same text again sends a new message, with a Message-ID of
+its own, and that is relayed like any other.
+
+**Limits.** Each number is a setting, `BREAKSIDE_MAIL_<NAME>` (`config.py`;
+0 means no limit), with a default well above what a team's lists send;
+Environment, below, lists them. *Sending* (`mail/limits.py`): a team's
+lists send to at most so many addresses in an hour and in a day, all teams
+together to so many in a day, and one sender has at most so many messages
+relayed to a team's lists in an hour (a message to several lists counts
+once). What is counted is addresses actually sent to, a team's test
+messages included, in memory; the address counts are started again after a
+restart from the `sent` lines of Delivery tracking. The per-sender and
+test-message counts start empty then, and a sender with nothing in the last
+hour is forgotten once more than `limits.POSTED_SENDERS` are remembered.
+Part of the day that all teams share is each team's own: a team whose lists
+were set up at least `TEAM_RESERVED_AFTER_DAYS` ago may send to
+`TEAM_RESERVED_DAILY` addresses a day whatever the others have sent
+(`relay._reserved`), so one team's busy day does not hold up another's
+mail. The common figure is therefore a brake and not an end; the end is the
+provider's own daily quota. A message that would pass a limit is held for
+the coaches with the limit as its reason (`team-hourly-limit`,
+`team-daily-limit`, `server-daily-limit`, `sender-hourly-limit`), and a
+release that would pass one is refused until there is room. *Test
+messages*: one coach may send so many in an hour, and all coaches together
+so many; past that the route answers 429, with the seconds until there is
+room in `Retry-After`, and neither a refused request nor a message the
+provider would not take is counted. *The directory*: so many contacts in a
+team, addresses on one contact, event lists in a team, and contacts of an
+event list's own; and so many kilobytes in all, because it is read whole
+for every message (an edit that makes it smaller, a setting and a mark are
+written at any size). Adding past one is refused with a sentence that names
+the limit (403, and 400 for one contact with too many addresses).
+
+**Held mail that is full.** A team holds at most so many messages and so
+many megabytes, and all teams together so many megabytes, of which
+`HELD_MB_RESERVED` are each team's own whatever the others hold
+(`_held_full`). When there is no room, whoever fills it makes it
+(`policy.gives_way`). A message from somebody in the directory that nothing
+puts in doubt stays while there is another to go. Of the rest, messages
+with one origin are weighed together: the domain that answers for them
+(`sentBy`), else the directory address they give, else nobody, which is an
+origin like the others. From the origin with the most messages, the address
+with the most loses its oldest one, and so on until there is room; where it
+is the megabytes that are used up, their size counts and not their number.
+So however much one sender puts there, they replace their own, and a new
+parent's question is still where the coaches find it, with a large photo as
+well as without. It is the new message that is not kept (`MailStoreFull`)
+when it takes up more than any it would replace, or more than there is.
+Either way the message that went leaves a `dropped` row with reason
+`held-mail-full`, the reason it was to be held for (`wouldHold`) and, if it
+was held, its `quarantineId`; and the coaches are told that there is no
+room, once a day, in a notice that says which message it was
+(`relay._notify_full`; when the notice cannot be sent, the next such
+message brings another). A message is held as two files, the message and its
+record, or not at all: when the record cannot be written the message is
+removed again, and a stored message whose record is missing (the server
+stopped between the two) is cleared out with the held mail past its time,
+by the date of its file (`purge_expired_quarantine`).
+
+**The activity log's length.** Messages that did not go out (held or
+dropped) take at most so many rows of a team's log in a day, for each of
+three kinds of sender on its own (`policy.sender_standing`: somebody in the
+directory, a message that only gives such an address, a stranger), so what
+strangers send takes no row from a parent's message. The journal has a line
+for every one, and a message past the day's rows is held all the same.
+`read_mail_log` reads the newest rows from the end of the file in blocks,
+so reading costs what the rows asked for cost and not what the log has
+grown to.
+
+**From rewrite.** Yahoo, AOL and Apple publish DMARC `p=reject`, so a
+relayed message must not keep the author's From. Like Google Groups we send
 `From: "Name via Parents CUDO" <parents-cudo@team.breakside.pro>` with
-Reply-To per list policy (author, list, or the coaches list), a subject tag,
-`List-Id`/`List-Post`/`Precedence: list`, and the original From preserved in
-`X-Original-From`, plus RFC 2369 `List-Unsubscribe` / `List-Help` /
-`List-Owner` pointing at the coaches list, since coaches manage membership.
-When the author is not among the list's recipients (a parent writing to
-the coaches, a coach writing to another player's alias), Reply-To names the
-author as well as the list, so a reply reaches them. Message-ID,
-References, attachments and HTML pass through untouched so threads stay
-intact. The SESv2 send passes no `FromEmailAddress`: when that parameter is
-set, SES applies it over the raw message's From header and the display name
-is lost (every inbox showed the bare list address from 2.1.0 to 2.1.7).
-Recipients are envelope-only: nobody sees anyone else's address. Mail to a player's alias goes out as separate copies
-per group: the guardians' copy carries `[Parent copy]` after the list tag
-and the coaches' copy `[Coach copy]`; both markers are stripped from every
-inbound subject so a reply does not hand the player a message labelled as
-somebody else's copy. When one message is addressed to several player
-aliases of the same team, the aliases are relayed together
-(`relay._relay_player_group`) and every address receives one copy however
-many aliases it is behind: the coaches, or a parent of two of the players,
-get a single mail whose From names all the players it covers ("Dave via
-Alice Smith, Bob Jones (CUDO)") and whose Reply-To lists all their aliases,
-so a reply still reaches every family and is grouped again on the way back.
-That grouping needs the aliases to arrive as one message, and a sender's
-mail server may deliver them as separate SMTP transactions (Gmail does), so
-SES stores one copy and sends one notification per recipient. The poller
-(`mail/inbound.py`) therefore holds Received notifications for
-`HOLD_SECONDS` (5), keyed by original Message-ID plus envelope sender, and
-relays the siblings that arrive in the window as one message with every
-recipient. Every inbound mail waits those seconds; a sibling that arrives
-later is relayed on its own, as before the grouping existed.
-The activity log keeps one row per alias; `copies` counts who that alias
-reached and `sharedWith` names the other aliases of the same send. A
+Reply-To per list policy (author, list, or the coaches list), a subject
+tag, `List-Id`/`List-Post`/`Precedence: list`, and the original From
+preserved in `X-Original-From`, plus RFC 2369 `List-Unsubscribe` /
+`List-Help` / `List-Owner` pointing at the coaches list, since coaches
+manage membership. When the author is not among the list's recipients (a
+parent writing to the coaches, a coach writing to another player's alias),
+Reply-To names the author as well as the list, so a reply reaches them.
+Everything else goes out as it came. The body is not read to be relayed:
+its parts, their headers and every attachment are passed on as they are,
+with line feeds for line ends. A header the message came with keeps its
+lines (`rewrite._as_it_came`), so Message-ID, References and In-Reply-To
+hold a thread together however long they are. One that may not go that way
+(letters outside ASCII written as they are, a line longer than mail allows,
+a control character) goes as one line of text, its names made encoded words
+and the line broken at its blanks; and one with a word longer than a line
+may be (998 characters) is left out, so no header keeps a message from
+going. In a Content-Type or Content-Disposition each parameter is written
+on its own (`rewrite._with_parameters`, letters outside ASCII as RFC 2231
+has them), and only the parameter that is longer than a line is left out:
+so a file keeps its name, and the parts of a message stay apart. What a
+message has once (`rewrite._ONCE`: a date, an id, a type) goes out once,
+the first where it came with two; the addresses of several To or Cc headers
+go out in one. The headers the relay sets are written in the same place and
+not by the mail library, which takes time with the square of a header's
+length to write one, breaks long ids and addresses into encoded words, and
+writes some names so that what follows them reads as something else. Every
+line of the headers that go out is a header or the continuation of one.
+Reply-To leaves out what is no address that mail could go to, whether it is
+the author's or one of the message's own Reply-To; an answer meant for the
+author alone then goes to the coaches, since without a Reply-To it would go
+to the list. The SESv2
+send passes no `FromEmailAddress`: when that parameter is set, SES applies
+it over the raw message's From header and the display name is lost (every
+inbox showed the bare list address from 2.1.0 to 2.1.7). Recipients are
+envelope-only: nobody sees anyone else's address. Mail to a player's alias
+goes out as separate copies per group: the guardians' copy carries `[Parent
+copy]` after the list tag and the coaches' copy `[Coach copy]`; both
+markers are stripped from every inbound subject so a reply does not hand
+the player a message labelled as somebody else's copy. When one message is
+addressed to several player aliases of the same team, the aliases are
+relayed together (`relay._relay_player_group`) and every address receives
+one copy however many aliases it is behind: the coaches, or a parent of two
+of the players, get a single mail whose From names all the players it
+covers ("Dave via Alice Smith, Bob Jones (CUDO)") and whose Reply-To lists
+all their aliases, so a reply still reaches every family and is grouped
+again on the way back. That grouping needs the aliases to arrive as one
+message, and a sender's mail server may deliver them as separate SMTP
+transactions (Gmail does), so SES stores one copy and sends one
+notification per recipient. The poller (`mail/inbound.py`) therefore holds
+Received notifications for `HOLD_SECONDS` (5), keyed by original Message-ID
+plus envelope sender, and relays the siblings that arrive in the window as
+one message with every recipient. Every inbound mail waits those seconds; a
+sibling that arrives later is relayed on its own, as before the grouping
+existed. The activity log keeps one row per alias; `copies` counts who that
+alias reached and `sharedWith` names the other aliases of the same send. A
 player alias plus a group list (`alice-cudo` and `parents-cudo`) is still
 two separate relays, so coaches see both copies.
+
+**What a message costs, and what cannot be read.** One thread handles all
+teams' mail, one message at a time, so what it does for a message stays in
+proportion to the message's size, whatever is in it. The mail library takes
+a header apart in time with the square of its length and holds each line of
+a body against every part it is inside of, so it is given only so much: the
+first 2,000 characters of a header (`rewrite._READ_MAX`; a subject is
+relayed to there), and, to find the text for a notice or the preview, the
+first 256 KB of the body, to 5,000 lines (`_beginning`). What is in
+pictures and attachments is passed over and does not count, so the text is
+found below a photo too; it is the first part that says anything
+(`body_text`), and of one text in several forms the plain one. Of a part
+the library gets the two headers that say how it is written, to the same
+length, and does not take them apart (`_Part`). Text is decoded as
+far as it can be: bytes that are UTF-8 after all are read as that, and what
+no encoding explains shows as U+FFFD (`addresses.whole_text`). Half a
+character left in a string would make every answer that contains it fail,
+since JSON goes out as UTF-8; what was stored with one before this rule is
+mended as it is read (`mail_storage._read_record`).
 
 **Data.** `data/mail/_slugs.json` maps slug → team for inbound routing;
 `data/mail/{teamId}/directory.json` holds the slug, per-list settings and the
@@ -1458,27 +1761,35 @@ Because the address is asked for as well as the send, a notice that names
 an address the send did not go to marks nobody (a receiving server that
 reports the address it forwarded to, for one), and neither does one that
 arrives after an erasure took the address out of the send's record, or
-after the record has aged out. A relay writes its send down as soon as the
-provider's calls for it have returned, and the poller that relays a message
-is the one loop that reads the notices, so a notice does not get ahead of
-the record of its own send. A held message that a coach releases is sent
-from a request instead, and there a notice could come first while a list
-of more than 50 addresses is still going out in later calls. A list that
-large goes out in several provider calls, and when a later call fails
-nothing of that attempt is written down, so a notice about one of the calls
-that did succeed finds no send; the queue hands the message over again, and
-that attempt, which sends to everyone once more, is recorded. And when the
-team that sent a message is erased, its records go with it, so a notice
-that arrives afterwards marks nobody in another team that keeps the same
-address. In each of these cases an address that really fails is marked by
-the next list message sent to it. A complaint is different: the next
-message does not bring it again, so a complaint that finds no send on
-record is not recorded at all. For a send that counts,
-`record_mail_bounce` stamps `bounces[address] = {at, kind, detail}` on every
-contact carrying the address, in every team, keeping only the latest event
-per address, and appends a `bounce` / `complaint` log row. A hard bounce or
-a complaint removes the address from every list until a coach clears it
-(`policy.deliverable_addresses`); a **soft bounce never blocks delivery**,
+after the record has aged out. A relay writes each provider call down as
+soon as it has returned (The same message twice, above), so a notice has
+the record of its own send to find, and when a later call of a large list
+fails, the calls that succeeded are on record all the same. When the team
+that sent a message is erased, its records go with it, so a notice that
+arrives afterwards finds no send. In each of these cases an address that
+really fails is marked by the next list message sent to it. A complaint is
+different: the next message does not bring it again, so a complaint that
+finds no send on record is not recorded at all.
+
+For a send that counts, `record_mail_bounce` stamps `bounces[address] =
+{at, kind, detail}` on every contact **of the team whose send it was** that
+has the address (the directory's contacts and its event lists' own), and
+appends a `bounce` / `complaint` row to that team's log. No other team is
+touched: the notice is about one team's message, and a team's coaches are
+shown what their own mail met. One mark is kept per address, and a standing
+mark gives way only to one that weighs as much or more (soft, hard,
+complaint, in that order; `_BOUNCE_WEIGHT`), so a passing failure that
+follows a permanent one or a complaint changes nothing but the log. A hard
+bounce or a complaint takes the address off every list of the team until a
+coach clears it, whichever entry the address stands on
+(`policy.team_blocked`: the mark is kept on a stored contact, and the same
+address may also stand on a second contact, or be a coach's, who is taken
+from the memberships and has no stored contact); the lists screen and the
+address lookup go by the same set, and the notice of a held message leaves
+such an address out as well. The screen shows the mark on every stored
+entry that has the address (`policy.with_marks`), and clearing it on one of
+them clears it on all (`_clear_marks`). A coach whose address is on no
+stored contact is still never marked. A **soft bounce never blocks delivery**,
 so the admin screen shows it in amber, dated, and only for 30 days, while a
 blocking one stays red until cleared. Each relayed log row records every
 SES message id its sends produced (`providerIds`; `providerId` is the
@@ -1493,7 +1804,8 @@ row (`transport.send_batches`; before 2.23.0 only the first was kept, so a
 bounce from a later batch stayed unlinked).
 
 **Delivery tracking.** The question "did this parent get that message" has
-a per-address answer. Every relay records who each provider call went to
+a per-address answer. Every relay records who each provider call went to,
+as soon as the call returns and with the key of the message relayed
 (`record_mail_sends`), and the poller records what SES reports for each
 recipient afterwards: `Delivery` (the receiving server accepted it, with
 the time it took), `DeliveryDelay` (the server said try later and SES is
@@ -1546,13 +1858,47 @@ and a queue URL is set. The AWS side is provisioned by
 `scripts/setup-mail-aws.sh` (idempotent; prints the DNS records and env
 lines); the identifiers it generates live in the private ops repo.
 
+The rules above have these settings, each `BREAKSIDE_MAIL_` and the name
+(0 turns a limit off, and gives no share where the number is a team's own
+share; a value that is no whole number, or none of the words a setting
+takes, stops the server from starting, like that of any other limit):
+
+| Setting | Default | What it is |
+|---|---|---|
+| `UNVERIFIED_SENDERS` | `hold` | `hold` or `relay`: a known sender's message that nothing ties to its From address |
+| `UNVERIFIED_IN_A_ROW` | 3 | messages like that, one after the other, that went out before the next one is relayed without being held; with 0 each one is held |
+| `RELEASE_FAILED_CHECKS` | `allow` | `allow` or `refuse`: whether a coach can deliver a message held because the checks speak against it |
+| `TEAM_HOURLY_RECIPIENTS` | 1500 | addresses a team's lists send to in an hour |
+| `TEAM_DAILY_RECIPIENTS` | 5000 | the same in a day |
+| `SERVER_DAILY_RECIPIENTS` | 20000 | addresses all teams' lists send to in a day; keep it under the provider's own daily quota |
+| `TEAM_RESERVED_DAILY` | 1000 | addresses a team may send to in a day whatever all teams together have sent |
+| `TEAM_RESERVED_AFTER_DAYS` | 7 | days from setting its lists up until a team has that share |
+| `SENDER_HOURLY_MESSAGES` | 30 | messages relayed for one sender in an hour |
+| `TEST_PER_USER_HOURLY` | 5 | test messages one coach may send in an hour |
+| `TEST_SERVER_HOURLY` | 30 | test messages all coaches may send in an hour |
+| `MAX_CONTACTS` | 300 | contacts in a team's directory |
+| `MAX_ADDRESSES_PER_CONTACT` | 5 | addresses on one contact |
+| `MAX_EVENTS` | 30 | event lists in a team |
+| `MAX_EVENT_CONTACTS` | 100 | an event list's own contacts |
+| `MAX_DIRECTORY_KB` | 4096 | kilobytes a team's whole directory may take up |
+| `MAX_HELD_MESSAGES` | 500 | held messages in a team |
+| `MAX_HELD_MB` | 100 | megabytes of held mail in a team |
+| `MAX_HELD_MB_SERVER` | 2000 | megabytes of held mail in all teams; size it to the data disk |
+| `HELD_MB_RESERVED` | 5 | megabytes a team may hold whatever the other teams hold |
+| `MAX_UNSENT_ROWS_DAILY` | 500 | rows that messages held or dropped add to a team's activity log in a day, for each kind of sender |
+
 **Local testing.** Run a dev backend with `BREAKSIDE_MAIL_TRANSPORT=file`:
 every send lands as `.eml` + `.json` envelope in the outbox dir, and
 `POST /api/mail/dev/inbound` (body: a raw RFC 822 message; optional
 `?to=addr,addr` envelope) processes a message exactly like a queue delivery.
-That endpoint 404s whenever auth is required and debug is off, i.e. in
-production. `test_mail_rules.py` covers the pure rules; `test_mail.py` runs
-the relay, API, poller (fake SQS/S3) and erasure hooks end to end.
+That endpoint and `POST /api/mail/dev/event` answer 404 whenever sign-in is
+required, whatever else is set, so they exist on a dev backend and on no
+other server. `test_mail_rules.py` covers the pure rules; `test_mail.py` runs
+the relay, API, poller (fake SQS/S3) and erasure hooks end to end;
+`test_mail_guards.py` covers Names, the sender check, senders never
+verified, odd headers, text that cannot be decoded, what a message costs,
+delivering a held message, repeats, the limits, held mail that is full, the
+notices, and whose contacts a failure marks.
 
 ### Server File Structure
 
@@ -1736,10 +2082,10 @@ below).
 - `PATCH /api/teams/{team_id}/mail/lists/{kind}` - Per-list `enabled`, `postPolicy`, `subjectTag`, `replyTo`
 - `POST/PATCH/DELETE /api/teams/{team_id}/mail/contacts[/{id}]` - Directory contacts (guardian / player / manager / other)
 - `POST /api/teams/{team_id}/mail/aliases/sync` - Give roster players without an address one
-- `GET /api/teams/{team_id}/mail/quarantine[/{id}]`, `POST …/{id}/release`, `DELETE …/{id}` - Held mail
+- `GET /api/teams/{team_id}/mail/quarantine[/{id}]`, `POST …/{id}/release`, `DELETE …/{id}` - Held mail; a release that cannot be made as things stand answers 409 with the reason in `detail`, and the message stays held
 - `GET /api/teams/{team_id}/mail/log?limit=` - Activity log; each tracked send carries its delivery counts
 - `GET /api/teams/{team_id}/mail/log/{log_id}/delivery` - One message, recipient by recipient: delivered (and how long it took), delayed, bounced, or no report yet
-- `POST /api/teams/{team_id}/mail/test` - Email the requesting coach from the team address
+- `POST /api/teams/{team_id}/mail/test` - Email the requesting coach from the team address (429 past the hourly limit)
 - `POST /api/mail/dev/inbound` - Dev backends only: process a raw message as if received
 - `POST /api/mail/dev/event` - Dev backends only: process a provider delivery / delay / bounce event
 
@@ -2390,7 +2736,7 @@ The limits are settings in `config.py`, each read from the environment (`BREAKSI
 | `MAX_EVENT_PHASES`, `MAX_PHASE_CHARS` | 50, 40 | An event's phases, and the length of one |
 | `MAX_GAME_PLAYER_IDS` | 500 | The player IDs of one game that go into the index (as many as a roster may hold) |
 
-Where the rules run: a game at `POST /api/games/{id}/sync`; a team, player or event at its create and update routes. The game check runs after the caller is known to be allowed to write, and before anything reads the body. The routes that change one part of a stored game give that part the same form: `PATCH .../phase` the label, `PATCH .../scrimmage` the squad names, the nesting limit and `settle`, `PATCH .../end` a time that reads as one. A version restore asks only whether the version has the shape of a game (rule 1 and the nesting limit) and writes it back as it is, repairs not made, because a restore is meant to be exact.
+Where the rules run: a game at `POST /api/games/{id}/sync`; a team, player or event at its create and update routes. The game check runs after the caller is known to be allowed to write, and before anything reads the body. The routes that change one part of a stored game give that part the same form: `PATCH .../phase` the label, `PATCH .../scrimmage` the squad names, the nesting limit and `settle`, `PATCH .../end` a time that reads as one. What a coach sends to the Email Lists routes gets the nesting limit and `settle` as well (`_settle` in `routers/mail.py`); its fields have rules of their own (§ Team mailing lists). A version restore asks only whether the version has the shape of a game (rule 1 and the nesting limit) and writes it back as it is, repairs not made, because a restore is meant to be exact.
 
 A setting given a value that is not a whole number in its range stops the server from starting, with a message that names the setting and not the value: a mistyped limit should not quietly become some other limit.
 
@@ -2440,7 +2786,7 @@ Anyone can sign up, so what one account can make the server store or do has an u
 | `IMAGE_FETCHES_PER_USER_PER_MINUTE`, `..._PER_DAY` | 20, 200 | Pictures fetched for a team icon | 10, 60 |
 | `KEEP_FREE_DISK_BYTES` | 500 MiB | Free space that versions of games leave on the disk (below) | |
 
-Each is one setting in `config.py`, read from the environment (`BREAKSIDE_` and the name); `0` switches that one limit off. A roster has its own (`MAX_ROSTER_ENTRIES` in `routers/teams.py`), and so has the list of games of an event (`MAX_EVENT_GAMES`). How many records there may be says little unless one has a size: a player and an event have one of their own (`MAX_PLAYER_BYTES`, `MAX_EVENT_BYTES`), and a game and a team are bounded by the size of a request, which the reverse proxy in front of the server has to limit. 1 MB is ample: a game of 60 long points with every position recorded is under 400 KB.
+Each is one setting in `config.py`, read from the environment (`BREAKSIDE_` and the name); `0` switches that one limit off. Team mail has limits of its own, answered in the same two ways (§ Team mailing lists, "Limits"). A roster has its own (`MAX_ROSTER_ENTRIES` in `routers/teams.py`), and so has the list of games of an event (`MAX_EVENT_GAMES`). How many records there may be says little unless one has a size: a player and an event have one of their own (`MAX_PLAYER_BYTES`, `MAX_EVENT_BYTES`), and a game and a team are bounded by the size of a request, which the reverse proxy in front of the server has to limit. 1 MB is ample: a game of 60 long points with every position recorded is under 400 KB.
 
 **The numbers are far above what coaching does, and that is the rule for changing them.** What the sync queue does with a refusal costs a coach either way (§ Offline Support). A change that a count refuses (`403`) is sent again, five times, and then set aside, so the server never gets it. One that an allowance refuses (`429`) keeps its place and waits, and every change behind it waits too, if need be until midnight UTC; copies of the app from before 2.34.2 set that one aside as well. So on a route the queue writes to (a game, a team, a player, an event) no limit may be one that coaching can reach: those limits are a brake on a client that has run away, and nothing else. The last column is what each was sized from: not what most accounts do, but the most that one could come to.
 
