@@ -1499,6 +1499,7 @@ breakside_server/
 ├── json_response.py     # The API's JSON answer, written even when a stored document holds a value JSON cannot carry
 ├── image_errand.py      # The process each team-icon errand runs in (§ Team icon fetch)
 ├── image_fetch.py       # The errand itself: fetch a picture, make an icon (§ Team icon fetch)
+├── quotas.py            # Counts and daily allowances (§ How much an account or a team may make or use)
 ├── requirements.txt     # Python dependencies
 │
 ├── routers/             # API endpoints, one APIRouter per group
@@ -2326,6 +2327,42 @@ A browser cannot read a picture from another site, so for a team icon the server
 - **What it says.** An inline PNG or one of a few fixed sentences (the constants at the top of `image_fetch.py`), which the server checks before it passes them on and the coach sees as they are. Nothing the far side sent, and nothing of the address, goes into an answer or into the log; the log gets the kind of fault.
 
 The request names the app (`User-Agent` with `APP_ORIGIN`); some sites refuse a program that does not say who it is. Tests: `test_image_fetch.py` (what it fetches and decodes, with a stand-in for the network) and `test_image_errand.py` (the real program against a small server on the same machine).
+
+### How much an account or a team may make or use
+
+Anyone can sign up, so what one account can make the server store or do has an upper end (`breakside_server/quotas.py`). There are two kinds of limit, answered differently on purpose:
+
+- **A count** is how many of something may exist at once. Waiting does not help, so the answer is `403` with a sentence that names the limit ("This team has as many events as a team can have; delete one it no longer needs (the limit is 200)").
+- **An allowance** is how much in a UTC day, or in a minute of the clock. Waiting does help, so the answer is `429` with `Retry-After` in whole seconds, the time until that day or minute is over. `Retry-After` is among the headers a page may read (`expose_headers` in `main.py`).
+
+| Setting | Default | What it limits | Kind |
+|---|---|---|---|
+| `MAX_TEAMS_PER_USER` | 50 | Teams one account coaches, asked when it creates one | count |
+| `NEW_TEAMS_PER_USER_PER_DAY` | 20 | Teams one account creates in a day | allowance |
+| `MAX_GAMES_PER_TEAM` | 5,000 | Games of one team, scrimmages included | count |
+| `NEW_GAMES_PER_TEAM_PER_DAY` | 100 | Games one team starts in a day | allowance |
+| `GAME_BYTES_PER_USER_PER_DAY` | 2 GiB | Bytes of game versions one account stores in a day | allowance |
+| `MAX_EVENTS_PER_TEAM` | 200 | Events of one team | count |
+| `NEW_PLAYERS_PER_USER_PER_DAY` | 2,000 | Player records one account creates in a day | allowance |
+| `MAX_SHARE_LINKS_PER_TARGET` | 20 | Share links of one game, or of one event, that work at the same time | count |
+| `NEW_SHARE_LINKS_PER_USER_PER_DAY` | 200 | Share links one account creates in a day, revoked or not | allowance |
+| `MAX_OPEN_INVITES_PER_TEAM` | 200 | Invites of one team that can still be used | count |
+| `NEW_INVITES_PER_USER_PER_DAY` | 200 | Invites one account creates in a day, revoked or not | allowance |
+| `IMAGE_FETCHES_PER_USER_PER_MINUTE`, `..._PER_DAY` | 10, 60 | Pictures one account has fetched for a team icon | allowance |
+
+Each is one setting in `config.py`, read from the environment (`BREAKSIDE_` and the name); `0` switches that one limit off. A roster already has its own (`MAX_ROSTER_ENTRIES` in `routers/teams.py`), and so has the list of games of an event (`MAX_EVENT_GAMES`).
+
+**The numbers are far above what coaching does, and that is the rule for changing them.** The sync queue sends a refused write again, five times, and then sets it aside (§ Offline Support). A limit a coach could meet on a route the queue writes to (a game, a team, a player, an event) would therefore cost that coach their work. So those limits are a brake on a runaway or hostile client and nothing else: a team's busiest day is a few tens of megabytes of game versions and a dozen games.
+
+**Only something new is counted.** Writing a team, player or game that exists goes through at any count. A game is new when the server holds no copy of it; that is asked at the write itself, with the lock held (`save_game_version`'s `guard`), after the caller has been found allowed to record for the team, so that a request without the right uses up nothing. Where a rule has both a count and an allowance, the count is asked first, for the same reason. A refusal stores nothing.
+
+**Game versions are counted by what was stored.** Every sync and every restore stores a version of the whole game; its size is added to the writer's day after the write, and asked before the next one. So the write that passes the limit is still stored, and the one after it is refused. Changes that rewrite a game in place (its phase, a squad, its end) store no version and are not counted.
+
+**Kept in memory.** There is one server process; a restart starts every allowance again. The counts are made from what is stored, each time. Nothing is counted on a server that runs with authentication off (a development or test server), where every request comes from the same stand-in user.
+
+The server itself does not limit how fast requests arrive; that belongs to the reverse proxy in front of it.
+
+Tests: `test_quotas.py` (the two kinds of limit), `test_quota_routes.py` (each rule where it is asked).
 
 ### Offline Support
 
