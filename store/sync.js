@@ -227,6 +227,9 @@ const lastStoredAt = new Map();
 // Players taken off a team on this device, as `{teamId}:{playerId}`
 // (notePlayerTakenOff).
 const takenOffHere = new Set();
+// Players and teams erased on this device, by id. The server gives nobody an
+// erased id again, so an answer that lists one is from before.
+const erasedHere = new Set();
 
 // The queue sends nothing before this moment, on the performance.now() clock.
 // Set when a server asks for a wait (holdSyncQueueAsAsked); 0, or in the
@@ -1104,6 +1107,7 @@ function clearLocalOnlyFlag(type, id) {
  *            localPlayers: number, deadLetter: number}}
  */
 function purgeErasedPlayerFromSync(playerId, playerNames) {
+    erasedHere.add(playerId);
     const result = purgePlayerFromQueue(syncQueue, playerId, playerNames);
     syncQueue = result.queue;
     saveSyncQueue();
@@ -1134,6 +1138,7 @@ function purgeErasedPlayerFromSync(playerId, playerNames) {
  * @returns {{dropped: number, localTeams: number, localGames: number, deadLetter: number}}
  */
 function purgeErasedTeamFromSync(teamId, gameIds = []) {
+    erasedHere.add(teamId);
     // Anything this device queued for the team's games counts too, even if the
     // caller could not name it — the payloads carry teamId.
     const known = new Set(gameIds || []);
@@ -2355,7 +2360,7 @@ async function syncUserTeams() {
         let playersCount = 0;
         
         for (const { team: serverTeam, role } of serverTeams) {
-            if (!serverTeam || !serverTeam.id) continue;
+            if (!serverTeam || !serverTeam.id || erasedHere.has(serverTeam.id)) continue;
             
             // Check if we have this team locally (by ID)
             const localTeamIndex = teams.findIndex(t => t.id === serverTeam.id);
@@ -2482,6 +2487,8 @@ async function syncUserTeams() {
 
                             // Merge players - add new ones, update existing ones
                             for (const serverPlayer of serverPlayers) {
+                                if (erasedHere.has(serverPlayer.id)) continue;
+
                                 let existingIndex = localTeam.teamRoster.findIndex(p => p.id === serverPlayer.id);
 
                                 if (existingIndex === -1) {
@@ -2922,6 +2929,7 @@ function clearSyncData() {
     localGames = newIdTable();
     lastStoredAt.clear();
     takenOffHere.clear();
+    erasedHere.clear();
     
     // Clear from localStorage. The dead-letter list is part of this: each
     // quarantined entry is a full team/player/game payload — precisely the

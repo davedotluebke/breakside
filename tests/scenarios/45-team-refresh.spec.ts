@@ -15,7 +15,7 @@
  */
 import { test, expect, Page } from '@playwright/test';
 import { TEST_PARAMS, BACKEND_URL } from '../helpers/constants';
-import { createTeam, openEditRoster, addPlayer } from '../helpers/app';
+import { createTeam, openEditRoster, addPlayer, backToStartGame } from '../helpers/app';
 import { coachHeaders } from '../helpers/controllerApi';
 
 const COACH = 'team-refresh-coach';
@@ -77,12 +77,35 @@ async function teamWithAlice(page: Page) {
   return teamId;
 }
 
+/** From the roster screen to the list of teams. */
+async function backToTeams(page: Page) {
+  await backToStartGame(page);
+  await page.click('#backFromStartGameBtn');
+  await expect(page.locator('#selectTeamScreen')).toBeVisible({ timeout: 10_000 });
+}
+
 /** Take a player off the team, as a coach does it. */
 async function takeOff(page: Page, name: string) {
   page.once('dialog', dialog => dialog.accept());
   await page.locator('#rosterList').getByText(name).click();
   await page.click('#editPlayerDeleteBtn');
   await expect(page.locator('#rosterList').getByText(name)).toHaveCount(0);
+}
+
+/** Erase a player for good, as a coach does it. */
+async function erasePlayer(page: Page, name: string) {
+  await page.locator('#rosterList').getByText(name).click();
+  await page.click('#editPlayerEraseBtn');
+  await confirmErase(page);
+  await expect(page.locator('#rosterList').getByText(name)).toHaveCount(0);
+}
+
+/** Go through the erase dialog, once it has counted what there is. */
+async function confirmErase(page: Page) {
+  await page.fill('#eraseTypeInput', 'ERASE');
+  await page.click('#eraseConfirmBtn');
+  await expect(page.locator('#eraseCancelBtn')).toHaveText('Done');
+  await page.click('#eraseCancelBtn');
 }
 
 const refresh = (page: Page) => page.evaluate(() => (window as any).syncUserTeams());
@@ -187,21 +210,40 @@ test.describe('a refresh of the teams', () => {
     expect(await storedNames(page, teamId)).toEqual(['Alice', 'Charlie', 'Dana']);
   });
 
-  test('does not put back a player from an answer from before the removal', async ({ page }) => {
+  for (const [gone, leave] of [['taken off', takeOff], ['erased', erasePlayer]] as const) {
+    test(`does not put back a player from an answer from before they were ${gone}`, async ({ page }) => {
+      const teamId = await teamWithAlice(page);
+      await addPlayer(page, 'Bob', '11', 'MMP');
+      await everythingStored(page);
+      // This team's list, not that of another team this coach has.
+      const answers = await holdAnswers(page, new RegExp(`/api/teams/${teamId}/players$`));
+
+      const refreshed = refresh(page);
+      await answers.answered;
+      await leave(page, 'Bob');
+      await everythingStored(page);
+      answers.release();
+
+      expect((await refreshed).success).toBe(true);
+      expect(await rosterHere(page, teamId)).toEqual(['Alice 7']);
+    });
+  }
+
+  test('does not bring back a team from an answer from before it was erased', async ({ page }) => {
     const teamId = await teamWithAlice(page);
-    await addPlayer(page, 'Bob', '11', 'MMP');
-    await everythingStored(page);
-    // This team's list, not that of another team this coach has.
-    const answers = await holdAnswers(page, new RegExp(`/api/teams/${teamId}/players$`));
+    const { name } = await storedTeam(page, teamId);
+    await backToTeams(page);
+    const answers = await holdAnswers(page, TEAMS_LIST);
 
     const refreshed = refresh(page);
     await answers.answered;
-    await takeOff(page, 'Bob');
-    await everythingStored(page);
+    await page.locator('.team-header', { hasText: name }).getByTitle('Erase team permanently').click();
+    await confirmErase(page);
     answers.release();
 
     expect((await refreshed).success).toBe(true);
-    expect(await rosterHere(page, teamId)).toEqual(['Alice 7']);
+    const onDevice = await page.evaluate(() => localStorage.getItem('teamsData') || '');
+    expect(onDevice).not.toContain(teamId);
   });
 
   test('still takes over what another coach changed', async ({ page }) => {
