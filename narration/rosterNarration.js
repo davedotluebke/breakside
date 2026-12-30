@@ -25,6 +25,7 @@
 import { narrationRealtimeSession } from './realtimeSession.js';
 import { narrationEngine } from './narrationEngine.js';
 import { narrationEventBus } from './eventBus.js';
+import { readRefusal, REFUSAL_TOAST_MS } from './refusalWords.js';
 import { advancedSettings } from '../settings/advancedSettings.js';
 import { authFetch, API_BASE_URL } from '../store/sync.js';
 import { showControllerToast, dismissToast } from '../game/controllerState.js';
@@ -103,9 +104,10 @@ function createRosterNarration(spec) {
     // onDismiss, so a manual close/swipe doesn't leave a detached node.
     let confirmToast = null;
 
-    function toast(message, type = 'info') {
+    /** Without a duration the toast stays for the toast system's default. */
+    function toast(message, type = 'info', duration) {
         if (typeof showControllerToast === 'function') {
-            showControllerToast(message, type);
+            showControllerToast(message, type, duration);
         } else {
             console.warn(`[${spec.name}] (no toast) ${type}: ${message}`);
         }
@@ -338,10 +340,19 @@ function createRosterNarration(spec) {
                 body: JSON.stringify(payload)
             });
             if (!resp.ok) {
-                const hint = resp.status === 503 ? 'not configured on the server'
-                    : resp.status === 404 ? 'server needs an update'
-                    : `${resp.status}`;
-                toast(`${spec.label} processing failed (${hint}) — ${spec.unchanged} unchanged`, 'error');
+                const { status, sentence } = await readRefusal(resp);
+                // Two statuses are taken as news of the server itself, no
+                // model key (503) and no such route (404), and are told in
+                // the layer's own words whatever the body says.
+                const setup = status === 503 ? 'not configured on the server'
+                    : status === 404 ? 'server needs an update'
+                    : null;
+                if (sentence && !setup) {
+                    toast(`${spec.label} processing failed — ${spec.unchanged} unchanged. ${sentence}`,
+                        'error', REFUSAL_TOAST_MS);
+                } else {
+                    toast(`${spec.label} processing failed (${setup || status}) — ${spec.unchanged} unchanged`, 'error');
+                }
                 return;
             }
             data = await resp.json();

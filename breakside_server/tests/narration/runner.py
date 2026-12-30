@@ -23,7 +23,7 @@ Environment:
   ANTHROPIC_API_KEY   required — for the slow pass to actually emit events
 
 Cost note: each scenario hits the Realtime API for the duration of the
-audio (≈ $0.06/min) plus one Claude Sonnet call (≈ $0.01-0.03). A typical
+audio (≈ $0.06/min) plus one Claude Haiku call (≈ $0.003-0.01). A typical
 small scenario is well under $0.10.
 """
 from __future__ import annotations

@@ -553,6 +553,10 @@ class TestWhatElseTheEmailListsKeep:
     def test_the_subject_kept_with_a_bounce(self, client, world):
         from storage import mail_storage
         log_line("Alice Example is out sick again", providerId="send-0009")
+        # A notice counts only for a send on record as having gone to the address.
+        mail_storage.record_mail_sends(
+            TEAM, [{"id": "send-0009", "recipients": ["morgan@example.test"]}],
+            lists=["parents-teamc"])
         assert mail_storage.record_mail_bounce(
             "morgan@example.test", "hard", "mailbox full", provider_id="send-0009") == 1
         erase(client)

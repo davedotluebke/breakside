@@ -281,7 +281,7 @@ class TestModelSelection:
     def test_default_model(self, monkeypatch):
         monkeypatch.delenv("NARRATION_LINEUP_MODEL", raising=False)
         monkeypatch.delenv("NARRATION_SLOW_MODEL", raising=False)
-        assert _lineup_model() == "claude-sonnet-4-5-20250929"
+        assert _lineup_model() == "claude-haiku-4-5"
 
 
 # =============================================================================
@@ -767,7 +767,9 @@ class TestLineupEndpoint:
         data = resp.json()
         assert resp.status_code == 200
         assert data["players"] == []
-        assert "overloaded" in data["error"]
+        # A fixed sentence: what the provider said stays in the server's log.
+        assert data["error"] == narration_lineup.MODEL_FAILED
+        assert "overloaded" not in resp.text
 
     def test_non_string_entries_are_shaped(self, client, monkeypatch):
         monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
@@ -1028,7 +1030,7 @@ _EVAL_SCENARIOS = [
          fills=[("FMP", 2)], auto=["ANY"]),
 ]
 
-_EVAL_MODELS = ["claude-haiku-4-5", "claude-sonnet-4-5-20250929"]
+_EVAL_MODELS = ["claude-haiku-4-5"]
 
 
 def _grade_s1(matched):
@@ -1069,7 +1071,8 @@ def _frontend_match(returned, roster):
 def test_live_lineup_eval_matrix(sc, model, monkeypatch):
     """The shipping gate for lineup prompt/contract changes. Run with:
     NARRATION_LIVE_TESTS=1 pytest test_narration_lineup.py -k live -v
-    (70 calls, ~3min, ~$0.20). One retry absorbs transient API timeouts."""
+    (35 calls for each model in _EVAL_MODELS, about a minute and a half, a few
+    cents). One retry absorbs transient API timeouts."""
     import asyncio
     from narration_lineup import _call_claude_lineup, _derive_players
 

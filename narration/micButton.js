@@ -46,6 +46,7 @@ import { advancedSettings } from '../settings/advancedSettings.js';
 import { narrationEngine } from './narrationEngine.js';
 import { lineupNarration } from './lineupNarration.js';
 import { squadNarration } from './squadNarration.js';
+import { REFUSAL_TOAST_MS } from './refusalWords.js';
 
 const narrationMicButton = (function() {
     const BTN_ID = 'narrationMicBtn';
@@ -526,7 +527,11 @@ const narrationMicButton = (function() {
                 if (typeof showControllerToast === 'function') {
                     // Not always a mic problem — the realtime socket can die
                     // during setup too (G5). Keep the message cause-neutral.
-                    showControllerToast(target.failedToStart(err.message || err), 'error');
+                    // A session the server refused has the server's sentence
+                    // for its message (realtimeSession.js, err.refusal); that
+                    // toast stays long enough to read it.
+                    const stayMs = err.refusal?.sentence ? REFUSAL_TOAST_MS : undefined;
+                    showControllerToast(target.failedToStart(err.message || err), 'error', stayMs);
                 }
             });
     }

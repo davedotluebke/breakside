@@ -565,6 +565,63 @@ test.describe('the site under its content security policy, enforced', () => {
     expect(refused).toEqual([]);
   });
 
+  test('the page for an address with no file loads with nothing refused, and asks no other site for anything', async ({ page, refused }) => {
+    // 404.html, which a host can name as its error document (ARCHITECTURE.md
+    // § Content security policy, "One address"). Nothing is stubbed here: a
+    // request to another site would be a real one, and the page makes none.
+    const asked: string[] = [];
+    page.on('request', request => asked.push(request.url()));
+
+    await page.goto('/404.html');
+    await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Open Breakside' })).toHaveAttribute('href', '/');
+    // Styled by the site's own stylesheets: the card has its border.
+    await expect(page.locator('.confirm-card')).toHaveCSS('border-top-style', 'solid');
+
+    const here = new URL(page.url()).origin;
+    expect(asked.length).toBeGreaterThan(2);
+    expect(asked.filter(url => new URL(url).origin !== here)).toEqual([]);
+    expect(refused).toEqual([]);
+  });
+
+  test('answered at an address several folders deep, that page still finds its styles, its picture and its way back', async ({ page, refused }) => {
+    // What an origin does that names 404.html as its error document: the
+    // page comes at whatever path was asked for, with status 404 and without
+    // the site's response headers. The server of this file answers an
+    // unknown path with the app's page, so for one path the answer is given
+    // here.
+    const DEEP = '/no/such/page/here';
+    await page.route(url => url.pathname === DEEP, route => route.fulfill({
+      status: 404,
+      contentType: 'text/html; charset=utf-8',
+      body: fs.readFileSync(path.join(REPO_ROOT, '404.html')),
+    }));
+    const asked: string[] = [];
+    page.on('request', request => asked.push(request.url()));
+
+    const answer = await page.goto(DEEP);
+    expect(answer?.status()).toBe(404);
+    expect(answer?.headers()['content-security-policy']).toBeUndefined();
+    await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible();
+    expect(new URL(page.url()).pathname).toBe(DEEP);
+
+    // Every file is named from the top of the site, so each is found from here.
+    await expect(page.locator('.confirm-card')).toHaveCSS('border-top-style', 'solid');
+    await expect.poll(() => page.locator('.nav-logo-img').evaluate(
+      (img: HTMLImageElement) => img.complete && img.naturalWidth > 0,
+    )).toBe(true);
+    const here = new URL(page.url()).origin;
+    await expect(page.getByRole('link', { name: 'Open Breakside' })).toHaveJSProperty('href', `${here}/`);
+    await expect(page.getByRole('link', { name: 'Breakside', exact: true })).toHaveJSProperty('href', `${here}/`);
+
+    // Nothing was asked for under the path the page was shown at, and nothing of another site.
+    const paths = asked.map(url => new URL(url).pathname);
+    expect(paths.filter(pathname => pathname !== DEEP && pathname.startsWith('/no/'))).toEqual([]);
+    expect(paths).toEqual(expect.arrayContaining(['/landing/landing.css', '/landing/confirm.css', '/images/logo.wordmark.png']));
+    expect(asked.filter(url => new URL(url).origin !== here)).toEqual([]);
+    expect(refused).toEqual([]);
+  });
+
   test('short links still land where they should', async ({ page, site, refused }) => {
     await stubFonts(page);
     await stubAuthService(page);

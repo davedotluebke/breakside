@@ -510,9 +510,23 @@ nothing of it is evaluated on a page opened anywhere else; such a page is
 sent to `/`, which is a file and comes with the policy. The landing, join,
 docs and privacy pages are files too. The scenario spec serves unknown paths
 the way such an origin does and has a test for each half of the guard. A
-deployment can also see to it at the origin (an error page with no script in
-it, or the policy carried by a response-headers policy, which CloudFront adds
-to error answers as well); the app assumes neither.
+deployment can also see to it at the origin, in one of two ways; the app
+assumes neither. One is to carry the policy in a response-headers policy,
+which CloudFront adds to error answers as well. The other is to name
+`404.html` as the origin's error document in place of `index.html`. That page
+runs no script, loads nothing from another site (so it uses the device's own
+fonts) and names every file from the top of the site, because it is shown at
+whatever path was asked for; `tests/unit/notFoundPage.test.mjs` holds the
+page, and the stylesheets it links, to that, and the scenario spec shows the
+page answered at a path several folders deep. On such an origin a short link
+depends on the edge redirect (`scripts/cloudfront-short-links-function.js`),
+since the fallback that would have brought it to `/boot.js` is gone, and an
+old address under `/app/` shows the page and no longer the app: naming the
+page takes back what 2.34.0 gave those addresses. One case keeps the old
+behaviour. In a browser that has the app's service worker, a navigation the
+network does not answer in time is answered from the worker's store with the
+app's page, at any path, and `/boot.js` then sends a short link or an `/app/`
+address on as before.
 
 **What it allows.**
 
@@ -1259,8 +1273,10 @@ drop a forward instead (nobody reviews a quarantine for `help@`), the
 `Precedence: bulk` loop check is skipped for forwards (DMARC aggregate
 reports carry it), and the loop guard asks the resolver whether the From
 is a *list* address, so a coach writing to a list from the support
-identity is not a loop. A forward has no team: its only record is the
-journal line, and a bounce of its recipient never suppresses the next one.
+identity is not a loop. A forward has no team and is sent without a record:
+its only trace is the journal line, and a bounce of its recipient, or a
+complaint from them, marks no contact and never suppresses the next one
+(Bounces, below).
 
 **In-app feedback** (`POST /api/feedback`, `mail/feedback.py`, the app
 menu's Give Feedback dialog in `ui/feedbackDialog.js`) delivers to the same
@@ -1269,7 +1285,8 @@ menu's Give Feedback dialog in `ui/feedbackDialog.js`) delivers to the same
 address, Reply-To the signed-in user, and our loop marker. The body is the
 user's text, then their name, email and user ID, then the diagnostics the
 client attached (version, device, team and game IDs, sync state; the dialog
-shows the user the exact list). Nothing is stored. Limits are in memory:
+shows the user the exact list). Nothing is stored, the send included, so a
+bounce of the message marks no contact. Limits are in memory:
 5 per account per hour and 60 server-wide, a failed send gives its slot
 back. Refusals map to 400 / 429 / 503 (no `help=` forward) / 502 (provider),
 and on any of them the dialog keeps the draft and offers a `mailto:` link
@@ -1313,7 +1330,8 @@ app long-polls that queue from a background task started in the lifespan
 which applies policy (`mail/policy.py`), rewrites headers
 (`mail/rewrite.py`) and sends through SES (`mail/transport.py`). Bounce and
 complaint notifications from the SES identity land on the same queue and
-are recorded on the contact; SES's own feedback *emails* are switched off,
+are recorded on the contact when they are about a send this server has on
+record (Bounces, below); SES's own feedback *emails* are switched off,
 because a Delivery Status Notification is addressed to the message's From,
 which for relayed mail is the list address, and would come back through
 the receipt rule as a post. There is no inbound HTTP endpoint and no port
@@ -1405,7 +1423,49 @@ Directories written with the single-address shape
 are normalized on read, so no migration is needed.
 **Bounces.** SES publishes bounce and complaint events to the same queue
 the inbound poller reads (delivery and delay events arrive there too; see
-Delivery tracking below).
+Delivery tracking below). Those two are the sending identity's
+notifications, not the configuration set's (`scripts/setup-mail-aws.sh`
+steps 5 and 6), so one arrives for any mail that leaves from the identity,
+whoever sent it: this server's, and any other sender's that uses the same
+identity (a sign-in service set up to send through it, for one). A notice
+names the SES id of the send it is about, and **it counts only when this
+server has that send on record as having gone to the address it names**
+(`find_mail_send_to`; the same test a delivery event gets, on the `sent`
+lines of Delivery tracking, which are kept about three months and read
+from the files, so the answer does not depend on a restart or on how far
+the log has moved on). For any other notice `record_mail_bounce` writes
+nothing in any team, no mark and no log row, and answers `None`; the
+journal gets one line with the address masked. What that comes to for each
+kind of mail the server sends:
+
+| Mail | Send on record | A bounce of it, or a complaint about it |
+|---|---|---|
+| A list message relayed, or a held one that a coach released | yes | marks the address, as described below |
+| A team's test message (`relay.send_test_message`) | yes | marks the address the same way: it is the team's own mail, sent to the coach who asked for it, and its row shows what became of it |
+| The notice to the coaches that a message was held | no | marks nothing: it goes to the coaches' own addresses, which the lists keep as no contact, and a mark is for mail of the lists |
+| A system forward, Give Feedback | no | marks nothing: no team sent it, and it goes to the one address the forward is configured with |
+| Mail this server did not send | no | marks nothing |
+
+Because the address is asked for as well as the send, a notice that names
+an address the send did not go to marks nobody (a receiving server that
+reports the address it forwarded to, for one), and neither does one that
+arrives after an erasure took the address out of the send's record, or
+after the record has aged out. A relay writes its send down as soon as the
+provider's calls for it have returned, and the poller that relays a message
+is the one loop that reads the notices, so a notice does not get ahead of
+the record of its own send. A held message that a coach releases is sent
+from a request instead, and there a notice could come first while a list
+of more than 50 addresses is still going out in later calls. A list that
+large goes out in several provider calls, and when a later call fails
+nothing of that attempt is written down, so a notice about one of the calls
+that did succeed finds no send; the queue hands the message over again, and
+that attempt, which sends to everyone once more, is recorded. And when the
+team that sent a message is erased, its records go with it, so a notice
+that arrives afterwards marks nobody in another team that keeps the same
+address. In each of these cases an address that really fails is marked by
+the next list message sent to it. A complaint is different: the next
+message does not bring it again, so a complaint that finds no send on
+record is not recorded at all. For a send that counts,
 `record_mail_bounce` stamps `bounces[address] = {at, kind, detail}` on every
 contact carrying the address, in every team, keeping only the latest event
 per address, and appends a `bounce` / `complaint` log row. A hard bounce or
@@ -1458,7 +1518,8 @@ come from the SES configuration set (`scripts/setup-mail-aws.sh` step 6:
 `REJECT`, `DELIVERY`, `DELIVERY_DELAY`); a deployment that does not publish
 them shows "waiting for delivery reports" for fifteen minutes and then a
 muted "no delivery reports". `POST /api/mail/dev/event` feeds one event to
-a dev backend.
+a dev backend; a bounce or a complaint has to name a send that backend
+made, like any other.
 **Coaches are never stored** — they are derived from team memberships on
 every use, so the coaches list cannot go stale. `log/{YYYY-MM}.jsonl` records
 every relayed, held, dropped and bounced message; `quarantine/` holds
@@ -1684,7 +1745,11 @@ below).
 
 #### AI Narration
 - `POST /api/narration/token` - Mint an ephemeral OpenAI Realtime API session token (so the browser can open a WebSocket without seeing the real API key)
-- `POST /api/narration/finalize` - Run the slow-pass: take the accumulated transcript + roster + game context, return a list of `ADD` operations from Claude Sonnet describing the events found in the narration
+- `POST /api/narration/finalize` - Run the slow-pass: take the accumulated transcript + roster + game context, return a list of `ADD` operations from Claude describing the events found in the narration
+- `POST /api/narration/lineup` - Work out the next line from a spoken line call (§ Lineup Narration)
+- `POST /api/narration/squads` - Work out the two squads of a scrimmage from a spoken call (§ Squad Narration)
+
+All four are for a caller who may record (Coach or Stat Keeper), bound what one request may carry and count how many reach a provider: § Narration limits.
 
 ---
 
@@ -2341,6 +2406,24 @@ When online:
 6. Diverged copies: the most recent play wins, the other is backed up (below)
 ```
 
+**What an answer means to the queue.** `processSyncQueue` (`store/sync.js`) sends the queued changes one at a time, and stops at the first that is not stored. What happens to that change depends on the answer (`store/syncQueuePolicy.js`, a pure module):
+
+- **2xx**: stored. The change leaves the queue.
+- **429, 502, 503 or 504**: a request to wait, from a server that asks a client to slow down or from one that cannot answer just now. The change keeps its place and all of its tries, and the app stays online. The queue holds off for the answer's `Retry-After` (whole seconds or an HTTP date, kept between 1 and 120 seconds), or, without one it can use, for 5 seconds, doubled with each such answer in a row up to 60. A change that is stored ends the run. An answer that names a longer time than 120 seconds is asked about again every two minutes: a run of such answers, however long, sets nothing aside.
+- **401**: a request for a sign-in. By then `authFetch` has tried to renew the session and, given a new token, has sent the request once more. The queue is held off as for a request to wait, and no try is used.
+- **Any other status** (400, 403, 404, 409, 413, 422 and 500 among them) is about the change itself, and waiting would not help: one of the change's five tries (`MAX_SYNC_RETRIES`), with the next five seconds later. After the fifth the change is set aside in `syncDeadLetter`, with a toast, so that it cannot hold up the changes behind it.
+- **No answer** (the request itself failed): the device is taken to be off line, and the queue waits for the browser's `online` event or for any request that completes. A change whose request fails this way ten times, each time after the device was found to be online again, is set aside as well (`MAX_ONLINE_TYPEERROR_RETRIES`).
+
+While a wait is on, nothing is sent, whoever asks for a pass (the `online` event, a new change, a refresh of the team list, a session coming back): the call sets the queue's one timer for the end of the wait and returns, so a new change waits with the rest. The coach is shown no toast for a wait. The sync bar reads Online with the changes counted as pending, and the pending-sync dialog shows the note kept on the change that was answered (`lastError`): the status, the seconds to the next try, and the server's own sentence, the `detail` of its answer. Only used tries are counted there as failed attempts.
+
+The queue is sent only for someone who is signed in. A page with no session sends nothing from it and uses none of a change's tries, and a share link's guest view never sends from it. The queue listens to the auth module (`onAuthStateChange`) and asks for a pass on `SIGNED_IN`, `TOKEN_REFRESHED` and `PASSWORD_RECOVERY`, so what was held for lack of a session goes by itself when one comes back, as after a token that ran out while the device was off line.
+
+`endGameOnCloud` and `patchScrimmageGame` try the server first and queue only when that fails. A request to wait queues their change, as a 5xx does, and holds the queue as above; any other 4xx is thrown for the caller to report (a 401 included, and all but the 404 that `endGameOnCloud` queues for a game not yet on the server).
+
+Two limits on what a page sees of an answer from another origin. It can read `Retry-After` only when the server exposes that header to it (`Access-Control-Expose-Headers`; `expose_headers` in `breakside_server/main.py`), and otherwise sees no header at all, so the queue waits the pause nobody asked for: 5 seconds, doubling to 60. And an answer with no CORS headers at all, such as one made by a proxy in front of the API, never reaches this code: the browser reports a failed request, which is the "no answer" case.
+
+Tests: `tests/unit/syncQueuePolicy.test.mjs`, `tests/scenarios/42-sync-queue-waits.spec.ts`.
+
 ### Diverged game copies
 
 A whole-game sync used to be last-write-wins, so a phone that resumed a synced game offline and recorded into it silently overwrote anything recorded elsewhere meanwhile on reconnect, or was overwritten. Since 2026-12:
@@ -2367,7 +2450,7 @@ A floating microphone button at the bottom of the game screen lets a coach narra
 The architecture is a **two-pass hybrid**, with the fast pass currently configured for **transcription only** (the structured-extraction fast pass is preserved behind a feature flag for future revisit):
 
 - **Fast pass** (during recording): browser streams audio to OpenAI's Realtime API via a WebSocket. The transcript streams back live and is shown in a floating panel above the mic button — the coach sees they're being heard in real time.
-- **Slow pass** (on stop): the accumulated transcript is POSTed to `/api/narration/finalize`, which calls Claude Sonnet with a structured prompt. Claude returns a list of `ADD` operations (one per event found), which the frontend applies through the same code paths the manual Key Play dialog uses (`ensurePossessionExists`, stat updates, event log, possession transitions).
+- **Slow pass** (on stop): the accumulated transcript is POSTed to `/api/narration/finalize`, which calls Claude with a structured prompt. Claude returns a list of `ADD` operations (one per event found), which the frontend applies through the same code paths the manual Key Play dialog uses (`ensurePossessionExists`, stat updates, event log, possession transitions).
 
 ### Why this split
 
@@ -2387,6 +2470,9 @@ narration/
 │                          # MediaStream + AudioContext + ScriptProcessorNode.
 ├── transcriptItems.js     # Pure: the transcript kept per committed item, and
 │                          # the "is it all in?" answer stop() waits on.
+├── refusalWords.js        # Pure: the server's own sentence out of a refused
+│                          # request (token, /finalize, /lineup, /squads), or
+│                          # nothing when the answer carries none.
 ├── narrationEngine.js     # Orchestrator. Builds the system prompt, opens the
 │                          # session, mirrors its transcript, runs the slow pass,
 │                          # applies returned ops via the same applyThrow/etc.
@@ -2416,10 +2502,12 @@ Tests: `tests/unit/transcriptItems.test.mjs` (the item bookkeeping, on the event
 
 ### Backend endpoints
 
-`breakside_server/narration.py` exposes two routes mounted under `/api/narration/`:
+Four routes are mounted under `/api/narration/`, two of them in `breakside_server/narration.py`:
 
-- **`POST /token`** — receives `{model}`, calls OpenAI's `https://api.openai.com/v1/realtime/sessions` with the server's `OPENAI_API_KEY`, returns the ephemeral `client_secret` to the browser. Lets the browser open a WebSocket without ever seeing the real API key. Auth: any logged-in user.
-- **`POST /finalize`** — receives `{game_id, transcript, roster, provisional_events, game_context}`, builds a structured prompt (see below), calls Claude Sonnet via the Anthropic Messages API, parses the response, returns `{operations: [...]}`. Auth: any logged-in user. Falls back to confirming all provisionals if `ANTHROPIC_API_KEY` is unset, so the feature degrades gracefully.
+- **`POST /token`** — receives `{transcription_model}` (one of the two models Advanced Settings offers; no other field selects anything), asks OpenAI for a client secret (`POST https://api.openai.com/v1/realtime/client_secrets` with `session.type: "transcription"` and the server's `OPENAI_API_KEY`) and returns `{token, expires_at, mode, model}`. The browser opens its Realtime WebSocket with the token and never sees the key. The token can open a session for thirty seconds after it is made (§ Narration limits). Auth: `require_any_recorder`, a Coach or Stat Keeper of at least one team. It cannot ask about a particular game, because the route is called before one exists (the scrimmage picker). `NARRATION_USE_LEGACY_SESSIONS=1` in the server's environment mints for a conversational `gpt-realtime` session instead, the far more expensive kind the fast-pass experiments used; nothing in a request can select it.
+- **`POST /finalize`** — receives `{game_id, transcript, roster, provisional_events, game_context}`, builds a structured prompt (see below), calls Claude via the Anthropic Messages API, parses the response, returns `{operations: [...]}`. Auth: `require_body_game_recorder`, a Coach or Stat Keeper of the team whose game the body names. Falls back to confirming all provisionals if `ANTHROPIC_API_KEY` is unset, so the feature degrades gracefully.
+
+The other two are `POST /lineup` (`narration_lineup.py`, § Lineup Narration, same auth as `/finalize`) and `POST /squads` (`narration_squads.py`, § Squad Narration, auth on the body's `teamId`). What a request to any of the four may carry, how many of them reach a provider, and what a caller is told when a provider fails is in § Narration limits.
 
 ### Operation schema
 
@@ -2460,8 +2548,89 @@ The fast-pass `AMEND` operation is intentionally not emitted by the prompt; corr
 ### Environment variables
 
 - `OPENAI_API_KEY` — required for the narration feature to work at all (token endpoint)
-- `ANTHROPIC_API_KEY` — required for the slow pass to actually emit events (without it, the endpoint returns `{operations: []}`)
-- `NARRATION_SLOW_MODEL` — optional override for the Claude model used by the slow pass; defaults to `claude-sonnet-4-5-20250929`
+- `ANTHROPIC_API_KEY` — required for the slow pass to actually emit events (without it, the endpoint returns `{operations: []}`); `/lineup` and `/squads` answer 503 without it
+- `NARRATION_SLOW_MODEL` — optional override for the Claude model used by the slow pass; defaults to `claude-haiku-4-5`
+- `NARRATION_LINEUP_MODEL` — optional override for the model of `/lineup` and `/squads`; defaults to the slow pass's
+- `NARRATION_USE_LEGACY_SESSIONS` — `1` mints tokens for a conversational session instead of a transcription one (§ Backend endpoints); leave it unset
+- the bounds and budgets of the next section, each a variable of the same name as its setting in `breakside_server/config.py`
+
+### Narration limits
+
+The four narration routes are the ones that spend the operator's money on every request: a model route sends a prompt to a metered model, and the token route mints a credential for a metered speech service. So each has a bound on what one request may carry and a budget for how many requests reach a provider. Both are in `breakside_server/narration_limits.py`, and every number is one setting in `config.py` with an environment variable of the same name (the table at the end of this section). A value that is not a whole number in its range refuses the start and names the variable: a mistyped limit must not quietly become some other limit.
+
+**The size of one request.** Every field of a request that is pasted into a prompt has a type that carries its maximum (`Transcript`, `PlayerName`, `JerseyNumber`, `SquadName`, `EventRef`, `EventSummary`, `GenderGroup`, `Count`). Every list has a maximum length: the roster; `previous_lineup`, `current_selection` and each list of `current_squads`, which are names from a roster and can be no longer than it; `provisional_events`. `squad_names` and `current_squads` take the keys `X` and `Y` and no other. Over a bound the answer is a 422 in FastAPI's own shape. `test_narration_bounds.py` walks the JSON schema of each request model and fails on a string without a maximum length, a list without a maximum size, a number without a range, an object that takes any key, and a value of no stated type; only the ids, which reach no prompt, are let through. A field added later without a bound fails there.
+
+The built prompt is then counted in **bytes of UTF-8** (`check_prompt`), and over `NARRATION_MAX_PROMPT_BYTES` the answer is a 413, "This narration request is too large." The field bounds are in characters, which is a poor measure of what is sent: a character can be four bytes, the finalize prompt spells an event's summary with `repr`, and what a model charges for is closer to bytes than to characters. Fields that are each inside their bound can therefore add up to a refusal (a finalize request with every field full comes to about 71,000 bytes). An ordinary prompt is about 10,000 bytes, of which the fixed instructions are 8,300 to 9,800. Nothing is cut to fit, in either check: a client that overruns a bound has a bug worth seeing, and a shortened roster or transcript would be answered as if it were the whole one.
+
+**The work one reply can cause.** What the server does after the model call follows the model's reply and not the request: every name in a reply that is not on the roster as written goes through the closest-name search (§ Lineup Narration, "The closed roster"), which compares it with every name, every word of a name and every nickname on the roster. That search is measured per request (`within_name_search` on `_derive_players` and `_derive_squads`, `count_name_search` and `check_name_search_time` in `_closest_roster_name`), and it has two bounds. Past either, the reply is not worked out, and the route answers as it does for a failed model call; the log names the bound.
+
+- *What is compared*, `NARRATION_MAX_NAME_SEARCH_WORK`: a comparison counts as its two lengths multiplied, each taken as eight at least. A few misheard names on a roster of sixteen come to 30,000 to 40,000 units; on a roster of sixty, twenty two-word names that were all misheard come to between 2 and 2.5 million and twenty-eight to about 3 million, which is where the bound is.
+- *How long it takes*, `NARRATION_MAX_NAME_SEARCH_MS`, in processor time of the thread that does it. The count does not bound the time, because `difflib` takes longer than the lengths say when the letters hardly vary: on a laptop a unit took about 0.05 microseconds for ordinary names and 0.4 to 0.5 for names that repeat a letter or two, so 3 million units are 0.15 seconds of the one and 1.3 to 1.5 of the other. The allowance is 1.5 seconds, ten times what the heaviest honest request takes there. It is looked at before each word of a heard name is compared with a player's names, so it is overrun by a few comparisons at most.
+
+A word longer than a name may be is compared with nothing. Both derivations run in a worker thread (`limits.work_out`), so the event loop serves other requests meanwhile, and no more than `NARRATION_DERIVATIONS_AT_ONCE` (2) run at once for all users together, because their threads come from the pool that the rest of the API saves its files in. A reply that has to wait for its turn waits on the event loop, holds no thread and is not refused.
+
+For each entry of a reply, the rest of a derivation makes a pass over the roster, over the transcript or over the reply's own worksheet, and a reply is no longer than the 1,024 output tokens the model call asks for. One step would otherwise pass over the transcript once for each pair of entries: a name the model gave up on is looked for in every phrase of the worksheet, and a phrase counts only if it was really said (`_worksheet_phrase`). The transcript is prepared for that once for all the phrases, not once for each. On the same laptop this rest takes about a tenth of a second at most for a reply of that size, on the largest roster and the longest transcript.
+
+**How many requests.** A `Budget` counts requests on their way to a provider three ways: per user in the clock minute, per user in the UTC day, and for all users together in the UTC day. There are two budgets: `model_calls`, which `/finalize`, `/lineup` and `/squads` share, and `speech_tokens` for `/token`. A route spends from its budget (`limits.spend`) as the last thing before the provider call: after authorization, validation, the key check, the answers that need no model (an empty transcript) and the size bound. So a request that is refused, invalid, too large or not allowed is not counted, and one that the provider then fails is counted, because it was sent. `/token` also asks, without counting anything, whether the caller could make a model call right now (`require_room`): a recording ends in one, and a refusal is worth more before the microphone opens than after the coach has spoken.
+
+Past a limit the answer is a **429** with a fixed sentence as its `detail`, and a `Retry-After` of the seconds left in that minute or day:
+
+| Limit reached | `detail` |
+|---|---|
+| the user's minute | Too many narrations in a short time. Wait a minute and try again. |
+| the user's day | This account has reached its narration limit for the day. Narration is back at 00:00 UTC. |
+| the day of all users | Narration has reached its limit for the day for all users. It is back at 00:00 UTC. |
+| any limit that is set to 0 | Narration is turned off on the server. (No `Retry-After`: no hour ends it.) |
+
+The count for all users is a ceiling that **fails closed**: once it is reached, nobody's request is sent until the next UTC day. A limit of 0 turns that side of narration off without touching a key; a ceiling of 0 is the plain way to do it. When more than one limit is reached, the caller is given the one that lasts longest. A 429 and not a 503, because the app shows every 503 from `/lineup` and `/squads` as "not configured on the server".
+
+The counts are kept in memory, one set for each process. The API runs with one worker by default (the controller state needs that too), and then one set is the whole truth; started with more, each worker keeps its own counts and every limit is multiplied by their number. A restart forgets them, which can only make the server more generous, and only for the minute and the day in progress. The windows are cut from the clock, a clock minute and a UTC day, which keeps one number per user and makes "when does it work again" a plain answer. The price is that the end of one window and the start of the next are counted apart, so a stretch across the boundary can hold up to twice a limit. The log has a line the first time a user is refused in a window, and a warning when the day's count for all users reaches four fifths of its ceiling and again when it is reached.
+
+*How the defaults were sized.* The app asks for one token per recording (`realtimeSession.start()`), and a recording ends in at most one model call: `/finalize` during a point, `/lineup` between points, `/squads` in the scrimmage picker, and none when nothing was heard. A coach who narrates every line (two recordings a point, allowing a second try) and every point (four more, one for each stretch of play) makes six of each a point. A hundred points, four long games, is a full tournament day: about 600 model calls and 600 tokens for that coach, and 1,200 of each for a team with two such coaches. The busiest minute a person can manage is some ten recordings. That coach's day is three quarters of what one account may do (800 calls), and the team's day is two fifths of the ceiling for all users (3,000); `TestTheDefaults` in `test_narration_budgets.py` and in `test_narration_token.py` replays it. Tokens are allowed a little more than model calls (900 and 4,000), since a recording that is stopped at once takes a token and makes no call.
+
+*What an account's share of the ceiling means.* Four accounts that each use up their day reach the ceiling for model calls, and five reach the one for tokens; narration is then closed for everybody until 00:00 UTC. The line at four fifths of a ceiling is only a line in the log: nobody is told unless somebody reads it.
+
+**The life of a speech token.** The mint request carries `expires_after: {anchor: "created_at", seconds: NARRATION_SPEECH_TOKEN_SECONDS}` beside `session`. By OpenAI's API reference for `POST /v1/realtime/client_secrets` (read 2026-12-29) the seconds may be 10 to 7200 and are 600 when nothing is sent; the token can open sessions until then, and a session that has started is not ended by its token running out. The app opens its session as soon as it has the token and gives up on the connection after ten seconds, so thirty is ample. `NARRATION_SPEECH_TOKEN_SECONDS=0` sends no `expires_after`. And a provider that refuses the field does not stop narration: when a mint that carried it is answered 400, the same request goes out once more without it. If that one is answered with a token, the log has one warning that names the setting, and the field is left out until the next restart. If it fails too, the caller gets the ordinary 502 and nothing is remembered. Either way the mint is counted once.
+
+**When a provider fails.** The caller gets a fixed sentence and nothing of what the provider said. `/token` answers 502 with `SPEECH_FAILED` ("The speech service did not answer as expected. Try again in a moment.") whether the provider could not be reached, answered with a status other than 200, or answered 200 without a token. The provider's own status is not passed on: the app reads a 401 as its own sign-in having run out (`store/authFetchLogic.js` refreshes the session and sends the request again), and a 429 would be taken for a limit of this server's. Of a successful answer only the token and the time it runs out are returned. The three model routes keep their contract, a 200 that changes nothing and carries `error`, and `error` is always `MODEL_FAILED` ("The narration model did not answer as expected."). What the provider answered is in the server's log, which is where an operator looks when narration stops working. The one thing never logged is the body of a 200 answer to a mint, because that is where the secret is: when such an answer holds no token, the log names its fields and leaves out their values.
+
+**The settings.** The bounds on a field and on a list are read when the server starts (the request models are built from them), and how many replies are worked out at once when the first one is; the rest are read on every request. All of them come from the environment, so a change takes a restart either way.
+
+| Setting | Default | What it bounds |
+|---|---|---|
+| `NARRATION_MAX_TRANSCRIPT_CHARS` | 8000 | the transcript, on all three model routes |
+| `NARRATION_MAX_ROSTER_PLAYERS` | 40 | the roster of `/finalize` and `/lineup`, and the lists of names drawn from it |
+| `NARRATION_MAX_SQUAD_ROSTER_PLAYERS` | 60 | the roster of `/squads`, and each squad |
+| `NARRATION_MAX_NAME_CHARS` | 100 | a player's name, a nickname, a name in any list |
+| `NARRATION_MAX_NUMBER_CHARS` | 20 | a jersey number (it is text: "00", "7") |
+| `NARRATION_MAX_SQUAD_NAME_CHARS` | 40 | a squad's name (the app's own fields stop at 20) |
+| `NARRATION_MAX_PROVISIONAL_EVENTS` | 100 | the fast-pass events of a `/finalize` request |
+| `NARRATION_MAX_EVENT_REF_CHARS` | 64 | the id and the type of such an event |
+| `NARRATION_MAX_EVENT_SUMMARY_CHARS` | 300 | its one-line summary |
+| `NARRATION_MAX_PROMPT_BYTES` | 32768 | the whole prompt, in bytes of UTF-8 |
+| `NARRATION_MAX_NAME_SEARCH_WORK` | 3000000 | the closest-name searching for one reply, in characters times characters |
+| `NARRATION_MAX_NAME_SEARCH_MS` | 1500 | the same searching, in milliseconds of processor time |
+| `NARRATION_DERIVATIONS_AT_ONCE` | 2 | replies worked out at the same time, all users together |
+| `NARRATION_MODEL_CALLS_PER_USER_PER_MINUTE` | 30 | model calls, one user, a clock minute |
+| `NARRATION_MODEL_CALLS_PER_USER_PER_DAY` | 800 | model calls, one user, a UTC day |
+| `NARRATION_MODEL_CALLS_PER_DAY` | 3000 | model calls, all users, a UTC day (0 closes the model side) |
+| `NARRATION_SPEECH_TOKENS_PER_USER_PER_MINUTE` | 30 | tokens, one user, a clock minute |
+| `NARRATION_SPEECH_TOKENS_PER_USER_PER_DAY` | 900 | tokens, one user, a UTC day |
+| `NARRATION_SPEECH_TOKENS_PER_DAY` | 4000 | tokens, all users, a UTC day (0 closes the speech side) |
+| `NARRATION_SPEECH_TOKEN_SECONDS` | 30 | how long a token can open a session (10 to 7200, or 0 to leave it to the provider) |
+
+A gender group (16 characters) and a count such as a score or a line size (0 to 999) are bounded in the code and are not settings.
+
+**What the app shows on a refusal.** `readRefusal` (`narration/refusalWords.js`) takes the server's sentence out of any answer that is not a 200: the `detail` of a JSON body, when it is a string of 1 to 300 characters with none of `{`, `}`, `<`, `>` and no control character. The coach then reads it for eight seconds, after the app's own opening:
+
+- a token: "Narration failed to start: *sentence*"
+- `/finalize`: "Narration processing failed — no events added. *sentence*" (the spoken events are not kept for another try)
+- `/lineup`: "Lineup processing failed — selection unchanged. *sentence*"
+- `/squads`: "Squad processing failed — squads unchanged. *sentence*"
+
+Any other answer gets the app's own words with the status, and nothing of the body. So do a 503 and a 404 from `/lineup` and `/squads`, whatever their body says: "not configured on the server" and "server needs an update" stand where the status would. A 200 that carries `error` is told in the app's own words too, with the server's sentence in the console. The sentences here are therefore written for a coach and kept inside those rules (`test_the_sentences_are_fixed_text`). The narration code in the app does not read `Retry-After`: the sentence says when to come back.
+
+**Tests.** `test_narration_bounds.py` (every field and the prompt), `test_narration_name_search.py` (the count and the time, both bounds, honest requests against the defaults, the worker thread and its turns, the worksheet lookup), `test_narration_budgets.py` (the three counts, what is and is not counted, the routes), `test_narration_token.py` (what is sent to the speech provider, the mint budget) and `test_narration_errors.py` (fixed sentences for every way a provider can fail, and what the log may hold). None of them reaches a provider or waits for a clock: the budgets take their time from `narration_limits._now`, which a test sets, and every provider request goes out on a module-level transport (`narration._transport`, `narration_common._transport`) that `conftest.py` replaces for every test with one that refuses to connect. A test of what is sent puts a fake provider there; only the evaluations marked `live_llm` (opt-in, `NARRATION_LIVE_TESTS=1`) use the real one, and in a run with that flag every other test is still kept from it. `conftest.py` also empties the budgets around every test, since the suite is one process acting as the same few users.
 
 ### Cost characteristics
 
@@ -2479,9 +2648,9 @@ The fast-pass `AMEND` operation is intentionally not emitted by the prompt; corr
   About $0.36 instead of $0.18 per hour of mic time. Results and the harness
   that produced them are on branch `stt-swap`
   (`docs/narration-stt-model-eval-2026-10.md`).
-- Slow pass (Claude Sonnet, ~1-3K tokens per possession): $0.01-0.03 per call —
-  now the *majority* of narration spend
-- A typical full game (~25 possessions, sporadic narration): roughly $0.35-1 total
+- Slow pass (Claude Haiku, ~1-3K tokens per possession): $0.003-0.01 per call —
+  about half of narration spend
+- A typical full game (~25 possessions, sporadic narration): roughly $0.20-0.50 total
 
 See `docs/narration-stt-research-2026-07.md` for the July 2026 STT landscape
 research (pricing, latency, on-device options) behind these numbers.
@@ -2524,7 +2693,7 @@ A prompt is its own opening and its own rules about lines or squads, with the sh
 - **Apply**: returned names are re-validated against the roster (`narration/lineupResolve.js`, unit-tested under `tests/unit/`) and applied through selectLine's `applyLineSelection('main', …)` — the same path as the Wholesale/Auto buttons, so pendingNextLine writes, checkbox sync, subtitle, and cloud sync all behave identically. Matching is digits/decoration-tolerant: a unique **normalized** tier (strip digits, `#`, quoted-nickname spans, punctuation) absorbs the model returning cleaned names against number-embedded roster names (the number-embedded-roster bug) — ambiguous normalizations ("Jamal 23" vs "Jamal 40") deliberately don't match. Error or empty results **never** clear the existing selection. Toasts are sideline-short and delta-based — `"5/7 selected. Added: Priya"`, `"7/7 selected. Added: Kris. Off: Wes"`, `"No roster match: \"Zeb\" — selection unchanged"` — with the model's free-text `note` demoted to the console.
 - **Permissions**: gated on `canEditSelectLinePanel()` (Line Coach rule), checked both at record start and again at apply time.
 - **No graceful no-LLM fallback**: unlike `/finalize`, `/lineup` 503s without `ANTHROPIC_API_KEY` — there is nothing sensible to return without a model. The model defaults to the finalize pass's (`NARRATION_LINEUP_MODEL` overrides, else `NARRATION_SLOW_MODEL`).
-- **The closed roster** (shared with squads, `narration_common.py`): a coach names only players on the roster, so a name the recognizer mangled is one of them. The prompt says so, and the server resolves every `in` / `out` name itself (`_resolve_roster_name`: the exact ladder, a bare jersey number, then the single closest roster name), so `players` always carries roster spellings and a stranger lands in `unmatched` rather than in the line. A name the model gave up on is recovered as an IN only when its worksheet phrase is a plain "in" with no removal words; "Kris in for Dayna" is never guessed at. The prompt leads with the `phrases` worksheet (each phrase and what it does: in / out / swap / clear / aside), which replaced nothing the Haiku eval relied on and passes the same matrix.
+- **The closed roster** (shared with squads, `narration_common.py`): a coach names only players on the roster, so a name the recognizer mangled is one of them. The prompt says so, and the server resolves every `in` / `out` name itself (`_resolve_roster_name`: the exact ladder, a bare jersey number, then the single closest roster name), so `players` always carries roster spellings and a stranger lands in `unmatched` rather than in the line. The search has a bound per request (§ Narration limits, "The work one reply can cause"). A name the model gave up on is recovered as an IN only when its worksheet phrase is a plain "in" with no removal words; "Kris in for Dayna" is never guessed at. The prompt leads with the `phrases` worksheet (each phrase and what it does: in / out / swap / clear / aside), which replaced nothing the Haiku eval relied on and passes the same matrix.
 - **Group phrases and counts** (`groups` in the reply; shared lexicons and `_verified_group`): "two more women", "add a guy", "three more" come back as `fills: [{group, count}]` once the quote is found in the transcript, names its gender group and contains its number. The Lines tab fills them with the Auto button's own pick (`computeAutoLine(names, {count, eligible})`: position, rest, O/D line, playing time), adding exactly that many — the coach said how many, so the field count and the gender ratio are not consulted and the line may pass seven, which the toast's `9/7` then shows. "The guys come off" is a whole group coming off (`voiced_group_out`), expanded by the server over the current selection and sparing anyone the coach names in the same breath. What a group phrase *does* is cross-checked against its quote: a count going in must contain no removal words (`_REMOVAL_RE`), a group coming off must. A number coming off, or a whole group going in without the word "auto" (next bullet), is refused — there is no rule for who. Wrap-ups ("Omar completes the lineup", "that's the seven") still fill nothing; the live matrix asserts no fill appears on any scenario that did not ask for one.
 - **Voiced Auto** (a `groups` entry with `"does": "auto"`; `_auto_evidence_ok` in `narration_common.py`): "auto the rest", "auto-pick the rest", "auto-select everybody else", "auto the line" hand the remaining picks to the Auto button, and "auto-pick the FMPs" / "auto the guys" hand over one gender group. The server honors it only when the quote is in the transcript and contains the word "auto" — nothing else ("fill in the rest", "that completes the line") is taken for it — with no removal words beside it, and returns `voiced_auto: ["ANY" | "FMP" | "MMP", ...]`; it names nobody. "Otto" is accepted for the word when no roster player answers to it (a recognizer spelling), and the client biases the recognizer with "Auto" for the same reason. The Lines tab applies it last, after names and counts, by running `computeAutoLine(names)` — the button's own computation: field count, gender ratio, then the coach's priority order. For "ANY" it keeps every pick; for a gender group it keeps the picks of that group and leaves the other slots open, so under a 4:3 ratio "auto-pick the FMPs" fills the women's slots and the coach names the men. A voiced Auto that adds nobody (full line, no open slot for that group) says so in the toast, and the button's handler/cutter warning is carried over when it completed the line. With a count ("auto-pick two more women") it is a count like any other. "the rest" is taken out of a group quote before the removal-word check (`_has_removal_words`), since `_REMOVAL_RE` has "rest" for "Wes rests". Two prompt lessons from the build, both measured on Haiku 4.5: the phrase worksheet deliberately has no "auto" kind (adding one took the retraction scenario S5 from 29/30 to 26/30; without it, 20/20), and the rule says in so many words that Auto only fills open slots, because "Wholesale. Auto-select everybody." lost its clear in two of three tries before the rule said so (60 of 60 after, across three scenarios with a clear). Squad narration has its own voiced Auto on the same evidence check (§ Squad Narration, "Voiced Auto"); there Auto deals both squads, which is a different operation, so the two share the guard and nothing else.
 - **Debug seams**: `window.lineupNarration._applyResult({...})` drives the apply path from the console/Playwright without mic hardware or an API key (pinned in `tests/scenarios/28-lineup-narration.spec.ts`); `await window.lineupNarration._narrate('Kris in for Wes, and two more women')` drives everything after the recognizer — the real request, server and model — from typed words.
@@ -3517,7 +3686,7 @@ env var away, and the abuse case is unchanged.
 
 ```
 auth/
-├── config.js         # Supabase URL and anon key; the sign-in check's site key
+├── config.js         # Supabase URL and public (publishable) API key; the sign-in check's site key
 ├── auth.js           # Supabase client, session management
 ├── captcha.js        # The sign-in check (§ Sign-in check)
 └── loginScreen.js    # Login/signup UI component

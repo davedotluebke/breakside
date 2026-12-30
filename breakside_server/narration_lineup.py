@@ -11,8 +11,9 @@ POST /api/narration/lineup
     trim a line.
 
     Requires Coach or Stat Keeper access to the ``game_id`` in the body,
-    and caps the transcript and roster: the request is forwarded to
-    Anthropic on the operator's key.
+    and bounds every field of it and the prompt they add up to
+    (narration_limits.py): the request is forwarded to Anthropic on the
+    operator's key.
 
 This is a SEPARATE layer from the in-point narration pipeline in
 narration.py (token minting + play-by-play finalize). Its sibling is
@@ -57,9 +58,15 @@ except ImportError:
     )
 
 try:
-    from narration import parse_body  # type: ignore
+    from narration import MODEL_FAILED, parse_body  # type: ignore
+    import narration_limits as limits  # type: ignore
+    from narration_limits import Count, LineupNames, Transcript  # type: ignore
 except ImportError:
-    from breakside_server.narration import parse_body  # type: ignore
+    from breakside_server.narration import MODEL_FAILED, parse_body  # type: ignore
+    from breakside_server import narration_limits as limits  # type: ignore
+    from breakside_server.narration_limits import (  # type: ignore
+        Count, LineupNames, Transcript,
+    )
 
 try:
     import narration_common as common  # type: ignore
@@ -68,7 +75,7 @@ try:
         _REMOVAL_RE,
         _anthropic_key, _auto_evidence_ok, _clear_evidence_ok, _evidence_in_transcript,
         _exact_roster_name, _gender_of, _has_removal_words, _is_auto_word, _light_normalize, _lineup_model, _normalize_name, _quote_names_player,
-        _resolve_roster_name, _shape_groups, _shape_out_entries, _shape_phrases,
+        _resolve_roster_name, _shape_groups, _shape_out_entries, _shape_phrases, _shape_unmatched,
         _verified_group, _worksheet_phrase,
         prompt_roster, prompt_transcript, prompt_worksheet, rule_closed_roster, rule_gender_words,
     )
@@ -79,7 +86,7 @@ except ImportError:
         _REMOVAL_RE,
         _anthropic_key, _auto_evidence_ok, _clear_evidence_ok, _evidence_in_transcript,
         _exact_roster_name, _gender_of, _has_removal_words, _is_auto_word, _light_normalize, _lineup_model, _normalize_name, _quote_names_player,
-        _resolve_roster_name, _shape_groups, _shape_out_entries, _shape_phrases,
+        _resolve_roster_name, _shape_groups, _shape_out_entries, _shape_phrases, _shape_unmatched,
         _verified_group, _worksheet_phrase,
         prompt_roster, prompt_transcript, prompt_worksheet, rule_closed_roster, rule_gender_words,
     )
@@ -101,21 +108,23 @@ class LineupRequest(BaseModel):
     # (require_body_game_recorder). It used to be optional and unread, which
     # made the endpoint a free Anthropic proxy for any signed-up account.
     game_id: str
-    # Capped for the same reason as FinalizeRequest.transcript — it is pasted
+    # Bounded for the same reason as FinalizeRequest.transcript — it is pasted
     # into a prompt billed to the operator's key. A called line is one or two
-    # sentences; 8000 is far past any honest client.
-    transcript: str = Field(max_length=8000)
+    # sentences; the default bound is far past any honest client. Every field
+    # below has a type that carries its bound (narration_limits.py).
+    transcript: Transcript
     # FULL active roster — not just on-field players. The whole point of
     # calling a line is naming players coming OFF the bench.
-    roster: List[LineupRosterPlayer] = Field(max_length=40)
-    expected_count: int = 7
+    roster: List[LineupRosterPlayer] = Field(max_length=limits.MAX_ROSTER_PLAYERS)
+    expected_count: Count = 7
     # Who played the last point (or is on the field right now). Basis for
     # substitution phrasing: "X in for Y", "same line", "X is coming off".
-    previous_lineup: List[str] = []
+    # Names from the roster, so no longer than it.
+    previous_lineup: LineupNames = []
     # What's currently checked on the Lines tab — the selection this
     # narration will replace. Usually equals previous_lineup between
     # points (the ending-line reseed), but diverges once the coach taps.
-    current_selection: List[str] = []
+    current_selection: LineupNames = []
 
 
 class LineupFill(BaseModel):
@@ -173,7 +182,13 @@ async def extract_lineup(
     model there is nothing sensible to return — so a missing key is a 503
     (same contract as /token without OPENAI_API_KEY). A failed model call
     returns 200 with `error` set and an empty `players` list; the client
-    must not apply an empty result carrying an error.
+    must not apply an empty result carrying an error. That `error` is the
+    fixed ``MODEL_FAILED``: what went wrong, and anything the provider said,
+    is in the log.
+
+    A prompt over the size bound is a 413, and a request past the caller's
+    budget or the day's ceiling for all users is a 429 with a fixed sentence
+    and a Retry-After (narration_limits.py). Neither sends anything.
     """
     anthropic_key = _anthropic_key()
     if not anthropic_key:
@@ -188,13 +203,27 @@ async def extract_lineup(
         return LineupResponse(players=[], unmatched=[], note="", error="Empty roster")
 
     prompt = _build_lineup_prompt(req)
+    # The fields are bounded one by one; this bounds what they add up to.
+    limits.check_prompt(prompt)
+    # Last, when nothing else can stop the request: count it against the
+    # caller's budget and the day's ceiling, or refuse it unsent (429).
+    limits.spend(limits.model_calls, user)
     try:
         result = await _call_claude_lineup(anthropic_key, prompt)
-    except Exception as e:  # noqa: BLE001 — degrade to an error payload, never a 500
+    except Exception:  # noqa: BLE001 — degrade to an error payload, never a 500
         logger.exception("Lineup extraction LLM call failed")
-        return LineupResponse(players=[], unmatched=[], note="", error=str(e))
+        return LineupResponse(players=[], unmatched=[], note="", error=MODEL_FAILED)
 
-    d = _derive_players(result, req)
+    try:
+        # In a worker thread, and in turn: how long this takes follows the
+        # model's reply, and the event loop serves other requests meanwhile.
+        d = await limits.work_out(_derive_players, result, req)
+    except limits.NameSearchTooLarge as bound:
+        # A reply that names far more people than a coach says in one
+        # recording: not worked out, and answered as a failed model call.
+        logger.warning("Lineup: the reply asks for more name searching than one request may do (%s)",
+                       bound)
+        return LineupResponse(players=[], unmatched=[], note="", error=MODEL_FAILED)
     # Counts only — no names, no transcript: enough to tell, from the log,
     # whether a "that didn't work" was the recognizer, the model or a guard.
     logger.info(
@@ -234,6 +263,7 @@ class LineupDerivation:
         self.dropped: List[str] = []       # what a guard refused, for the log
 
 
+@limits.within_name_search
 def _derive_players(result: Dict[str, Any], req: LineupRequest) -> LineupDerivation:
     """The COMPLETE post-model derivation, in one place so the endpoint and
     the offline eval harness cannot drift: defensive shaping, names resolved
@@ -525,4 +555,5 @@ def _parse_lineup_reply(parsed: Dict[str, Any]) -> Dict[str, Any]:
     parsed["out"] = _shape_out_entries(parsed.get("out"))
     parsed["groups"] = _shape_groups(parsed.get("groups"), "does")
     parsed["phrases"] = _shape_phrases(parsed.get("phrases"), "does")
+    parsed["unmatched"] = _shape_unmatched(parsed.get("unmatched"))
     return parsed

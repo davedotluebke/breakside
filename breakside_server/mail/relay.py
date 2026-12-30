@@ -207,9 +207,11 @@ def _forward(raw, target: addresses.Target, headers, envelope_from, verdicts,
     identity from it and a reply comes from the support address as before.
     No List-* headers (``rewrite_message(list_headers=False)``); our own
     ``X-Breakside-List`` marker still catches the mail coming back. There is
-    no team, so the only record is the journal line; a bounce of the
-    recipient is likewise journal-only (``inbound.py`` finds no contact to
-    stamp) and never suppresses the next forward.
+    no team, so the only record is the journal line. The send is not
+    recorded (``storage.record_mail_sends``), so a bounce of the recipient,
+    or a complaint from them, is journal-only as well: it marks no contact,
+    in whatever team's lists that address also stands, and never suppresses
+    the next forward.
     """
     address = f"{target.local}@{_base_domain()}"
     masked = addresses.mask_address(author_email)
@@ -534,6 +536,12 @@ def _notify_quarantine(team_id: str, directory: Dict[str, Any], contacts, item: 
         body=body,
         list_local=f"coaches-{directory['slug']}",
     )
+    # Sent without a record (no storage.record_mail_sends), on purpose. The
+    # notice is the server's own message to the coaches' own addresses,
+    # which the lists keep as no contact, and a mark on a contact is for
+    # mail of the lists. So a bounce of the notice, or a complaint about
+    # it, marks nobody (inbound.py); an address that really fails is marked
+    # by the next list message sent to it.
     try:
         get_transport().send(from_addr=coaches_address, recipients=coach_addresses, raw=raw)
     except TransportError as exc:
@@ -586,6 +594,9 @@ def send_test_message(team_id: str, to_email: str, requester: str) -> str:
     raw = raw.replace(b"\r\n\r\n", f"\r\nReply-To: {coaches_address}\r\n\r\n".encode(), 1) \
         if b"\r\n\r\n" in raw else raw.replace(b"\n\n", f"\nReply-To: {coaches_address}\n\n".encode(), 1)
     batches = send_batches(get_transport(), from_addr=from_address, recipients=[to_email], raw=raw)
+    # Recorded like a relay: the row shows what became of the test, and a
+    # bounce of it or a complaint about it marks the address as a list
+    # message's would (it is the team's own mail, to the coach who asked).
     storage.record_mail_sends(team_id, batches)
     provider_id = batches[0]["id"] if batches else None
     storage.append_mail_log(team_id, {

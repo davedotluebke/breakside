@@ -32,6 +32,7 @@
 import { authFetch, API_BASE_URL } from '../store/sync.js';
 import { log } from '../utils/logger.js';
 import { createTranscriptItems } from './transcriptItems.js';
+import { readRefusal } from './refusalWords.js';
 
 /**
  * Merge a completed-utterance transcript into an accumulated transcript.
@@ -493,8 +494,13 @@ const narrationRealtimeSession = (function() {
             })
         });
         if (!resp.ok) {
-            const text = await resp.text().catch(() => '');
-            throw new Error(`Token fetch failed (${resp.status}): ${text || resp.statusText}`);
+            // The coach reads this message, after the mic button's opening
+            // ("Narration failed to start: "): the server's own sentence, or
+            // the status when there is none, and nothing else of the answer.
+            const refusal = await readRefusal(resp);
+            const err = new Error(refusal.sentence || `Token fetch failed (${refusal.status})`);
+            err.refusal = refusal;
+            throw err;
         }
         const data = await resp.json();
         if (!data.token) {

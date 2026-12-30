@@ -229,6 +229,7 @@ def public_listing_enabled() -> bool:
     """
     return os.getenv("BREAKSIDE_PUBLIC_LISTING", "false").lower() == "true"
 
+
 # =============================================================================
 # AI Narration (speech-to-events)
 # =============================================================================
@@ -238,7 +239,137 @@ def public_listing_enabled() -> bool:
 # empty, the slow pass is skipped and all provisional events are confirmed.
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
-NARRATION_SLOW_MODEL = os.getenv("NARRATION_SLOW_MODEL", "claude-sonnet-4-5-20250929")
+NARRATION_SLOW_MODEL = os.getenv("NARRATION_SLOW_MODEL", "claude-haiku-4-5")
+
+# -----------------------------------------------------------------------------
+# What one narration request may carry
+# -----------------------------------------------------------------------------
+# Every field of a narration request is pasted into a prompt for a metered
+# model, so every field has a bound, and so has the prompt they add up to. A
+# request over a bound is refused (422 for a field, 413 for the prompt as a
+# whole); nothing is cut to fit, so a client that overruns one shows up as an
+# error instead of as a quietly shortened answer. The request models read
+# these when the server starts (narration_limits.py), so a changed value
+# takes a restart. ARCHITECTURE.md § Narration limits has the table.
+#
+# The words the coach spoke. One possession, or one called line, is a few
+# hundred characters.
+NARRATION_MAX_TRANSCRIPT_CHARS = _int_setting("NARRATION_MAX_TRANSCRIPT_CHARS", 8000, minimum=1)
+# Players in a request: the line on the field or the active roster (events,
+# lineups), and everyone the squad picker lists (squads).
+NARRATION_MAX_ROSTER_PLAYERS = _int_setting("NARRATION_MAX_ROSTER_PLAYERS", 40, minimum=1)
+NARRATION_MAX_SQUAD_ROSTER_PLAYERS = _int_setting(
+    "NARRATION_MAX_SQUAD_ROSTER_PLAYERS", 60, minimum=1)
+# A player's name or nickname, wherever a request names a player: on the
+# roster, in the previous lineup, in the current selection, on a squad. A
+# lineup or squads request carries the whole roster, so one player over a
+# bound stops both for the team: this one and the next are far past any real
+# name and number, and leave room for a remark typed into the field.
+NARRATION_MAX_NAME_CHARS = _int_setting("NARRATION_MAX_NAME_CHARS", 100, minimum=1)
+# A jersey number as the roster holds it ("7", "00", "12/21").
+NARRATION_MAX_NUMBER_CHARS = _int_setting("NARRATION_MAX_NUMBER_CHARS", 20, minimum=1)
+# What the coach calls a squad. The picker's own field stops at 20.
+NARRATION_MAX_SQUAD_NAME_CHARS = _int_setting("NARRATION_MAX_SQUAD_NAME_CHARS", 40, minimum=1)
+# Events the live pass already recorded for the possession under review, and
+# what each may say: an id and a type, and a one-line summary.
+NARRATION_MAX_PROVISIONAL_EVENTS = _int_setting("NARRATION_MAX_PROVISIONAL_EVENTS", 100)
+NARRATION_MAX_EVENT_REF_CHARS = _int_setting("NARRATION_MAX_EVENT_REF_CHARS", 64, minimum=1)
+NARRATION_MAX_EVENT_SUMMARY_CHARS = _int_setting(
+    "NARRATION_MAX_EVENT_SUMMARY_CHARS", 300, minimum=1)
+# The whole prompt, in bytes of UTF-8, counted after it is built and before
+# it is sent. Bytes and not characters: what a model charges for follows the
+# bytes of a text more closely than its characters. The fixed instructions
+# are about 10,000 bytes of it and a real request adds a few hundred, so this
+# leaves room for the longest transcript on top of a full roster; fields that
+# are each inside their own bound can still add up to more, and that request
+# is refused too.
+NARRATION_MAX_PROMPT_BYTES = _int_setting("NARRATION_MAX_PROMPT_BYTES", 32768, minimum=1)
+# What the server does with one reply of the model. A name in a reply that
+# is not on the roster as written is compared with every name, every word of
+# a name and every nickname on it, to find the one player it most likely is.
+# How many names a reply holds and how long they are is the model's doing,
+# not the coach's, so that comparing is bounded per request, two ways. A
+# reply that asks for more than either is answered as a failed model call,
+# and nothing is applied.
+#
+# The first is a count of what is compared with what: characters times
+# characters (each side counted as eight at least), summed. A recording with
+# a few misheard names on a roster of sixteen comes to between 30,000 and
+# 40,000; twenty two-word names that were all misheard, on the largest roster
+# a request may carry, to between 2,000,000 and 2,500,000.
+NARRATION_MAX_NAME_SEARCH_WORK = _int_setting(
+    "NARRATION_MAX_NAME_SEARCH_WORK", 3_000_000, minimum=1)
+# The second is processor time, in milliseconds, because the count does not
+# say how long the comparing takes: a unit of it costs about ten times as
+# much for names that repeat a letter or two as for ordinary ones. The
+# heaviest honest request that fits the count (twenty-eight such misheard
+# names) takes about 150 milliseconds on the laptop it was measured on, so
+# this is ten times that: room for a machine several times slower.
+NARRATION_MAX_NAME_SEARCH_MS = _int_setting("NARRATION_MAX_NAME_SEARCH_MS", 1500, minimum=1)
+# How many replies are worked out at once, for all users together. Each one
+# holds a worker thread, and the rest of the API saves its files in the same
+# pool of them; one that has to wait for its turn holds none.
+NARRATION_DERIVATIONS_AT_ONCE = _int_setting("NARRATION_DERIVATIONS_AT_ONCE", 2, minimum=1)
+
+# -----------------------------------------------------------------------------
+# How many narration requests reach a provider
+# -----------------------------------------------------------------------------
+# Counted in memory by narration_limits.py, which reads these on every
+# request. Past a limit the route answers 429 with a fixed sentence and sends
+# nothing to the provider. A day is a UTC day and a minute a clock minute. A
+# limit of 0 turns that kind of request off, and the sentence says so.
+#
+# How the defaults were sized: the app makes one speech-token request and at
+# most one model call per recording. A coach who narrates every line (two
+# recordings a point, allowing a second try) and every point (four more a
+# point, one for each stretch of play) makes six of each a point; a hundred
+# points, four long games, is a full tournament day: about 600 model calls
+# and 600 speech tokens for that coach, and twice that for a team with two
+# such coaches. The busiest minute a person can manage is some ten
+# recordings. One account's day is that day with a third to spare; the day of
+# all users is more than twice what the team makes.
+#
+# Model calls: POST /api/narration/finalize, /lineup and /squads together.
+NARRATION_MODEL_CALLS_PER_USER_PER_MINUTE = _int_setting(
+    "NARRATION_MODEL_CALLS_PER_USER_PER_MINUTE", 30)
+NARRATION_MODEL_CALLS_PER_USER_PER_DAY = _int_setting(
+    "NARRATION_MODEL_CALLS_PER_USER_PER_DAY", 800)
+# The ceiling for all users together. When it is reached, narration is
+# closed for the rest of that UTC day: the model routes refuse, and so does the
+# speech-token route, so that nobody records what could not be worked out.
+# 0 closes narration's model side without touching a key.
+NARRATION_MODEL_CALLS_PER_DAY = _int_setting("NARRATION_MODEL_CALLS_PER_DAY", 3000)
+#
+# Speech tokens: POST /api/narration/token. A recording takes one before it
+# makes its model call, and a recording that is stopped at once, or hears
+# nothing, takes one and makes no model call: so these are no tighter than
+# the limits above, and a little wider. All users together again fail
+# closed, and 0 closes the speech side.
+NARRATION_SPEECH_TOKENS_PER_USER_PER_MINUTE = _int_setting(
+    "NARRATION_SPEECH_TOKENS_PER_USER_PER_MINUTE", 30)
+NARRATION_SPEECH_TOKENS_PER_USER_PER_DAY = _int_setting(
+    "NARRATION_SPEECH_TOKENS_PER_USER_PER_DAY", 900)
+NARRATION_SPEECH_TOKENS_PER_DAY = _int_setting("NARRATION_SPEECH_TOKENS_PER_DAY", 4000)
+
+
+def _speech_token_seconds(name: str = "NARRATION_SPEECH_TOKEN_SECONDS", default: int = 30) -> int:
+    """The one whole-number setting whose range has a gap: 0, or 10 to 7200."""
+    try:
+        seconds = _int_setting(name, default, minimum=0, maximum=7200)
+        if seconds == 0 or seconds >= 10:
+            return seconds
+    except RuntimeError:
+        pass
+    raise RuntimeError(f"{name} must be 0 or a whole number from 10 to 7200")
+
+
+# How long a minted speech token can open a session at the provider, in
+# seconds, counted from when it was made. The app opens its session as soon
+# as it has the token and gives up on the connection after ten seconds, so
+# half a minute is ample. The provider takes 10 to 7200, and uses 600 when it
+# is told nothing, which is what 0 here does. A session that has started runs
+# on after its token has run out.
+NARRATION_SPEECH_TOKEN_SECONDS = _speech_token_seconds()
 
 # =============================================================================
 # Team mailing lists (Comms Phase 0 — see TODO.Comms.md)
