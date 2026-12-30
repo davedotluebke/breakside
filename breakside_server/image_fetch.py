@@ -1,10 +1,14 @@
 """
-Fetch a picture from an address a signed-in user gave, and make a team icon
-of it (POST /api/proxy-image).
+One errand for a team icon: fetch a picture from an address a signed-in user
+gave, and make an icon of it.
 
-The server goes to an address of someone else's choosing and decodes what
-comes back. Each step is therefore bounded, and each limit is one setting in
-config.py:
+The errand goes to an address of someone else's choosing and decodes what
+comes back. How fast the far side talks, and how long a decoder works on a
+file, are not ours to decide. So this file is a program of its own:
+image_errand.py starts one for each errand, hands it the address and the
+limits, and ends it when its time is up (POST /api/proxy-image). Nothing of
+the server's is imported here, and every limit comes with the order; each is
+one setting in config.py.
 
 **Where it goes.** A plain ``http`` or ``https`` address, on that scheme's
 own port, whose host is a name or an IPv4 address in ASCII, without a user
@@ -17,41 +21,39 @@ request says who is asking (the app's own address), which some sites want
 before they hand a picture to a program.
 
 **How much it takes.** The picture is read in pieces and the reading stops
-at ``IMAGE_FETCH_MAX_BYTES``; a size announced as larger is refused before a
-byte is read. It is asked for uncompressed and refused if it comes
-compressed anyway, so the count is of the bytes that arrive. The whole
-errand has ``IMAGE_FETCH_SECONDS``. At most ``IMAGE_FETCH_CONCURRENCY`` run
-at once; one more is told to try again in a moment.
+at the size limit; a size announced as larger is refused before a byte is
+read. It is asked for uncompressed and refused if it comes compressed
+anyway, so the count is of the bytes that arrive. The process has a fixed
+time from its start to its end, decoding included, and the system ends it
+then whatever it is doing; it has a bound on memory, writes no file, and
+gives way to the server's own work.
 
 **What it decodes.** PNG, JPEG, GIF and WebP, and nothing else the image
-library could read. A picture with more than ``IMAGE_MAX_PIXELS`` pixels is
-refused from its header, before it is decoded. Decoding runs on a worker
-thread, so a large picture does not hold up every other request. Without
-the image library the answer is "not available": the server never hands
-back bytes it has not decoded and encoded again itself.
+library could read. A picture with more pixels than the limit is refused
+from its header, before it is decoded. Without the image library the answer
+is "not available": the server never hands back bytes it has not decoded
+and encoded again itself. The icon is made from the decoded pixels alone;
+what else a file carries (a colour profile, notes, a preview) stays behind.
 
-**What it says.** One of a few fixed sentences. Nothing of what the far
-side sent, and nothing of an error's own text, goes into an answer.
+**What it says.** An icon, or one of a few fixed sentences. Nothing of what
+the far side sent, and nothing of an error's own text, goes into an answer.
 """
 import asyncio
 import base64
 import ipaddress
-import logging
+import json
+import math
+import os
 import re
+import signal
 import socket
+import sys
+from dataclasses import dataclass
 from io import BytesIO
 from typing import Any, List, Optional
 from urllib.parse import urlsplit
 
 import httpx
-from fastapi.concurrency import run_in_threadpool
-
-try:  # Both import modes: `uvicorn main:app` from this directory, and the package.
-    import config
-except ImportError:  # pragma: no cover - which branch runs depends on how the app is started
-    from breakside_server import config
-
-logger = logging.getLogger(__name__)
 
 # The longest side of an icon, in pixels.
 ICON_SIDE = 256
@@ -61,6 +63,10 @@ FORMATS = ("PNG", "JPEG", "GIF", "WEBP")
 MAX_URL_CHARS = 2000
 PORTS = {"http": 80, "https": 443}
 _HOST_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
+
+# Addresses the interpreter's own table has called public or not depending
+# on its version (it changed in 3.12.4). None of them is a web site.
+_NEVER_PUBLIC = (ipaddress.ip_network("192.0.0.0/24"),)
 
 # The sentences an answer can carry.
 NOT_AN_ADDRESS = "Give the web address of a picture (http or https)"
@@ -72,23 +78,38 @@ TOO_LARGE = "The picture is too large"
 TOO_SLOW = "The picture took too long to fetch"
 BUSY = "The server is fetching other pictures; try again in a moment"
 NOT_AVAILABLE = "Pictures cannot be processed on this server"
+SENTENCES = frozenset({
+    NOT_AN_ADDRESS, NOT_ALLOWED, NOT_FOUND, MOVED, NOT_A_PICTURE, TOO_LARGE, TOO_SLOW, BUSY,
+    NOT_AVAILABLE,
+})
 
 
 class Refused(Exception):
     """A picture that is not fetched or not made into an icon: the HTTP
-    status, one of the sentences above, and any headers for the answer."""
+    status, one of the sentences above, and any headers for the answer.
+    ``fault`` is for the log: the kind of error behind it, never its text."""
 
-    def __init__(self, status: int, detail: str, headers: Optional[dict] = None):
+    def __init__(self, status: int, detail: str, headers: Optional[dict] = None,
+                 fault: Optional[str] = None):
         super().__init__(detail)
         self.status = status
         self.detail = detail
         self.headers = headers
+        self.fault = fault
+
+
+@dataclass(frozen=True)
+class Limits:
+    """What one errand may use, and the name it gives itself."""
+    seconds: float          # from the start of the process to its end
+    max_bytes: int          # of the picture as it arrives
+    max_pixels: int         # of the picture as its header announces it
+    max_memory: int         # bytes the process may hold
+    user_agent: str
 
 
 # For tests: a transport to answer in place of the network.
 _transport: Optional[httpx.AsyncBaseTransport] = None
-# How many errands are under way.
-_under_way = 0
 
 
 class _Target:
@@ -131,9 +152,7 @@ def parse_address(url: Any) -> _Target:
         # written one way: four decimal numbers. Other spellings (one
         # number, octal, hexadecimal, fewer parts) are read differently by
         # different resolvers, so none of them is taken.
-        try:
-            ipaddress.IPv4Address(host)
-        except ValueError:
+        if not _is_public(host):
             raise Refused(400, NOT_ALLOWED)
     path = parts.path or "/"
     if parts.query:
@@ -146,7 +165,8 @@ def _is_public(address: str) -> bool:
         ip = ipaddress.ip_address(address)
     except ValueError:
         return False
-    return ip.version == 4 and ip.is_global and not ip.is_multicast
+    return (ip.version == 4 and ip.is_global and not ip.is_multicast
+            and not any(ip in network for network in _NEVER_PUBLIC))
 
 
 async def _resolve(host: str) -> List[str]:
@@ -166,19 +186,17 @@ async def _resolve(host: str) -> List[str]:
 
 async def public_address_of(host: str) -> str:
     """One public address of ``host`` to connect to. Refused if it has none,
-    or if any address it resolves to is not public."""
+    or if any address it resolves to is not public; the answer is the same
+    for both, so that it does not say which names exist inside a network."""
     addresses = await _resolve(host)
-    if not addresses:
+    if not addresses or not all(_is_public(address) for address in addresses):
         raise Refused(400, NOT_FOUND)
-    if not all(_is_public(address) for address in addresses):
-        raise Refused(400, NOT_ALLOWED)
     return addresses[0]
 
 
-async def _download(target: _Target) -> bytes:
+async def _download(target: _Target, limits: Limits) -> bytes:
     address = await public_address_of(target.host)
-    limit = config.IMAGE_FETCH_MAX_BYTES
-    timeout = httpx.Timeout(config.IMAGE_FETCH_SECONDS, connect=min(5.0, config.IMAGE_FETCH_SECONDS))
+    timeout = httpx.Timeout(limits.seconds, connect=min(5.0, limits.seconds))
     async with httpx.AsyncClient(
         timeout=timeout, follow_redirects=False, trust_env=False, transport=_transport,
     ) as client:
@@ -189,7 +207,7 @@ async def _download(target: _Target) -> bytes:
                 # The site is named here and (on https) in the handshake;
                 # the connection itself goes to the address that was checked.
                 "Host": target.host,
-                "User-Agent": f"Breakside/1.0 (team icon fetcher; +{config.APP_ORIGIN})",
+                "User-Agent": limits.user_agent,
                 "Accept": "image/png, image/jpeg, image/gif, image/webp",
                 "Accept-Encoding": "identity",
             },
@@ -209,23 +227,20 @@ async def _download(target: _Target) -> bytes:
             if announced is not None:
                 if not announced.strip().isdigit():
                     raise Refused(400, NOT_A_PICTURE)
-                if int(announced.strip()[:20]) > limit:
+                if int(announced.strip()[:20]) > limits.max_bytes:
                     raise Refused(400, TOO_LARGE)
-            pieces = []
-            taken = 0
+            taken = bytearray()
             async for piece in response.aiter_raw():
-                taken += len(piece)
-                if taken > limit:
+                if len(taken) + len(piece) > limits.max_bytes:
                     raise Refused(400, TOO_LARGE)
-                pieces.append(piece)
-            return b"".join(pieces)
+                taken += piece
+            return bytes(taken)
         finally:
             await response.aclose()
 
 
-def make_icon(data: bytes) -> str:
-    """An icon of a downloaded picture, as an inline PNG. Runs on a worker
-    thread: decoding and resizing are the slow part."""
+def make_icon(data: bytes, max_pixels: int) -> str:
+    """An icon of a downloaded picture, as an inline PNG."""
     try:
         from PIL import Image
     except ImportError:
@@ -234,16 +249,15 @@ def make_icon(data: bytes) -> str:
     try:
         with Image.open(BytesIO(data), formats=FORMATS) as picture:
             width, height = picture.size
-            if width < 1 or height < 1 or width * height > config.IMAGE_MAX_PIXELS:
+            if width < 1 or height < 1 or width * height > max_pixels:
                 raise Refused(400, TOO_LARGE)
             # A JPEG can be decoded at a fraction of its size; nothing else
             # can, and for those this does nothing.
             picture.draft("RGB", (ICON_SIDE, ICON_SIDE))
-            # Keep transparency where the picture has it.
-            if picture.mode in ("RGBA", "LA") or (picture.mode == "P" and "transparency" in picture.info):
-                mode = "RGBA"
-            else:
-                mode = "RGB"
+            # Keep transparency where the picture has it: in its pixels, or
+            # as one colour that counts as clear.
+            clear = picture.mode in ("RGBA", "LA", "PA") or "transparency" in picture.info
+            mode = "RGBA" if clear else "RGB"
             # The full-size picture is held once, or twice while its colours
             # are converted, and only until the small one is made.
             icon = picture if picture.mode == mode else picture.convert(mode)
@@ -254,45 +268,76 @@ def make_icon(data: bytes) -> str:
                 else:
                     size = (max(1, int(width * ICON_SIDE / height)), ICON_SIDE)
                 icon = icon.resize(size, Image.Resampling.LANCZOS)
-            elif icon is picture:
-                icon = picture.copy()
+            # A new picture of the pixels and nothing else: the library would
+            # write some of what the file carried beside them into the icon.
+            icon = Image.frombytes(mode, icon.size, icon.tobytes())
         output = BytesIO()
         icon.save(output, format="PNG", optimize=True)
     except Refused:
         raise
-    except Image.DecompressionBombError:
-        raise Refused(400, TOO_LARGE)
+    except (Image.DecompressionBombError, MemoryError) as failure:
+        raise Refused(400, TOO_LARGE, fault=type(failure).__name__)
     except Exception as failure:
         # Whatever the image library says of a file it cannot read, the
-        # answer is the same; the log gets the kind of fault and no more
-        # (its text can quote the file).
-        logger.info("A fetched file could not be made into an icon (%s)", type(failure).__name__)
-        raise Refused(400, NOT_A_PICTURE)
+        # answer is the same.
+        raise Refused(400, NOT_A_PICTURE, fault=type(failure).__name__)
     return "data:image/png;base64," + base64.b64encode(output.getvalue()).decode("ascii")
 
 
-async def icon_from(url: Any) -> str:
-    """The icon for the picture at ``url``, as an inline PNG, or ``Refused``."""
-    global _under_way
+async def errand(url: Any, limits: Limits) -> str:
+    """The icon for the picture at ``url``, as an inline PNG, or ``Refused``.
+    The time as a whole is the process's to keep (``_bound_this_process``)."""
     target = parse_address(url)
-    if _under_way >= config.IMAGE_FETCH_CONCURRENCY:
-        raise Refused(503, BUSY, {"Retry-After": "5"})
-    _under_way += 1
     try:
+        data = await _download(target, limits)
+    except Refused:
+        raise
+    except (TimeoutError, httpx.TimeoutException) as failure:
+        raise Refused(504, TOO_SLOW, fault=type(failure).__name__)
+    except Exception as failure:
+        # Could not connect, the far side broke off or does not speak HTTP,
+        # its certificate is not the site's, or the address was one the
+        # client would not send.
+        raise Refused(400, NOT_FOUND, fault=type(failure).__name__)
+    return make_icon(data, limits.max_pixels)
+
+
+def answer_to(order: dict) -> dict:
+    """What the program writes for what it read: ``icon``, or the ``status``
+    and ``detail`` of a refusal and the kind of ``fault`` behind it."""
+    try:
+        return {"icon": asyncio.run(errand(order["url"], Limits(**order["limits"])))}
+    except Refused as refused:
+        return {"status": refused.status, "detail": refused.detail, "fault": refused.fault}
+
+
+def _bound_this_process(limits: Limits) -> None:
+    """Limits the system itself keeps, whatever this process is busy with: a
+    decoder deep in a file, or a far side that never stops talking."""
+    import resource
+
+    # At the time limit the system ends the process. This is its own clock,
+    # so it holds too if the server that started it is no longer there.
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.setitimer(signal.ITIMER_REAL, limits.seconds)
+    os.nice(10)
+    for what, most in (
+        (resource.RLIMIT_CPU, math.ceil(limits.seconds) + 1),
+        (resource.RLIMIT_DATA, limits.max_memory),
+        (resource.RLIMIT_FSIZE, 0),
+        (resource.RLIMIT_CORE, 0),
+    ):
         try:
-            async with asyncio.timeout(config.IMAGE_FETCH_SECONDS):
-                data = await _download(target)
-        except Refused:
-            raise
-        except (TimeoutError, httpx.TimeoutException):
-            raise Refused(408, TOO_SLOW)
-        except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as failure:
-            # Could not connect, the far side broke off, its certificate is
-            # not the site's, or the address was one the client would not
-            # send. The log gets the kind of fault, not its text, which can
-            # quote the address.
-            logger.info("A picture could not be fetched (%s)", type(failure).__name__)
-            raise Refused(400, NOT_FOUND)
-        return await run_in_threadpool(make_icon, data)
-    finally:
-        _under_way -= 1
+            resource.setrlimit(what, (most, most))
+        except (ValueError, OSError):
+            pass        # this system does not know the limit, or keeps a lower one
+
+
+def main() -> None:
+    order = json.loads(sys.stdin.buffer.read())
+    _bound_this_process(Limits(**order["limits"]))
+    sys.stdout.buffer.write(json.dumps(answer_to(order)).encode("ascii"))
+
+
+if __name__ == "__main__":
+    main()

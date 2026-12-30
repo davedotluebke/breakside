@@ -18,8 +18,8 @@ from ._shared import (
 
 router = APIRouter()
 
-# Fetching a picture and making an icon of it (image_fetch.py).
-image_fetch = import_server_module("image_fetch")
+# Sending for a picture and making an icon of it (image_errand.py).
+image_errand = import_server_module("image_errand")
 
 
 @router.get("/api")
@@ -64,6 +64,7 @@ async def proxy_image(body: dict = Body(...), user: dict = Depends(get_current_u
     The browser cannot read a picture from another site, so the server
     fetches it, makes it at most 256 pixels a side, and returns it inline.
     What it will fetch, how much, and what it will decode: image_fetch.py.
+    The process that is done in: image_errand.py.
 
     Requires a signed-in user.
 
@@ -75,16 +76,17 @@ async def proxy_image(body: dict = Body(...), user: dict = Depends(get_current_u
         originalUrl: str - the address that was fetched
 
     Refusals carry one of a few fixed sentences as ``detail``: 400 for an
-    address that is not allowed or gave no usable picture, 408 when it took
+    address that is not allowed or gave no usable picture, 504 when it took
     too long, 503 (with Retry-After) when the server is busy fetching others
-    or cannot process pictures.
+    or the caller's last one is still under way, 503 when the server cannot
+    process pictures.
     """
     url = body.get("url") if isinstance(body, dict) else None
     if not url:
         raise HTTPException(status_code=400, detail="Missing 'url' in request body")
     try:
-        data_url = await image_fetch.icon_from(url)
-    except image_fetch.Refused as refused:
+        data_url = await image_errand.icon_from(url, user["id"])
+    except image_errand.Refused as refused:
         raise HTTPException(
             status_code=refused.status, detail=refused.detail, headers=refused.headers)
     return {"dataUrl": data_url, "originalUrl": url}

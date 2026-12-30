@@ -179,8 +179,10 @@ MAX_PHASE_CHARS = _int_setting("BREAKSIDE_MAX_PHASE_CHARS", 40, minimum=1)
 MAX_GAME_PLAYER_IDS = _int_setting("BREAKSIDE_MAX_GAME_PLAYER_IDS", 500, minimum=1)
 
 # The team-icon fetcher (POST /api/proxy-image): the most it downloads, the
-# most pixels it decodes, how long one fetch may take from start to finish,
-# and how many run at once (the rest wait their turn).
+# most pixels it decodes, how long one errand may take from start to end,
+# decoding included, and how many run at once (one more is told to try again
+# in a moment; an account has one at a time). Each runs in a process of its
+# own (image_errand.py), whose bound on memory follows from the pixels.
 IMAGE_FETCH_MAX_BYTES = _int_setting("BREAKSIDE_IMAGE_FETCH_MAX_BYTES", 5 * 1024 * 1024, minimum=1)
 IMAGE_MAX_PIXELS = _int_setting("BREAKSIDE_IMAGE_MAX_PIXELS", 16_000_000, minimum=1)
 IMAGE_FETCH_SECONDS = _int_setting("BREAKSIDE_IMAGE_FETCH_SECONDS", 15, minimum=1)

@@ -1497,7 +1497,8 @@ breakside_server/
 ├── document_checks.py   # The shape of a game, team, player or event a client sends (§ What the server takes from a client)
 ├── public_view.py       # What a share link shows, field by field and form by form (§ Share Links)
 ├── json_response.py     # The API's JSON answer, written even when a stored document holds a value JSON cannot carry
-├── image_fetch.py       # Fetching a picture for a team icon (§ Team icon fetch)
+├── image_errand.py      # The process each team-icon errand runs in (§ Team icon fetch)
+├── image_fetch.py       # The errand itself: fetch a picture, make an icon (§ Team icon fetch)
 ├── requirements.txt     # Python dependencies
 │
 ├── routers/             # API endpoints, one APIRouter per group
@@ -2314,14 +2315,17 @@ Tests: `test_document_checks.py` (the rules), `test_input_checks.py` (the routes
 
 ### Team icon fetch (`POST /api/proxy-image`)
 
-A browser cannot read a picture from another site, so for a team icon the server fetches it, makes it at most 256 pixels a side and returns it inline as a PNG. That is the server going to an address of someone else's choosing and decoding what comes back, so each step is bounded (`breakside_server/image_fetch.py`):
+A browser cannot read a picture from another site, so for a team icon the server fetches it, makes it at most 256 pixels a side and returns it inline as a PNG. That is the server going to an address of someone else's choosing and decoding what comes back. How fast the far side talks, and how long a decoder works on a file, are not the server's to decide, so **each errand is a process of its own**: `image_errand.py` starts `image_fetch.py` as a program, hands it the address and the limits, reads its answer and sees that it has ended. Starting one takes a fraction of a second, and icons are fetched rarely.
 
-- **Where it goes.** `http` or `https` on that scheme's own port; a host that is a name or an IPv4 address written as four decimal numbers; no user name in the address. The name is resolved once, every address it resolves to must be public, and the connection is made to that very address, with the name sent for the far side to pick the site and, on `https`, checked against its certificate. A redirect is not followed; the coach is asked for the address of the picture itself.
-- **How much it takes.** The picture is read in pieces and reading stops at `IMAGE_FETCH_MAX_BYTES` (5 MB); a size announced as larger is refused unread. The whole errand has `IMAGE_FETCH_SECONDS` (15). At most `IMAGE_FETCH_CONCURRENCY` (2) run at once; one more gets a `503` with `Retry-After`.
-- **What it decodes.** PNG, JPEG, GIF and WebP only. A picture of more than `IMAGE_MAX_PIXELS` (16 million) is refused from its header, before it is decoded. Decoding runs on a worker thread. Without the image library the answer is a `503`, never the fetched bytes.
-- **What it says.** One of a few fixed sentences (the constants at the top of the module), shown to the coach as they are. Nothing the far side sent goes into an answer or into the log.
+- **Its time.** `IMAGE_FETCH_SECONDS` (15) from start to end, decoding included. The program asks the system to end it then (an alarm, which holds whatever it is busy with, and also when the server has gone away meanwhile), and the server ends it a second later if it is still there. The coach gets a `504`; not a `408`, which some browsers answer by sending the request again.
+- **What it is given.** The address and the limits, nothing else: an empty environment (the server's holds its keys), no open file or connection of the server's, no import of the server's code. It runs at a lower priority, may not write a file, and has a bound on memory that follows from `IMAGE_MAX_PIXELS`.
+- **Where it goes.** `http` or `https` on that scheme's own port; a host that is a name or an IPv4 address written as four decimal numbers; no user name in the address. The name is resolved once, every address it resolves to must be public, and the connection is made to that very address, with the name sent for the far side to pick the site and, on `https`, checked against its certificate. A name that leads somewhere not public is answered like a name that does not exist. A redirect is not followed; the coach is asked for the address of the picture itself.
+- **How much it takes.** The picture is read in pieces and reading stops at `IMAGE_FETCH_MAX_BYTES` (5 MB); a size announced as larger is refused unread.
+- **What it decodes.** PNG, JPEG, GIF and WebP only. A picture of more than `IMAGE_MAX_PIXELS` (16 million) is refused from its header, before it is decoded. The icon is made from the decoded pixels alone: a colour profile, notes or a preview the file carries stay behind (so a picture in a wide-gamut profile comes out slightly less saturated). Without the image library the answer is a `503`, never the fetched bytes.
+- **How many.** One errand at a time for an account, `IMAGE_FETCH_CONCURRENCY` (2) for the server; one more gets a `503` with `Retry-After`. An errand counts until its process has ended, whether or not the browser is still waiting.
+- **What it says.** An inline PNG or one of a few fixed sentences (the constants at the top of `image_fetch.py`), which the server checks before it passes them on and the coach sees as they are. Nothing the far side sent, and nothing of the address, goes into an answer or into the log; the log gets the kind of fault.
 
-The request names the app (`User-Agent` with `APP_ORIGIN`); some sites refuse a program that does not say who it is. Tests: `test_image_fetch.py`, with a stand-in for the network.
+The request names the app (`User-Agent` with `APP_ORIGIN`); some sites refuse a program that does not say who it is. Tests: `test_image_fetch.py` (what it fetches and decodes, with a stand-in for the network) and `test_image_errand.py` (the real program against a small server on the same machine).
 
 ### Offline Support
 

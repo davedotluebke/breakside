@@ -1,19 +1,21 @@
 """
 The team-icon fetcher (image_fetch.py, POST /api/proxy-image).
 
-The server goes to an address a user chose and decodes what comes back.
+An errand goes to an address a user chose and decodes what comes back.
 These tests pin where it will go, how much it will take, what it will decode
 and what it says, with a stand-in for the network: nothing here leaves the
-machine.
+machine. The process an errand runs in, and its time, are in
+test_image_errand.py.
 
 Run: cd breakside_server && python -m pytest test_image_fetch.py -v
 """
 import asyncio
 import base64
+import json
 import struct
-import threading
 import time
 import zlib
+from dataclasses import replace
 from io import BytesIO
 
 import httpx
@@ -22,17 +24,18 @@ from fastapi.testclient import TestClient
 from PIL import Image, features
 
 import config
+import image_errand
 import image_fetch
 from image_fetch import (
     BUSY, MOVED, NOT_A_PICTURE, NOT_ALLOWED, NOT_AN_ADDRESS, NOT_AVAILABLE, NOT_FOUND,
-    TOO_LARGE, TOO_SLOW, Refused,
+    SENTENCES, TOO_LARGE, TOO_SLOW, Limits, Refused,
 )
 
-SENTENCES = {BUSY, MOVED, NOT_A_PICTURE, NOT_ALLOWED, NOT_AN_ADDRESS, NOT_AVAILABLE, NOT_FOUND,
-             TOO_LARGE, TOO_SLOW}
 COACH = {"id": "icon-coach", "email": "coach@test", "role": "authenticated"}
 PUBLIC = "93.184.216.34"
 MIB = 1024 * 1024
+LIMITS = Limits(seconds=15, max_bytes=5 * MIB, max_pixels=16_000_000, max_memory=512 * MIB,
+                user_agent="Breakside/1.0 (a test)")
 
 
 def picture(width=40, height=30, mode="RGB", fmt="PNG", **save):
@@ -104,17 +107,16 @@ def network(monkeypatch):
     net = Network()
     monkeypatch.setattr(image_fetch, "_transport", httpx.MockTransport(net.handle))
     monkeypatch.setattr(image_fetch, "_resolve", net.resolve)
-    yield net
-    assert image_fetch._under_way == 0, "an errand was left counted as under way"
+    return net
 
 
-def fetch(url):
-    return asyncio.run(image_fetch.icon_from(url))
+def fetch(url, **limits):
+    return asyncio.run(image_fetch.errand(url, replace(LIMITS, **limits)))
 
 
-def refusal(url):
+def refusal(url, **limits):
     with pytest.raises(Refused) as caught:
-        fetch(url)
+        fetch(url, **limits)
     assert caught.value.detail in SENTENCES
     return caught.value
 
@@ -149,6 +151,8 @@ class TestAddresses:
         "http://0177.0.0.1/x.png", "http://127.1/x.png", "http://0/x.png", "http://1.2.3/x.png",
         "http://010.0.0.1/x.png", "http://93.184.216.034/x.png", "http://example.123/x.png",
         "http://1.2.3.4.5/x.png", "http://256.1.1.1/x.png",
+        "http://127.0.0.1/x.png", "http://0.0.0.0/x.png", "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.5/i.png", "http://192.168.0.1/x.png", "http://224.0.0.1/x.png",
     ])
     def test_an_address_with_a_user_name_another_port_or_an_odd_host_is_refused(self, network, url):
         refused = refusal(url)
@@ -170,7 +174,8 @@ class TestAddresses:
     @pytest.mark.parametrize("address", [
         "127.0.0.1", "127.8.8.8", "10.0.0.5", "172.16.0.1", "172.31.255.255", "192.168.1.1",
         "169.254.169.254", "169.254.0.1", "100.64.0.1", "0.0.0.0", "224.0.0.1", "239.255.255.250",
-        "240.0.0.1", "255.255.255.255", "198.18.0.1", "192.0.2.1", "203.0.113.5", "192.0.0.8",
+        "240.0.0.1", "255.255.255.255", "198.18.0.1", "192.0.2.1", "203.0.113.5",
+        "192.0.0.1", "192.0.0.8", "192.0.0.9", "192.0.0.10", "192.0.0.255",
         "::1", "fe80::1", "fc00::1", "2001:4860:4860::8888", "::ffff:8.8.8.8", "not an address", "",
     ])
     def test_an_address_that_is_not_public_is_not_public(self, address):
@@ -185,9 +190,11 @@ class TestAddresses:
         ["10.0.0.5", "93.184.216.34"], ["93.184.216.34", "224.0.0.1"], ["::1"],
     ])
     def test_a_name_with_any_address_that_is_not_public_is_refused(self, network, addresses):
+        """In the words for a name that does not exist: which names a network
+        has inside is not said."""
         network.addresses = addresses
         refused = refusal("http://example.com/x.png")
-        assert (refused.status, refused.detail) == (400, NOT_ALLOWED)
+        assert (refused.status, refused.detail) == (400, NOT_FOUND)
         assert network.requests == []
 
     def test_a_name_that_does_not_resolve_is_refused(self, network):
@@ -218,7 +225,7 @@ class TestAddresses:
         assert request.headers["host"] == "example.com"
         assert request.extensions["sni_hostname"] == "example.com"
         assert request.headers["accept-encoding"] == "identity"
-        assert request.headers["user-agent"] == f"Breakside/1.0 (team icon fetcher; +{config.APP_ORIGIN})"
+        assert request.headers["user-agent"] == LIMITS.user_agent
         assert "authorization" not in request.headers and "cookie" not in request.headers
 
     @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
@@ -257,7 +264,7 @@ class TestHowMuch:
         assert network.pulled == 0
 
     def test_a_size_announced_over_the_limit_is_refused_unread(self, network):
-        network.headers = {"content-type": "image/png", "content-length": str(config.IMAGE_FETCH_MAX_BYTES + 1)}
+        network.headers = {"content-type": "image/png", "content-length": str(LIMITS.max_bytes + 1)}
         network.pieces = [b"x" * 1024] * 10
         refused = refusal("http://example.com/x.png")
         assert (refused.status, refused.detail) == (400, TOO_LARGE)
@@ -270,90 +277,39 @@ class TestHowMuch:
         assert refusal("http://example.com/x.png").detail == NOT_A_PICTURE
         assert network.pulled == 0
 
-    def test_reading_stops_at_the_limit_when_no_size_was_announced(self, network, monkeypatch):
-        monkeypatch.setattr(config, "IMAGE_FETCH_MAX_BYTES", 3 * MIB)
+    def test_reading_stops_at_the_limit_when_no_size_was_announced(self, network):
         network.pieces = (b"x" * MIB for _ in range(10_000))
-        refused = refusal("http://example.com/x.png")
+        refused = refusal("http://example.com/x.png", max_bytes=3 * MIB)
         assert (refused.status, refused.detail) == (400, TOO_LARGE)
         assert network.pulled == 4, "one piece past the limit, and no more"
 
-    def test_a_picture_of_exactly_the_limit_is_taken(self, network, monkeypatch):
+    def test_a_picture_of_exactly_the_limit_is_taken(self, network):
         body = picture(64, 64)
-        monkeypatch.setattr(config, "IMAGE_FETCH_MAX_BYTES", len(body))
         network.body = body
-        assert decoded(fetch("http://example.com/x.png")).size == (64, 64)
-        monkeypatch.setattr(config, "IMAGE_FETCH_MAX_BYTES", len(body) - 1)
+        assert decoded(fetch("http://example.com/x.png", max_bytes=len(body))).size == (64, 64)
         network.headers = {"content-type": "image/png"}
         network.pieces = [body]
-        assert refusal("http://example.com/x.png").detail == TOO_LARGE
+        assert refusal("http://example.com/x.png", max_bytes=len(body) - 1).detail == TOO_LARGE
+
+    def test_a_picture_in_many_small_pieces_is_put_together(self, network):
+        body = picture(64, 64)
+        network.pieces = [body[i:i + 1] for i in range(len(body))]
+        assert decoded(fetch("http://example.com/x.png")).size == (64, 64)
 
     def test_a_far_side_that_times_out_is_too_slow(self, network):
         network.fault = httpx.ReadTimeout("slow")
         refused = refusal("http://example.com/x.png")
-        assert (refused.status, refused.detail) == (408, TOO_SLOW)
-
-    def test_the_whole_errand_has_a_deadline(self, network, monkeypatch):
-        monkeypatch.setattr(config, "IMAGE_FETCH_SECONDS", 0.2)
-
-        async def never():
-            network.hold = asyncio.Event()
-            started = time.monotonic()
-            with pytest.raises(Refused) as caught:
-                await image_fetch.icon_from("http://example.com/x.png")
-            return caught.value, time.monotonic() - started
-
-        refused, took = asyncio.run(never())
-        assert (refused.status, refused.detail) == (408, TOO_SLOW)
-        assert took < 2
-
-    def test_a_slow_trickle_of_pieces_meets_the_same_deadline(self, network, monkeypatch):
-        monkeypatch.setattr(config, "IMAGE_FETCH_SECONDS", 0.3)
-
-        class Trickle(httpx.AsyncByteStream):
-            async def __aiter__(self):
-                while True:
-                    await asyncio.sleep(0.05)
-                    yield b"x"
-
-        async def handle(request):
-            return httpx.Response(200, headers={"content-type": "image/png"}, stream=Trickle())
-
-        monkeypatch.setattr(image_fetch, "_transport", httpx.MockTransport(handle))
-        started = time.monotonic()
-        refused = refusal("http://example.com/x.png")
-        assert (refused.status, refused.detail) == (408, TOO_SLOW)
-        assert time.monotonic() - started < 2
+        assert (refused.status, refused.detail, refused.fault) == (504, TOO_SLOW, "ReadTimeout")
 
     @pytest.mark.parametrize("fault", [
         httpx.ConnectError("refused"), httpx.RemoteProtocolError("broke off"),
         httpx.ReadError("reset"), OSError("no route"), httpx.InvalidURL("bad"),
+        AttributeError("not a kind of fault anybody planned for"),
     ], ids=lambda fault: type(fault).__name__)
     def test_a_connection_that_fails_gives_no_picture(self, network, fault):
         network.fault = fault
         refused = refusal("http://example.com/x.png")
-        assert (refused.status, refused.detail) == (400, NOT_FOUND)
-
-    def test_only_so_many_at_once(self, network, monkeypatch):
-        monkeypatch.setattr(config, "IMAGE_FETCH_CONCURRENCY", 2)
-
-        async def scene():
-            network.hold = asyncio.Event()
-            first = asyncio.create_task(image_fetch.icon_from("http://example.com/1.png"))
-            second = asyncio.create_task(image_fetch.icon_from("http://example.com/2.png"))
-            while len(network.requests) < 2:
-                await asyncio.sleep(0.01)
-            with pytest.raises(Refused) as third:
-                await image_fetch.icon_from("http://example.com/3.png")
-            network.hold.set()
-            results = await asyncio.gather(first, second)
-            fourth = await image_fetch.icon_from("http://example.com/4.png")
-            return third.value, results, fourth
-
-        third, results, fourth = asyncio.run(scene())
-        assert (third.status, third.detail) == (503, BUSY)
-        assert third.headers == {"Retry-After": "5"}
-        assert len(network.requests) == 3, "the one that was turned away sent nothing"
-        assert all(r.startswith("data:image/png;base64,") for r in results + [fourth])
+        assert (refused.status, refused.detail, refused.fault) == (400, NOT_FOUND, type(fault).__name__)
 
 
 # =============================================================================
@@ -393,6 +349,39 @@ class TestPictures:
         network.body = picture(20, 20, "LA")
         assert decoded(fetch("http://example.com/x.png")).mode == "RGBA"
 
+    def test_one_colour_that_counts_as_clear_is_clear_in_the_icon(self, network):
+        """A logo saved with its background colour named as transparent."""
+        logo = Image.new("RGB", (400, 400), (255, 255, 255))
+        logo.paste((200, 30, 30), (100, 100, 300, 300))
+        out = BytesIO()
+        logo.save(out, format="PNG", transparency=(255, 255, 255))
+        network.body = out.getvalue()
+        icon = decoded(fetch("http://example.com/x.png"))
+        assert icon.mode == "RGBA"
+        assert icon.getpixel((5, 5))[3] == 0
+        assert icon.getpixel((128, 128)) == (200, 30, 30, 255)
+
+    @pytest.mark.parametrize("fmt", ["PNG", "JPEG", "WEBP"])
+    @pytest.mark.parametrize("size", [(40, 40), (600, 400)], ids=["small", "resized"])
+    def test_only_the_pixels_go_into_the_icon(self, network, fmt, size):
+        """A file can carry a colour profile, notes and a preview beside its
+        pixels, some of them large. None of it is in the icon."""
+        if fmt == "WEBP" and not features.check("webp"):
+            pytest.skip("this image library was built without WebP")
+        marker = b"MARKER-7f3a"
+        exif = Image.Exif()
+        exif[0x010E] = marker.decode()
+        extra = {"icc_profile": marker * 5000, "exif": exif.tobytes()}
+        if fmt == "JPEG":
+            extra["comment"] = marker
+        network.body = picture(*size, fmt=fmt, **extra)
+        assert marker in network.body or fmt == "PNG", "the file carries it (a PNG packs it)"
+        icon = fetch("http://example.com/x")
+        plain = picture(*size, fmt=fmt)
+        network.body = plain
+        assert icon == fetch("http://example.com/x"), "the same icon as without any of it"
+        assert not {"icc_profile", "exif"} & set(decoded(icon).info)
+
     @pytest.mark.parametrize("fmt", ["BMP", "TIFF", "ICO", "PPM", "TGA", "PCX", "ICNS", "DDS"])
     def test_a_format_off_the_list_is_not_decoded_whatever_it_is_called(self, network, fmt):
         network.body = picture(64, 64, "RGB", fmt)
@@ -411,15 +400,16 @@ class TestPictures:
         refused = refusal("http://example.com/x.png")
         assert (refused.status, refused.detail) == (400, NOT_A_PICTURE)
 
-    def test_a_picture_with_too_many_pixels_is_refused_from_its_header(self, network, monkeypatch):
-        monkeypatch.setattr(config, "IMAGE_MAX_PIXELS", 1_000_000)
+    def test_a_picture_with_too_many_pixels_is_refused_from_its_header(self, network):
         network.body = picture(1000, 1000)
-        assert decoded(fetch("http://example.com/x.png")).size == (256, 256)
+        assert decoded(fetch("http://example.com/x.png", max_pixels=1_000_000)).size == (256, 256)
         network.body = picture(1001, 1000)
-        refused = refusal("http://example.com/x.png")
+        refused = refusal("http://example.com/x.png", max_pixels=1_000_000)
         assert (refused.status, refused.detail) == (400, TOO_LARGE)
 
-    @pytest.mark.parametrize("size", [(6000, 6000), (60000, 60000), (2 ** 31 - 1, 2 ** 31 - 1), (20000, 1000)])
+    @pytest.mark.filterwarnings("ignore::PIL.Image.DecompressionBombWarning")
+    @pytest.mark.parametrize("size", [
+        (6000, 6000), (10000, 9000), (60000, 60000), (2 ** 31 - 1, 2 ** 31 - 1), (20000, 1000)])
     def test_a_header_that_announces_a_huge_picture_is_refused_quickly(self, network, size):
         network.body = png_claiming(*size)
         started = time.monotonic()
@@ -427,28 +417,19 @@ class TestPictures:
         assert (refused.status, refused.detail) == (400, TOO_LARGE)
         assert time.monotonic() - started < 2, "nothing of that size was decoded"
 
+    def test_a_picture_there_is_no_memory_for_is_too_large(self, network, monkeypatch):
+        def full(*_args, **_kwargs):
+            raise MemoryError()
+        monkeypatch.setattr(Image.Image, "resize", full)
+        network.body = picture(600, 400)
+        refused = refusal("http://example.com/x.png")
+        assert (refused.status, refused.detail) == (400, TOO_LARGE)
+
     def test_the_default_limits(self):
         assert config.IMAGE_MAX_PIXELS == 16_000_000
         assert config.IMAGE_FETCH_MAX_BYTES == 5 * MIB
         assert config.IMAGE_FETCH_SECONDS == 15
         assert config.IMAGE_FETCH_CONCURRENCY == 2
-
-    def test_decoding_runs_off_the_event_loop(self, network, monkeypatch):
-        seen = {}
-        real = image_fetch.make_icon
-
-        def watched(data):
-            seen["decoder"] = threading.get_ident()
-            return real(data)
-
-        monkeypatch.setattr(image_fetch, "make_icon", watched)
-
-        async def scene():
-            seen["loop"] = threading.get_ident()
-            return await image_fetch.icon_from("http://example.com/x.png")
-
-        asyncio.run(scene())
-        assert seen["decoder"] != seen["loop"]
 
     def test_without_the_image_library_nothing_is_handed_back(self, network, monkeypatch):
         import sys
@@ -463,6 +444,9 @@ class TestPictures:
 
 @pytest.fixture
 def client(network, monkeypatch):
+    """The errand is run in this process, where the stand-in network is."""
+    monkeypatch.setattr(image_errand, "_run", lambda order: (
+        json.dumps(image_fetch.answer_to(order)).encode("ascii"), 0, False))
     monkeypatch.setenv("BREAKSIDE_AUTH_REQUIRED", "true")
     from main import app
     from auth.jwt_validation import get_current_user, get_optional_user
@@ -485,6 +469,27 @@ class TestTheRoute:
         assert set(response.json()) == {"dataUrl", "originalUrl"}
         assert response.json()["originalUrl"] == "https://example.com/logo.png"
         assert decoded(response.json()["dataUrl"]).size == (256, 192)
+        [request] = network.requests
+        assert request.headers["user-agent"] == f"Breakside/1.0 (team icon fetcher; +{config.APP_ORIGIN})"
+
+    def test_the_limits_are_the_settings(self, client, network, monkeypatch):
+        network.body = picture(100, 100)
+        network.pieces = [network.body]
+        for name, value, said in (
+            ("IMAGE_FETCH_MAX_BYTES", len(network.body) - 1, TOO_LARGE), ("IMAGE_MAX_PIXELS", 9_999, TOO_LARGE),
+        ):
+            with monkeypatch.context() as patched:
+                patched.setattr(config, name, value)
+                response = client.post("/api/proxy-image", json={"url": "http://example.com/x.png"})
+                assert (response.status_code, response.json()["detail"]) == (400, said), name
+        assert client.post("/api/proxy-image", json={"url": "http://example.com/x.png"}).status_code == 200
+
+    def test_a_far_side_that_is_too_slow_is_a_504(self, client, network):
+        """Not a 408: a browser may send a request that was answered 408
+        again by itself."""
+        network.fault = httpx.ConnectTimeout("slow")
+        response = client.post("/api/proxy-image", json={"url": "http://example.com/x.png"})
+        assert (response.status_code, response.json()["detail"]) == (504, TOO_SLOW)
 
     @pytest.mark.parametrize("body", [
         {}, {"url": ""}, {"url": None}, {"url": 7}, {"url": True}, {"url": ["http://example.com/x.png"]},
@@ -517,13 +522,12 @@ class TestTheRoute:
         assert response.json()["detail"] == NOT_FOUND and marker not in response.text
 
     def test_a_busy_server_says_when_to_come_back(self, client, network, monkeypatch):
-        monkeypatch.setattr(config, "IMAGE_FETCH_CONCURRENCY", 1)
-        monkeypatch.setattr(image_fetch, "_under_way", 1)
+        monkeypatch.setattr(image_errand, "_out", {COACH["id"]})
         response = client.post("/api/proxy-image", json={"url": "http://example.com/x.png"})
         assert response.status_code == 503
         assert response.headers["retry-after"] == "5"
         assert response.json()["detail"] == BUSY
-        monkeypatch.setattr(image_fetch, "_under_way", 0)
+        assert network.requests == []
 
     def test_the_log_does_not_quote_the_address_or_the_file(self, client, network, caplog):
         marker = "MARKER-7f3a"
@@ -533,6 +537,9 @@ class TestTheRoute:
             network.fault = None
             network.body = marker.encode() * 20
             client.post("/api/proxy-image", json={"url": f"http://example.com/{marker}.png"})
-        ours = [r.getMessage() for r in caplog.records if r.name == "image_fetch"]
-        assert len(ours) == 2
-        assert all(marker not in line for line in ours)
+        ours = [r.getMessage() for r in caplog.records if r.name == "image_errand"]
+        assert ours == ["A team icon could not be made (ConnectError)",
+                        "A team icon could not be made (UnidentifiedImageError)"]
+        # In the server the request itself is made by another process, so the
+        # HTTP client's own line for it is not in this log either
+        # (test_image_errand.py looks at the whole log).

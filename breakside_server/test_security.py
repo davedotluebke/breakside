@@ -456,7 +456,6 @@ class TestProxyImageSSRF:
     @pytest.mark.parametrize("url", [
         "http://169.254.169.254/latest/meta-data/",
         "http://127.0.0.1:8000/api",
-        "http://localhost/x.png",
         "http://10.0.0.5/i.png",
         "http://[::1]/x.png",
     ])
@@ -465,6 +464,11 @@ class TestProxyImageSSRF:
         r = client.post("/api/proxy-image", json={"url": url})
         assert r.status_code == 400
         assert "not allowed" in r.json()["detail"].lower()
+
+    def test_a_name_of_this_machine_is_answered_like_one_that_does_not_exist(self, client, seeded):
+        _as(MOCK_COACH)
+        r = client.post("/api/proxy-image", json={"url": "http://localhost/x.png"})
+        assert (r.status_code, r.json()["detail"]) == (400, "No picture could be fetched from that address")
 
     def test_rejects_non_http_scheme(self, client, seeded):
         _as(MOCK_COACH)
