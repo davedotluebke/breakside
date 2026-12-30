@@ -959,7 +959,11 @@ mostly earns that; the app *shell* does not. Four problems, roughly by severity:
       made on this device (`answerMayPredateChange()`). Go by the team's
       `playerIds`, not by the answer that lists its players: that one leaves
       out a player whose own record has not arrived yet. A player added here
-      whose upload was refused must not vanish either.
+      whose upload was refused must not vanish either. And not before every
+      coach's app has the refresh that leaves a waiting change alone: an older
+      one can still store a team that is a player short. Today the next change
+      from another device puts that player back; a refresh that takes players
+      off would drop them there as well.
 
 - [ ] **Times from the server carry no time zone.** The server writes them with
       `datetime.now().isoformat()` (`storage/entity_store.py`), and the app
