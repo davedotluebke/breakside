@@ -16,15 +16,17 @@ import { showTeamSettingsScreen, getTeamSettingsReturnScreen } from './teamSetti
 import { parseEmailList } from './mailAddressInput.js';
 import { matches, contactFields, playerFields, highlight, looksLikeAddress, joinLabels, tokens } from './mailSearch.js';
 import { deliverySummary, recipientStatus, recipientWho } from './mailDelivery.js';
+import { reasonLabel, heldReason, mayAddSender } from './mailReasons.js';
 // One escaper for text and for attribute values (utils/escapeHtml.js); the
 // two names say which position a value is going into.
 import { escapeHtml as esc, escapeAttr as escAttr, safeNumber } from '../utils/escapeHtml.js';
 import { newIdTable, toIdTable } from '../utils/idTable.js';
 
 // The label tables are looked up with a word from a server reply (a contact's
-// kind, a list's kind, the reason a message was held), so they are tables
-// without a prototype (utils/idTable.js): a word they do not hold has no
-// label, and the caller shows the word itself, as text.
+// kind, a list's kind), so they are tables without a prototype
+// (utils/idTable.js): a word they do not hold has no label, and the caller
+// shows the word itself, as text. The words for a reason (why a message was
+// held or dropped) are in teams/mailReasons.js.
 const KIND_LABELS = toIdTable({
     coach: 'Coach', guardian: 'Parent / guardian', player: 'Player', manager: 'Team manager', other: 'Other',
 });
@@ -40,25 +42,6 @@ const LIST_BLURBS = toIdTable({
     player: 'One address per player: the player (if they have an address), all of their guardians, and every coach.',
 });
 const POSTER_KINDS = ['coach', 'manager', 'guardian', 'player', 'other'];
-const REASON_LABELS = toIdTable({
-    'unknown-sender': 'Sender not in the directory',
-    'not-allowed-to-post': 'Sender may not post to this list',
-    'not-on-event': 'Sender is not on this event\'s list',
-    'dmarc-fail': 'Possible spoof (sender domain check failed)',
-    'auth-fail': 'Possible spoof (both sender checks failed)',
-    'list-disabled': 'List is turned off',
-    'unknown-alias': 'No player has this address',
-    'too-many-recipients': 'Too many recipients',
-    'loop-own-header': 'Already relayed by Breakside (loop)',
-    'loop-precedence': 'Bulk or list mail',
-    'loop-auto-submitted': 'Auto-generated mail',
-    'loop-auto-reply': 'Auto-reply',
-    'loop-own-address': 'Sent from a list address',
-    'auto-delivery-report': 'Delivery report from a mail server (the bounce is noted on the contact)',
-    'auto-report': 'Automated report from a mail server',
-    'auto-mailer-daemon': 'Automated mail from a mail server',
-    'auto-null-sender': 'Automated mail (no sender address)',
-});
 
 let state = null;          // last /mail payload
 let busy = false;
@@ -252,7 +235,7 @@ function renderQuarantine() {
     return `
         <div class="settings-section" id="mailQuarantineSection">
             <h3>Held messages${n ? ` <span class="mail-badge">${n}</span>` : ''}</h3>
-            <p class="section-description">Messages from addresses that are not in the directory, or that a list's policy does not allow. Release delivers the message; add the sender first if they belong on the team. Held messages are discarded after 14 days.</p>
+            <p class="section-description">Messages that wait for a coach, each with the reason it was held. Deliver sends one on to its list; Add &amp; deliver puts its sender in the directory as well. A held message is discarded after 14 days, or sooner when there is no room for more.</p>
             <div id="mailQuarantineList">${n ? '<p class="loading-message">Loading…</p>' : '<p class="info-message">Nothing held.</p>'}</div>
         </div>`;
 }
@@ -980,19 +963,21 @@ async function loadLog() {
 }
 
 function renderHeld(item) {
+    const why = heldReason(item);
     return `
         <div class="member-item mail-held" data-held-id="${escAttr(item.id)}">
             <div class="member-info">
                 <div class="member-details">
                     <span class="member-name">${esc(item.subject || '(no subject)')}</span>
                     <span class="member-email">From ${senderLink(item.fromName, item.from)} to <code>${esc(item.list)}</code> · ${esc(fmtDate(item.at))}</span>
-                    <span class="member-email mail-reason">${esc(REASON_LABELS[item.reason] || item.reason || '')}</span>
+                    <span class="member-email mail-reason">${esc(why.label)}</span>
+                    ${why.advice ? `<span class="member-email mail-held-advice">${esc(why.advice)}</span>` : ''}
                     <div class="mail-held-preview" hidden></div>
                 </div>
             </div>
             <div class="mail-contact-actions">
                 <button class="icon-button" data-action="preview-held" data-id="${escAttr(item.id)}" title="Show the message"><i class="fas fa-eye"></i></button>
-                ${item.reason === 'unknown-sender' && item.from ? `<button class="invite-btn viewer-invite" data-action="release-add" data-id="${escAttr(item.id)}" data-from="${escAttr(item.from)}" data-name="${escAttr(item.fromName || '')}" title="Add the sender to the directory, then deliver"><i class="fas fa-user-plus"></i> Add &amp; deliver</button>` : ''}
+                ${mayAddSender(item) ? `<button class="invite-btn viewer-invite" data-action="release-add" data-id="${escAttr(item.id)}" data-from="${escAttr(item.from)}" data-name="${escAttr(item.fromName || '')}" title="Add the sender to the directory, then deliver"><i class="fas fa-user-plus"></i> Add &amp; deliver</button>` : ''}
                 <button class="invite-btn coach-invite" data-action="release" data-id="${escAttr(item.id)}" title="Deliver this message"><i class="fas fa-paper-plane"></i> Deliver</button>
                 <button class="icon-button remove-member-btn" data-action="discard" data-id="${escAttr(item.id)}" title="Discard"><i class="fas fa-trash"></i></button>
             </div>
@@ -1032,7 +1017,7 @@ function renderLogRow(e) {
             : `${e.reason || ''} bounce${e.reason === 'soft' ? ' (still delivering)' : ' (delivery stopped)'}`;
         title = e.detail || '';
     } else {
-        what = REASON_LABELS[e.reason] || e.reason || e.action;
+        what = reasonLabel(e.reason) || e.action;
     }
     return `<tr${bounced.length ? ' class="mail-log-warn"' : ''}><td>${icon}</td><td>${esc(fmtDate(e.at))}</td><td><code>${esc(e.list || '')}</code></td><td>${senderLink(e.fromName, e.from)}</td><td>${esc(e.subject || '')}</td><td title="${escAttr(title)}">${esc(what)}${delivery}</td></tr>`;
 }
@@ -1207,7 +1192,7 @@ function reportRelease(r) {
     const first = r?.results?.[0];
     if (!first) return;
     if (first.action !== 'relay') {
-        alert(`The message was not delivered: ${REASON_LABELS[first.reason] || first.reason || first.action}.`);
+        alert(`The message was not delivered: ${reasonLabel(first.reason) || first.action}.`);
     }
 }
 

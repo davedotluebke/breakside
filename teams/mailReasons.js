@@ -1,0 +1,109 @@
+/**
+ * Why a message to a team's lists did not simply go out, in words for the
+ * coach, and whether its sender can be added to the directory from there.
+ *
+ * Pure: no DOM, unit-tested directly (tests/unit/mailReasons.test.mjs). The
+ * server gives a reason as a key, on a held message and on a row of the
+ * activity log; the Email Lists screen (teamMail.js) asks this module what
+ * to say. The keys come from breakside_server/mail (policy.py, limits.py,
+ * relay.py). The notice that tells the coaches of a held message says the
+ * same things by email (REASON_TEXT in relay.py), so a new key needs words
+ * in both places.
+ */
+import { toIdTable } from '../utils/idTable.js';
+
+// Both tables are looked up with a word from a server reply, so they are
+// tables without a prototype (utils/idTable.js): a word they do not hold has
+// no entry, and is itself what the screen shows, as text.
+const REASON_LABELS = toIdTable({
+    // Held for a coach.
+    'unknown-sender': 'Sender not in the directory',
+    'not-allowed-to-post': 'Sender may not post to this list',
+    'not-on-event': 'Sender is not on this event\'s list',
+    'unverified-sender': 'Could not confirm who sent it (it may still be genuine)',
+    'dmarc-fail': 'Possible spoof (sender domain check failed)',
+    'auth-fail': 'Possible spoof (both sender checks failed)',
+    'list-disabled': 'List is turned off',
+    'unknown-alias': 'No player has this address',
+    'no-working-address': 'Every address on this list has failed, or has reported the team\'s mail as unwanted',
+    'too-many-recipients': 'Too many recipients',
+    'team-hourly-limit': 'The team\'s sending limit for one hour was reached',
+    'team-daily-limit': 'The team\'s sending limit for one day was reached',
+    'server-daily-limit': 'Breakside\'s sending limit for one day was reached',
+    'sender-hourly-limit': 'The limit of messages for one sender in an hour was reached',
+    // Not kept.
+    'held-mail-full': 'Discarded: there was no room for more held messages',
+    'no-recipients': 'Nobody is on this list',
+    'unknown-list': 'There is no such list',
+    'headers-too-long': 'The technical lines at its top are too long to pass on',
+    'spam': 'The mail service marked it as spam',
+    'virus': 'The mail service found a virus in it',
+    'loop-own-header': 'Already relayed by Breakside (loop)',
+    'loop-precedence': 'Bulk or list mail',
+    'loop-auto-submitted': 'Auto-generated mail',
+    'loop-auto-reply': 'Auto-reply',
+    'loop-own-address': 'Sent from a list address',
+    'auto-delivery-report': 'Delivery report from a mail server (the bounce is noted on the contact)',
+    'auto-report': 'Automated report from a mail server',
+    'auto-mailer-daemon': 'Automated mail from a mail server',
+    'auto-null-sender': 'Automated mail (no sender address)',
+});
+
+// What a coach can do about it, where the label leaves that open. Said of a
+// message that is still held, and not of a row of the log, where it is over.
+// A message can wait for days, so none of these says "later" or "tomorrow".
+const HELD_ADVICE = toIdTable({
+    'unverified-sender': 'If you are sure that it is from the person it names, deliver it.',
+    'no-working-address': 'When one works again, clear its mark, then deliver the message.',
+    'team-hourly-limit': 'The message can be delivered once an hour has passed.',
+    'team-daily-limit': 'The message can be delivered once a day has passed.',
+    'server-daily-limit': 'The message can be delivered once a day has passed.',
+    'sender-hourly-limit': 'The message can be delivered once an hour has passed.',
+});
+
+/** A reason in a few words; the server's own word where this app has none for it. */
+export function reasonLabel(reason) {
+    return REASON_LABELS[reason] || reason || '';
+}
+
+/**
+ * Whether the checks made when a message arrived leave the address it gives
+ * as its sender open to doubt. `senderCheck` is 'pass' when they tie the
+ * message to that address, null when there were none to go by, and absent on
+ * a message held before the server kept the result.
+ */
+function senderInDoubt(item) {
+    return item.senderCheck != null && item.senderCheck !== 'pass';
+}
+
+/**
+ * Whether "Add & deliver" is offered for a held message: for one from an
+ * address that is not in the directory, and only while nothing puts that
+ * address in doubt. A From line is what a message says about itself, and an
+ * address in the directory may post from then on, so the server refuses to
+ * add one on that word alone. A coach who knows the address adds it by hand.
+ */
+export function mayAddSender(item) {
+    return item.reason === 'unknown-sender' && Boolean(item.from) && !senderInDoubt(item);
+}
+
+/**
+ * For a message's row among the held ones: `label`, why it is held, and
+ * `advice`, what a coach can do about it ('' where the label says enough).
+ */
+export function heldReason(item) {
+    if (item.reason === 'unknown-sender' && senderInDoubt(item)) {
+        return {
+            label: 'Sender not in the directory, and it could not be confirmed who sent it',
+            advice: 'If you know the address, add it with the form below.',
+        };
+    }
+    if (item.reason === 'unverified-sender' && item.oddHeaders) {
+        return {
+            label: reasonLabel(item.reason),
+            advice: 'The technical lines at its top are not written the way mail programs write them. '
+                + 'Unless you expect it, ask the person it names before you deliver it.',
+        };
+    }
+    return { label: reasonLabel(item.reason), advice: HELD_ADVICE[item.reason] || '' };
+}

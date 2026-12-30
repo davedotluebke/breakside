@@ -2397,6 +2397,21 @@
     overflow: auto;
 }
 
+/* On a phone the words of a held message have the row's whole width and its
+   buttons go below them. Beside the buttons, the text had a column of two or
+   three words. */
+@media (max-width: 520px) {
+    .mail-held {
+        flex-wrap: wrap;
+    }
+
+    .mail-held .member-info,
+    .mail-held .mail-contact-actions {
+        flex: 1 1 100%;
+        min-width: 0;
+    }
+}
+
 .mail-import summary {
     cursor: pointer;
     font-size: 0.9rem;

@@ -1,0 +1,150 @@
+/*
+ * teams/mailReasons.js: why a message to a team's lists was held or not
+ * kept, in words, and whether the screen offers to add its sender.
+ *
+ * The reasons are the server's, given as keys. The first test reads them out
+ * of the server's own source, so that a reason added there without words here
+ * fails, instead of showing a coach the key.
+ *
+ * How the screen uses them (the rows, the buttons, the activity log) is
+ * tests/scenarios/47-held-mail.spec.ts.
+ *
+ * Run: node --test 'tests/unit/*.test.mjs'
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { reasonLabel, heldReason, mayAddSender } from '../../teams/mailReasons.js';
+
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const server = name => readFileSync(join(repoRoot, 'breakside_server', 'mail', name), 'utf8');
+
+/**
+ * Every reason the server can put on a held message or on a row of the
+ * activity log, or refuse a delivery for, by the way its code gives them.
+ * A reason that is only the result of a run (`RelayResult(…, "duplicate")`)
+ * reaches no screen and is not one of them.
+ */
+function serverReasons() {
+    const policy = server('policy.py');
+    const relay = server('relay.py');
+    const limits = Object.fromEntries(
+        [...server('limits.py').matchAll(/^([A-Z_]+) = "([a-z-]+)"/gm)].map(m => [m[1], m[2]]));
+    const ways = {
+        // decision.reason = "a" if kind == "player" else "b"
+        // decision.action, decision.reason = "quarantine", "c"
+        assigned: [...`${policy}\n${relay}`.matchAll(/\bdecision\.reason = (.*)$/gm)]
+            .flatMap(m => m[1].replace(/ if .* else /, ' ').replace(/^"(?:relay|quarantine|drop)", /, '').match(/"[a-z-]+"/g) || [])
+            .map(word => word.slice(1, -1)),
+        // return "loop-own-header"; return "a" if … else "b"; return ("drop", "spam")
+        returned: [
+            ...[...policy.matchAll(/^\s+return ("(?:loop|auto)-.*)$/gm)]
+                .flatMap(m => m[1].replace(/ if .* else /, ' ').match(/"[a-z-]+"/g)).map(word => word.slice(1, -1)),
+            ...[...policy.matchAll(/^\s+return \("(?:drop|quarantine)", "([a-z-]+)"\)/gm)].map(m => m[1]),
+        ],
+        planned: [...relay.matchAll(/_Plan\("drop", "([a-z-]+)"/g)].map(m => m[1]),
+        written: [...relay.matchAll(/"reason": "([a-z-]+)"/g)].map(m => m[1]),
+        limits: Object.values(limits),
+        // The server's own words for them: in the coaches' notice, and in the
+        // answer to a delivery that cannot be made.
+        tables: ['REASON_TEXT', 'RELEASE_REFUSALS'].flatMap(name => {
+            const start = relay.indexOf(`\n${name} = {\n`);
+            const table = relay.slice(start, relay.indexOf('\n}\n', start));
+            return [...table.matchAll(/^ {4}(?:"([a-z-]+)"|limits\.([A-Z_]+)):/gm)].map(m => m[1] || limits[m[2]]);
+        }),
+    };
+    for (const [way, found] of Object.entries(ways)) {
+        assert.ok(found.length && found.every(Boolean), `the server's source is still read right: ${way}`);
+    }
+    return [...new Set(Object.values(ways).flat())].sort();
+}
+
+test('every reason the server gives has words', () => {
+    const reasons = serverReasons();
+    for (const known of ['unknown-sender', 'unknown-alias', 'unverified-sender', 'no-recipients', 'auto-report',
+        'loop-own-address', 'virus', 'headers-too-long', 'held-mail-full', 'team-daily-limit']) {
+        assert.ok(reasons.includes(known), `found in the server's source: ${known}`);
+    }
+    assert.deepEqual(reasons.filter(reason => reasonLabel(reason) === reason), [], 'reasons that show as their key');
+});
+
+test('a word the app has no words for is shown as it is, whatever it is spelled like', () => {
+    for (const word of ['something-new', 'constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+        assert.equal(reasonLabel(word), word);
+        assert.deepEqual(heldReason({ reason: word }), { label: word, advice: '' });
+    }
+    for (const none of [null, undefined, '']) {
+        assert.equal(reasonLabel(none), '');
+        assert.deepEqual(heldReason({ reason: none }), { label: '', advice: '' });
+    }
+});
+
+test('a held message says why, and what a coach can do about it where that is open', () => {
+    const rows = [
+        // [the message, why it is held, what a coach can do about it]
+        [{ reason: 'unknown-sender' }, 'Sender not in the directory', ''],
+        [{ reason: 'not-allowed-to-post' }, 'Sender may not post to this list', ''],
+        [{ reason: 'dmarc-fail', senderCheck: 'fail' }, 'Possible spoof (sender domain check failed)', ''],
+        [{ reason: 'unverified-sender', senderCheck: 'unverified' },
+            'Could not confirm who sent it (it may still be genuine)',
+            'If you are sure that it is from the person it names, deliver it.'],
+        [{ reason: 'unverified-sender', senderCheck: 'unverified', oddHeaders: true },
+            'Could not confirm who sent it (it may still be genuine)',
+            'The technical lines at its top are not written the way mail programs write them. '
+            + 'Unless you expect it, ask the person it names before you deliver it.'],
+        [{ reason: 'no-working-address' },
+            'Every address on this list has failed, or has reported the team\'s mail as unwanted',
+            'When one works again, clear its mark, then deliver the message.'],
+        [{ reason: 'team-hourly-limit' },
+            'The team\'s sending limit for one hour was reached',
+            'The message can be delivered once an hour has passed.'],
+        [{ reason: 'team-daily-limit' },
+            'The team\'s sending limit for one day was reached',
+            'The message can be delivered once a day has passed.'],
+        [{ reason: 'server-daily-limit' },
+            'Breakside\'s sending limit for one day was reached',
+            'The message can be delivered once a day has passed.'],
+        [{ reason: 'sender-hourly-limit' },
+            'The limit of messages for one sender in an hour was reached',
+            'The message can be delivered once an hour has passed.'],
+        // Technical lines out of the ordinary are what holds an unconfirmed
+        // message; one that is held for something else says only that.
+        [{ reason: 'list-disabled', senderCheck: 'unverified', oddHeaders: true }, 'List is turned off', ''],
+    ];
+    for (const [item, label, advice] of rows) assert.deepEqual(heldReason(item), { label, advice });
+});
+
+test('a stranger\'s message that nothing ties to its address says so, and points to the form', () => {
+    const held = senderCheck => heldReason({ reason: 'unknown-sender', from: 'morgan@example.com', senderCheck });
+    for (const senderCheck of ['unverified', 'fail', 'a-word-from-later']) {
+        assert.deepEqual(held(senderCheck), {
+            label: 'Sender not in the directory, and it could not be confirmed who sent it',
+            advice: 'If you know the address, add it with the form below.',
+        });
+    }
+    for (const senderCheck of ['pass', null, undefined]) {
+        assert.deepEqual(held(senderCheck), { label: 'Sender not in the directory', advice: '' });
+    }
+});
+
+test('the sender can be added only where nothing puts the address in doubt', () => {
+    const stranger = { reason: 'unknown-sender', from: 'morgan@example.com' };
+    assert.equal(mayAddSender({ ...stranger, senderCheck: 'pass' }), true);
+    assert.equal(mayAddSender({ ...stranger, senderCheck: null }), true, 'no checks to go by');
+    assert.equal(mayAddSender(stranger), true, 'held before the server kept the result');
+    for (const senderCheck of ['fail', 'unverified', 'a-word-from-later', '', false]) {
+        assert.equal(mayAddSender({ ...stranger, senderCheck }), false, String(senderCheck));
+    }
+});
+
+test('the sender can be added only for a stranger\'s message that gives an address', () => {
+    for (const from of [null, undefined, '']) {
+        assert.equal(mayAddSender({ reason: 'unknown-sender', from, senderCheck: 'pass' }), false);
+    }
+    for (const reason of ['unverified-sender', 'not-allowed-to-post', 'not-on-event', 'dmarc-fail', 'team-hourly-limit', null]) {
+        assert.equal(mayAddSender({ reason, from: 'morgan@example.com', senderCheck: 'pass' }), false, String(reason));
+    }
+});
