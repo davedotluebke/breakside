@@ -8,6 +8,7 @@ EVENTS_DIR and keeps the long-standing public function API.
 import logging
 from typing import List, Optional
 
+from . import share_storage
 from ._config import config
 from .entity_store import JsonEntityStore
 from .file_utils import entity_lock
@@ -102,7 +103,21 @@ def update_event(event_id: str, event_data: dict) -> str:
 
 
 def delete_event(event_id: str) -> bool:
-    """Delete an event. Returns True if deleted."""
+    """
+    Delete an event and its share links. Its games stay, each with the share
+    links of its own.
+
+    The links go first. A delete that fails in between then leaves an event,
+    which can be deleted again. The other way round it would leave links to
+    an event that is gone, and only erasing the team would take those: a
+    request about an event starts from the stored event, and a new event gets
+    an ID of its own.
+
+    Returns:
+        True if the event was deleted, False if it didn't exist (links that
+        name it are taken all the same)
+    """
+    share_storage.delete_event_shares(event_id)
     return _store.delete(event_id)
 
 

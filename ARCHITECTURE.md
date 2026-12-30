@@ -2086,7 +2086,7 @@ below).
 - `POST /api/events` - Create a tournament event
 - `GET /api/events/{event_id}` - Get an event
 - `PUT /api/events/{event_id}` - Update an event (name, defaults, roster, `phases`)
-- `DELETE /api/events/{event_id}` - Delete an event (games become standalone)
+- `DELETE /api/events/{event_id}` - Delete an event and its share links (its games become standalone, and keep theirs: § Share Links, "How long a link lasts")
 
 #### Players
 - `POST /api/players` - Create a player, or update one by ID
@@ -2289,9 +2289,10 @@ by taking out whatever is still filed under that team's or that account's ID,
 so the index does not name it afterwards.
 
 The share links' one files a link under its hash, which is what a guest's
-request brings, and under the game or the event it opens. Deleting a game
-deletes its links, the records and what is filed about them (§ Share Links,
-"How long a link lasts").
+request brings, and under the game or the event it opens. Deleting a game or
+an event deletes its links, the records and what is filed about them (§ Share
+Links, "How long a link lasts"). Erasing a team ends by taking out every entry
+that leads to no record, whosever it was.
 
 ### Roster Snapshots
 
@@ -2787,7 +2788,7 @@ A setting given a value that is not a whole number in its range stops the server
 
 **Display names** are one line of text of at most `MAX_NAME_CHARS`, without control characters, wherever they come from. A profile edit in another form is a `400`. The name the sign-in service passes along is cleaned and never refused, with the part of the email address before the `@` as the fallback. A stored one is read through the same rule (`storage/user_storage.py` `display_name_for`).
 
-**Readers do not assume what writers check.** A file written before a rule existed, or by hand, can hold anything. The list of games (`storage/game_storage.py` `list_all_games`) is made from one line per game, each field taken only in the form and up to the length the list has for it, and a file that is not a game is passed over. A line is remembered and read again only after its game's file changed, whoever asks, so the list costs a `stat` per stored game instead of a parse; the team's active-game route reads the same lines. A read that failed is not remembered: the line from before stands and the next listing tries again. Someone who is on no team gets an empty list of games or teams without a file being looked at, and the list of teams opens only the caller's own teams' files. A game's play token (§ Diverged game copies) and the list of erased names have a value for half of a character pair too. What a route returns is written by `json_response.py` `SafeJSONResponse`, the app's default: a number that is not finite is written as null and half of a character pair escaped. So is FastAPI's own 422, which quotes a request in the wrong form. (The detail of an `HTTPException` and the narration routes' own 422 are written the plain way.) The lists of teams, players and events pass over a file that is not a record and sort without assuming a text name. The index (§ Server-Side Index) takes only what could be an ID, and a file that is not an index is rebuilt.
+**Readers do not assume what writers check.** A file written before a rule existed, or by hand, can hold anything. The list of games (`storage/game_storage.py` `list_all_games`) is made from one line per game, each field taken only in the form and up to the length the list has for it, and a file that is not a game is passed over. A line is remembered and read again only after its game's file changed, whoever asks, so the list costs a `stat` per stored game instead of a parse; the team's active-game route reads the same lines. A read that failed is not remembered: the line from before stands and the next listing tries again. Someone who is on no team gets an empty list of games or teams without a file being looked at, and the list of teams opens only the caller's own teams' files. A game's play token (§ Diverged game copies) and the list of erased names have a value for half of a character pair too. What a route returns is written by `json_response.py` `SafeJSONResponse`, the app's default: a number that is not finite is written as null and half of a character pair escaped. So is FastAPI's own 422, which quotes a request in the wrong form. (The detail of an `HTTPException` and the narration routes' own 422 are written the plain way.) The lists of teams, players and events pass over a file that is not a record and sort without assuming a text name; the ID of a record in them is the name of its file, by which it is read and deleted, whatever ID the file itself gives. The index (§ Server-Side Index) takes only what could be an ID, and a file that is not an index is rebuilt.
 
 **Stored compactly.** Every JSON file the server writes has no indentation and no spaces between items (`storage/file_utils.py` `atomic_write_json`). Indented, a deeply nested document took several times the space on disk that it took on the wire, in every version backup. Files written before this are indented and read the same; nothing rewrites them, each becomes compact when it is next written. Read a file with `python3 -m json.tool` or `jq`.
 
@@ -3765,12 +3766,14 @@ A deployment that keeps its games under version control loses that history for t
 
 **Teams.** `POST /api/teams/{id}/erase` removes the team record with everything stored under its ID (memberships, invites, games, tournament events, share links, email lists) and, when asked to, the players it leaves on no roster. If another team's games, events or email lists mention one of those players, the record is erased all the same and that team's documents are left as they are; the preview and the receipt say so. `DELETE /api/teams/{id}` is the small case only: a team with nothing but members goes with its memberships and invites, and one with content answers `409`.
 
+A team's share links are those whose record names the team and those that open one of its games or events. They are found by reading the records and not by the look-up file, which can lack one, and the preview and the receipt count them that way (a link made while the erase runs goes too, and may be missing from the number). A record that cannot be read stops nobody's erase. It is the team's if the look-up file has it under one of the team's games or events. If the look-up file has it under nothing that is stored, it could be any team's: it is left, the preview and the receipt say how many such links there are (so do those of an account deletion that takes a team with it), and the log names them by their IDs, which are random.
+
 All of that data is keyed to the team's ID, and it can outlive the record (an older delete, an interrupted erase). **An ID with data still stored under it belongs to the coaches whose memberships of it are still there** (`team_dependants`, `may_claim_team_id`): creating a team under such an ID works for one of them or an admin and is `409` for anyone else, and the erase routes work on it for the same people. An ID with nothing stored under it is free. Whoever erased a team is answered when they ask again; everyone else gets the same `403` whatever the state of the ID.
 
 **While an erasure is at work.** The server does not stop for an erasure: a game syncs, a coach saves the roster, a delivery report comes in. Each of those has to land wholly before the erasure or wholly after it, and the first kind has to be found.
 
 - **One lock for game writes and for the list of erased IDs** (`tombstones.write_gate()`, which is the save lock of `game_storage`). A game write holds it from reading the stored game to writing the new one and its index rows, and an erasure is put on the list under it. So a game write is either done by then, and what it stored is on disk for the erasure to find, or it starts afterwards and is refused or cleaned as it is stored. What a route decided when the request came in may no longer hold by then, so the write asks again under the lock: `save_game_version` takes a `guard` (the sync route's checks that the caller may still record for the team, and takes erased players out of the incoming game and of the stored copy it merges with), and storage itself refuses a game whose team takes no writes (`TeamClosed`, which every route answers with `410`, or `409` while a delete is at work). `PATCH …/phase`, `…/end` and `…/scrimmage` go through the same check. A stored game keeps its team: a sync body without `teamId` does not take it off.
-- **A team erase retires the ID first.** Then it lists what is stored under the ID, deletes that, deletes the record before the memberships, and looks once more for anything a request already under way stored in the meantime. From the first step the team takes no writes: the team routes, the game writes and every route that needs a coach or a recorder answer `410` (after the role check, so nobody without the role learns anything about an ID). An erase that stops partway leaves the team like that until a coach of it, whoever asked for the erase, or an admin sends the same request again, which finishes it.
+- **A team erase retires the ID first.** Then it lists what is stored under the ID, deletes that, deletes the record before the memberships, and looks once more for anything a request already under way stored in the meantime. The share links go before the games and events they open: if a link's record cannot be read, only its game or its event says which team it belongs to. They go in one step, because whoever makes a link or turns one off meanwhile has to wait for it (`share_storage.delete_shares`). The index files come last, and lose what an erase that stopped partway left in them. A look-up file of the share links that is itself damaged is left as it is, and the log says so: it can still name the team's games. From the first step the team takes no writes: the team routes, the game writes and every route that needs a coach or a recorder answer `410` (after the role check, so nobody without the role learns anything about an ID). An erase that stops partway leaves the team like that until a coach of it, whoever asked for the erase, or an admin sends the same request again, which finishes it.
 - **`DELETE /api/teams/{id}`** closes the ID for as long as it takes to see that the team has nothing but members and to remove it (`delete_team_if_empty`). That mark is in memory only.
 - **A player erasure** writes the player down, then looks again at whatever was stored since it began its search (a sync that landed in between was stored as it came; `_written_since` keeps that second look to the game folders that changed). It rewrites each document under the lock that document's other writers hold: a game's current file under the save lock, a team or event file under that record's own lock. A request that read the file a moment earlier therefore cannot write its copy back over the cleaned one. Records are deleted under the same lock (`JsonEntityStore.delete`), so an update under way cannot put a deleted record back.
 - **Email lists.** A team's mail folder is made by `create_mail_directory` and by nothing else. The log, the delivery records and held mail are written only while it is there, under locks that `delete_mail_directory` takes too, so a message on its way through the relay while its team is erased leaves nothing behind. A delivery report is recorded only for an address still among that send's recipients: reports come in for days after a send, and an erased address is no longer one of them.
@@ -4107,8 +4110,9 @@ existed read as game shares; the index gains a `byEvent` bucket), so nothing
 in the routing table above changes. `POST /api/events/{id}/share` mints one
 (coach of the event's team; default expiry 31 days, since an event is
 reviewed in the weeks after it); `GET /api/events/{id}/shares` lists them;
-revoke is the shared `DELETE /api/shares/{id}`. The team erase cascade
-removes them with the event.
+revoke is the shared `DELETE /api/shares/{id}`. They go with the event,
+whether it is deleted by itself or with its team ("How long a link lasts",
+below).
 
 What the public endpoints answer, for an event hash:
 
@@ -4157,22 +4161,19 @@ the Export dialog. `test_shares.py::TestEventShares` pins the server
 contract; `tests/unit/eventShare.test.mjs` the pure helpers.
 
 **How long a link lasts.** Until its date passes or a coach turns it off
-(410 from then on), or until the game or the event it opens is deleted. A
-deleted game's links are a 404, whatever state they were in: nothing is kept
-about them. The records of an event's links stay when the event is deleted,
-so a link to it is a 404 if it was good and still a 410 if it was not.
+(410 from then on), or until the game or the event it opens is deleted. From
+then on it is a 404, whatever state it was in: nothing is kept about it.
 
 - *A game's own links go with the game.* Deleting a game deletes its share
   records and what the look-up file has about them, the links that had run
   out or been turned off included (`share_storage.delete_game_shares`, called
-  by `game_storage.delete_game`, so a team erase does it for each of the
-  team's games). They are deleted rather than marked revoked: a record names
-  the game, by an ID made of its date and the two teams' names. What a
-  revoked link's record is kept for ends with the game: the list of the
-  game's links (`GET /api/games/{id}/shares`), and the 410 that has a guest
-  ask for a fresh link. Whoever opens a deleted game's link reads that the
-  link isn't valid; a page that was open on the game keeps the last score,
-  under the "expired" banner.
+  by `game_storage.delete_game`). They are deleted rather than marked
+  revoked: a record names the game, by an ID made of its date and the two
+  teams' names. What a revoked link's record is kept for ends with the game:
+  the list of the game's links (`GET /api/games/{id}/shares`), and the 410
+  that has a guest ask for a fresh link. Whoever opens a deleted game's link
+  reads that the link isn't valid; a page that was open on the game keeps the
+  last score, under the "expired" banner.
 - *A game that is new to the server has no link.* A device that still holds a
   deleted game stores it anew with its next sync, under the same ID, and a
   coach who wants it shared makes a new link. The save sees to that as well:
@@ -4186,17 +4187,31 @@ so a link to it is a 404 if it was good and still a 410 if it was not.
   before, and an event whose games are all deleted is a page with no games.
   A game that is stored again and names the event is on the list again, and
   so on the page.
+- *An event's links go with the event.* Deleting an event deletes the links to
+  it in the same way (`share_storage.delete_event_shares`, called by
+  `event_storage.delete_event`). The event's games stay, and so do the links
+  to them. Here the links go first and the event after them, so that a delete
+  which fails in between leaves an event, which can be deleted again. The
+  other way round it would leave links to an event that is gone, and only
+  erasing the team would take those: deleting the event again is a 404, and
+  unlike a game, an event is never stored again under its old ID.
+- *A team's links go with the team*, all of them at once and before its games
+  and events. Which ones those are: § Erasure.
 
-Which links are a game's is read from the records themselves, since the
-look-up file is worked out from them; a record that cannot be read goes by
-where the look-up file has it. The records go before their entries, so a
-delete that stops between the two leaves entries that lead nowhere and not a
-link that opens something. Whatever changes or deletes a stored record holds
-one lock from reading it to writing it (`share_storage.records_lock`), so a
-record that is being changed (a link turned off, a deleted account's ID taken
-out) while its game is deleted is not written back.
-`test_share_links_after_delete.py` pins all of this but the event's own
-records.
+Which links are a game's or an event's is read from the records themselves,
+since the look-up file is worked out from them; a record that cannot be read
+goes by where the look-up file has it (`share_storage.stored_shares`). A list
+of links leaves such a record out, and the log names it. The records go before
+their entries, so a delete that stops between the two leaves entries that lead
+nowhere and not a link that opens something; the end of the next team erase
+takes those out. Whatever in the server changes or deletes a stored record
+holds one lock from reading it to writing it (`share_storage.records_lock`),
+so a record that is being changed (a link turned off, a deleted account's ID
+taken out) while its game or its event is deleted is not written back. A new
+link's record and entries are written under the same lock, so a delete finds
+both or neither.
+`admin_group_games.py` is a process of its own and does not hold that lock.
+`test_share_links_after_delete.py` pins all of this.
 
 **Public listing exists but is disabled (2026-09-07).** The share flow once
 had a second, separate opt-in: `POST /api/games/{id}/share?listed=true` (a

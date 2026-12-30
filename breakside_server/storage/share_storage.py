@@ -25,10 +25,12 @@ An event share covers whichever games the event lists at the time of each
 request, so a game added to the event after the link was made is reachable
 through it, and a game removed from the event is not.
 
-A game share lasts no longer than its game: deleting the game deletes its
+A share lasts no longer than what it opens. Deleting a game deletes its
 shares (``delete_game_shares``, called by ``game_storage.delete_game``), and
-a game that is new to the server starts with none. An event share is the
-event's, and stays when one of the event's games goes.
+a game that is new to the server starts with none. Deleting an event deletes
+the event's (``delete_event_shares``, called by
+``event_storage.delete_event``). Neither touches the other's: an event share
+stays when one of the event's games goes, and a game share when its event does.
 
 "listed" is deliberately separate from the link itself existing: a coach
 sharing a URL with parents is NOT publishing the game. Only listed=true
@@ -40,14 +42,20 @@ Also maintain an index file for fast lookups by hash, game and event.
 """
 
 import json
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import (
+    Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, NamedTuple,
+    Optional, Tuple,
+)
 
 from ._config import config
 from .file_utils import atomic_write_json
-from .json_index import JsonIndex, add_to_bucket, remove_from_bucket
+from .json_index import JsonIndex, add_to_bucket
+
+logger = logging.getLogger(__name__)
 
 SHARES_DIR = config.SHARES_DIR
 
@@ -65,9 +73,10 @@ _index = JsonIndex(
 def records_lock():
     """The lock that whatever changes or deletes a stored share record holds,
     from reading the record to writing it: a record that is written back
-    after another request deleted it would be a link again. It is the lock of
-    the index, which is not re-entrant, so a function here that takes it is
-    not to be called under it."""
+    after another request deleted it would be a link again. Whatever makes
+    one holds it as well, from the record to its entries in the index. It is
+    the lock of the index, which is not re-entrant, so a function here that
+    takes it is not to be called under it."""
     return _index.lock()
 
 
@@ -104,29 +113,14 @@ def _index_entry_add(index: Dict[str, Any], share: Dict[str, Any]) -> None:
         add_to_bucket(index, "byGame", share["gameId"], share["id"])
 
 
-def _update_index_add(share: Dict[str, Any]) -> None:
-    """Add a share to the index (serialized read-modify-write)."""
-    with _index.update() as index:
-        _index_entry_add(index, share)
-
-
-def _index_entry_remove(index: Dict[str, Any], share: Dict[str, Any]) -> None:
-    """Take one share out of the index (byHash + byGame / byEvent)."""
-    index["byHash"].pop(share["hash"], None)
-    index.setdefault("byEvent", {})
-    if share_kind(share) == "event":
-        remove_from_bucket(index, "byEvent", share["eventId"], share["id"])
-    else:
-        remove_from_bucket(index, "byGame", share["gameId"], share["id"])
-
-
 def share_exists(share_id: str) -> bool:
     """Check if a share exists."""
     return _share_file(share_id).exists()
 
 
 def get_share(share_id: str) -> Optional[Dict[str, Any]]:
-    """Get a share by ID."""
+    """Get a share by ID. Raises if its file does not read: for the one link
+    that was asked for, that is not the same as there being none."""
     share_file = _share_file(share_id)
     if not share_file.exists():
         return None
@@ -182,7 +176,7 @@ def is_share_valid(share: Dict[str, Any]) -> bool:
                 expiry = expiry.replace(tzinfo=timezone.utc)
             if datetime.now(timezone.utc) > expiry:
                 return False
-        except (ValueError, TypeError):
+        except (AttributeError, ValueError, TypeError):
             # If we can't parse the date, treat as expired for safety
             return False
 
@@ -266,13 +260,50 @@ def _write_new_share(subject: Dict[str, Any], *, team_id: str, created_by: str,
     # Ensure directory exists
     SHARES_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Save share file
-    atomic_write_json(_share_file(share["id"]), share)
-
-    # Update index
-    _update_index_add(share)
+    # The record and its entries in one step, under ``records_lock``: whoever
+    # deletes the links of a game, an event or a team finds both or neither.
+    # The record is on disk before the index is.
+    with _index.update() as index:
+        _index_entry_add(index, share)
+        atomic_write_json(_share_file(share["id"]), share)
 
     return share
+
+
+def _read_record(share_file: Path) -> Dict[str, Any]:
+    """The share record in a file, or an empty one if the file does not read
+    as a record: it may not be opened, is torn, is not text, or is JSON of
+    another kind. Raises ``FileNotFoundError`` if there is no such file."""
+    try:
+        with open(share_file, "r") as f:
+            share = json.load(f)
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return share if isinstance(share, dict) else {}
+
+
+def _records_of(share_ids: Iterable[Any]) -> List[Dict[str, Any]]:
+    """The records of the shares the index names, newest first. One that does
+    not read, or lacks the hash its link is made of, is left out, and the log
+    names it by its ID, which is random: one such file must not take the whole
+    list down (``JsonEntityStore.list``)."""
+    shares = []
+    for share_id in share_ids:
+        try:
+            share = _read_record(_share_file(share_id))
+        except FileNotFoundError:
+            continue  # An entry of the index with no record behind it
+        if share.get("hash"):
+            shares.append(share)
+        else:
+            logger.warning("Share record %s is damaged: left out of a list", share_id)
+
+    def made(share: Dict[str, Any]) -> str:
+        created_at = share.get("createdAt")
+        return created_at if isinstance(created_at, str) else ""
+    return sorted(shares, key=made, reverse=True)
 
 
 def list_all_shares() -> List[Dict[str, Any]]:
@@ -283,15 +314,7 @@ def list_all_shares() -> List[Dict[str, Any]]:
     tiny — a handful per shared game — so this stays cheap; if that ever
     changes, add a listed-only index bucket.
     """
-    index = _index.load()
-    shares = []
-    for share_id in index.get("byHash", {}).values():
-        share = get_share(share_id)
-        if share:
-            shares.append(share)
-
-    shares.sort(key=lambda s: s.get("createdAt", ""), reverse=True)
-    return shares
+    return _records_of(_index.load().get("byHash", {}).values())
 
 
 def list_game_shares(game_id: str) -> List[Dict[str, Any]]:
@@ -304,29 +327,12 @@ def list_game_shares(game_id: str) -> List[Dict[str, Any]]:
     Returns:
         List of share dicts (including revoked ones)
     """
-    index = _index.load()
-    share_ids = index.get("byGame", {}).get(game_id, [])
-
-    shares = []
-    for share_id in share_ids:
-        share = get_share(share_id)
-        if share:
-            shares.append(share)
-
-    # Sort by creation date, newest first
-    shares.sort(key=lambda s: s.get("createdAt", ""), reverse=True)
-
-    return shares
+    return _records_of(_index.load().get("byGame", {}).get(game_id, []))
 
 
 def list_event_shares(event_id: str) -> List[Dict[str, Any]]:
     """All share links for an event (including revoked ones), newest first."""
-    index = _index.load()
-    share_ids = index.get("byEvent", {}).get(event_id, [])
-
-    shares = [s for s in (get_share(sid) for sid in share_ids) if s]
-    shares.sort(key=lambda s: s.get("createdAt", ""), reverse=True)
-    return shares
+    return _records_of(_index.load().get("byEvent", {}).get(event_id, []))
 
 
 def revoke_share(share_id: str, revoked_by: str) -> bool:
@@ -371,20 +377,46 @@ def delete_share(share_id: str) -> bool:
     Returns:
         True if deleted, False if not found
     """
+    return delete_shares([share_id]) == 1
+
+
+def delete_shares(share_ids: Iterable[str]) -> int:
+    """
+    Permanently delete share links: the records, whatever is in them, and
+    then their entries in the index.
+
+    In one step, however many there are. The index is written to disk once,
+    and whoever makes a link or turns one off meanwhile waits for that long,
+    with every other request behind them. Link by link, they could wait until
+    the last one is gone: whoever lets go of the lock and asks for it again
+    mostly gets it before those who wait.
+
+    Args:
+        share_ids: The share IDs; one that no record has is passed over
+
+    Returns:
+        How many share records were deleted
+    """
+    gone = set(share_ids)
+    deleted = 0
     with records_lock():
-        share = get_share(share_id)
-        if not share:
-            return False
+        for share_id in sorted(gone):
+            try:
+                _share_file(share_id).unlink()
+            except FileNotFoundError:
+                continue
+            deleted += 1
+        _keep_entries(lambda entry: not isinstance(entry, str) or entry not in gone)
+    return deleted
 
-        # Remove from index
-        index = _index.load()
-        _index_entry_remove(index, share)
-        _index.save(index)
 
-        # Delete file
-        _share_file(share_id).unlink()
-
-    return True
+def _load_index() -> Any:
+    """What the index file holds, for ``_filed`` to read. That can be anything
+    if the file was damaged, and is None if it is not even text."""
+    try:
+        return _index.load()
+    except ValueError:
+        return None
 
 
 def _filed(index: Any, bucket: str) -> Dict[str, Any]:
@@ -393,32 +425,110 @@ def _filed(index: Any, bucket: str) -> Dict[str, Any]:
     return found if isinstance(found, dict) else {}
 
 
-def _records_of_game(game_id: str, filed: List[Any]) -> List[Path]:
-    """The files of the share records that open ``game_id``. The records are
-    asked, and not the index, which is worked out from them and can lack one.
-    A file that does not read as a record cannot say what it opens: it is the
-    game's if it is among ``filed``, what the index has under the game, and
-    is left alone otherwise. Reads every record; there are few (see
-    ``list_all_shares``)."""
-    records: List[Path] = []
-    if not SHARES_DIR.exists():
-        return records
-    for share_file in SHARES_DIR.glob("*.json"):
-        if share_file.name.startswith("_"):
-            continue  # The index
-        share = None
-        try:
-            with open(share_file, "r") as f:
-                share = json.load(f)
-        except (OSError, ValueError):
-            pass
-        if isinstance(share, dict):
-            of_game = share_kind(share) == "game" and share.get("gameId") == game_id
+def _keep_entries(keep: Callable[[Any], bool]) -> None:
+    """Take every share for which ``keep`` says no out of the index, and with
+    it a game or an event that has none left. Called under ``records_lock``.
+    Writes nothing when there is nothing to take out."""
+    index, changed = _load_index(), False
+    for bucket in ("byHash", "byGame", "byEvent"):
+        entries = _filed(index, bucket)
+        if bucket == "byHash":
+            kept = {hash_: share_id for hash_, share_id in entries.items() if keep(share_id)}
         else:
-            of_game = share_file.stem in filed
-        if of_game:
-            records.append(share_file)
-    return records
+            lists = {subject_id: [share_id for share_id in filed if keep(share_id)]
+                     for subject_id, filed in entries.items() if isinstance(filed, list)}
+            kept = {subject_id: filed for subject_id, filed in lists.items() if filed}
+        if kept != entries:
+            index[bucket] = kept
+            changed = True
+    if changed:
+        _index.save(index)
+
+
+# For each kind of share (``share_kind``): the field of its record that names
+# what it opens, and the map of the index that has it under that name.
+_OPENS = {"game": ("gameId", "byGame"), "event": ("eventId", "byEvent")}
+
+
+class StoredShare(NamedTuple):
+    """A share record that is stored, whatever has become of its file."""
+    id: str
+    record: Dict[str, Any]              # Empty if the file does not read
+    opens: FrozenSet[Tuple[str, str]]   # ("game" or "event", its ID)
+
+
+def _record_files() -> List[Path]:
+    """The files of the share records. A folder that cannot be listed raises:
+    it is not one without links."""
+    try:
+        files = sorted(SHARES_DIR.iterdir())
+    except FileNotFoundError:
+        return []  # No link was ever made
+    return [f for f in files if f.suffix == ".json" and not f.name.startswith("_")]
+
+
+def _stored(index: Any) -> Iterator[StoredShare]:
+    """Every share record that is stored, with what it opens. The record is
+    asked, and not the index, which is worked out from the records and can
+    lack one. A record that cannot say (its file does not read, or does not
+    name it) goes by the index: it opens what it is filed under there, and
+    nothing if it is filed nowhere."""
+    for share_file in _record_files():
+        try:
+            record = _read_record(share_file)
+        except FileNotFoundError:
+            continue  # Deleted since the folder was listed
+        share_id, kind = share_file.stem, share_kind(record)
+        named = record.get(_OPENS[kind][0])
+        if isinstance(named, str):
+            opens = {(kind, named)}
+        else:
+            opens = {(kind, subject_id)
+                     for kind, (_, bucket) in _OPENS.items()
+                     for subject_id, filed in _filed(index, bucket).items()
+                     if isinstance(filed, list) and share_id in filed}
+        yield StoredShare(share_id, record, frozenset(opens))
+
+
+def stored_shares() -> List[StoredShare]:
+    """
+    Every share record that is stored, also one that no list has: a record
+    the index lacks, or one that does not read. For whoever has to find all
+    the links of something (``erasure``). Reads every record; there are few
+    (see ``list_all_shares``).
+    """
+    return list(_stored(_load_index()))
+
+
+def _delete_shares_opening(kind: str, subject_id: str) -> int:
+    """Delete every share link to a game, or to an event: the records, and
+    what the index has under its ID. Returns how many records were deleted.
+
+    The records go first, since it is a record that opens something: stopped
+    in between, this leaves entries of the index that lead nowhere. Writes
+    nothing when there is nothing to take, and does not touch an index file
+    that does not hold an index.
+    """
+    _, bucket = _OPENS[kind]
+    with records_lock():
+        index = _load_index()
+        by_hash, by_subject = _filed(index, "byHash"), _filed(index, bucket)
+        filed = by_subject.get(subject_id)
+        filed = filed if isinstance(filed, list) else []
+
+        records = [share.id for share in _stored(index) if (kind, subject_id) in share.opens]
+        for share_id in records:
+            _share_file(share_id).unlink(missing_ok=True)
+
+        # Entries that lead to no record: those of the records deleted here,
+        # and those the index had under the ID with none behind them.
+        gone = records + [share_id for share_id in filed if not share_exists(share_id)]
+        kept = {hash_: share_id for hash_, share_id in by_hash.items() if share_id not in gone}
+        if subject_id in by_subject or len(kept) != len(by_hash):
+            by_subject.pop(subject_id, None)
+            index["byHash"] = kept
+            _index.save(index)
+    return len(records)
 
 
 def delete_game_shares(game_id: str) -> int:
@@ -436,40 +546,35 @@ def delete_game_shares(game_id: str) -> int:
     Links to the game's event are left. Such a link opens the event, and
     shows the event's games that are stored.
 
-    The records go first, since it is a record that opens something: stopped
-    in between, this leaves entries of the index that lead nowhere. Writes
-    nothing when there is nothing to take, and does not touch an index file
-    that does not hold an index.
-
     Args:
         game_id: The game ID
 
     Returns:
         How many share records were deleted
     """
-    with records_lock():
-        try:
-            index = _index.load()
-        except ValueError:
-            index = None  # Not even text
-        by_hash, by_game = _filed(index, "byHash"), _filed(index, "byGame")
-        filed = by_game.get(game_id)
-        filed = filed if isinstance(filed, list) else []
+    return _delete_shares_opening("game", game_id)
 
-        records = _records_of_game(game_id, filed)
-        for share_file in records:
-            share_file.unlink(missing_ok=True)
 
-        # Entries that lead to no record: those of the records deleted here,
-        # and those the index filed under the game with none behind them.
-        gone = [share_file.stem for share_file in records]
-        gone += [share_id for share_id in filed if not share_exists(share_id)]
-        kept = {hash_: share_id for hash_, share_id in by_hash.items() if share_id not in gone}
-        if game_id in by_game or len(kept) != len(by_hash):
-            by_game.pop(game_id, None)
-            index["byHash"] = kept
-            _index.save(index)
-    return len(records)
+def delete_event_shares(event_id: str) -> int:
+    """
+    Delete every share link to an event: the records, and what the index
+    files under the event. Called by ``event_storage.delete_event``.
+
+    The records are deleted and not marked revoked, as a game's are. The
+    record names the event, by an ID made of its name, and what the record of
+    a revoked link is kept for ends with the event: the list of the event's
+    links (``GET /api/events/{id}/shares``), and the 410.
+
+    Links to the event's games are left. Each opens its game, which stays
+    when its event goes.
+
+    Args:
+        event_id: The event ID
+
+    Returns:
+        How many share records were deleted
+    """
+    return _delete_shares_opening("event", event_id)
 
 
 def delete_leftover_shares(game_id: str) -> int:
@@ -488,6 +593,32 @@ def delete_leftover_shares(game_id: str) -> int:
     if game_id not in _filed(_index.load(), "byGame"):
         return 0
     return delete_game_shares(game_id)
+
+
+def drop_entries_without_record() -> None:
+    """
+    Take the entries that lead to no record out of the index. Called at the
+    end of an erase of a team (``erasure.erase_team``).
+
+    A delete that stopped after the records and before the index leaves such
+    entries, and they can name a game or an event that nothing else names any
+    more. Nothing says whose they were, so all of them go. What has a record
+    behind it stays, also if the record does not read: the index is then all
+    that says what it opens.
+
+    An index file that does not hold an index is left for whoever runs the
+    server, and the log says so.
+    """
+    with records_lock():
+        stored = {share_file.stem for share_file in _record_files()}
+        _keep_entries(lambda entry: isinstance(entry, str) and entry in stored)
+        try:
+            damaged = not _read_record(INDEX_FILE)
+        except FileNotFoundError:
+            damaged = False  # There is none: no link was made yet
+    if damaged:
+        logger.warning("The index file of the share links does not hold an index. "
+                       "It is left as it was, and can still name what was erased.")
 
 
 def rebuild_share_index() -> Dict[str, Any]:

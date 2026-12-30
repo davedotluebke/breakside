@@ -307,12 +307,14 @@ async def delete_supabase_auth_user(user_id: str) -> None:
 def _erase_team_for_account(team_id: str, going: List[str], gone: List[str], *,
                             dry_run: bool):
     """Erase one team that was this account's alone, or with ``dry_run`` say
-    what that would erase: ``(counts, players_kept)``.
+    what that would erase: ``(counts, players_kept, links_left)``.
 
     ``going`` are all the teams that go with the account and ``gone`` the
     ones already dealt with. ``players_kept`` are the players this leaves on
     no roster and does not erase; there are none unless another team put one
-    on its roster while this was running.
+    on its roster while this was running. ``links_left`` is how many damaged
+    share links stay because they could be any team's: the same ones,
+    whichever team is asked about.
     """
     result = erasure.erase_team(
         team_id,
@@ -326,7 +328,7 @@ def _erase_team_for_account(team_id: str, going: List[str], gone: List[str], *,
     counts = {key: int(result["counts"].get(key) or 0) for key in COUNT_KEYS}
     left = len(result["orphanedPlayerIds"])
     kept = left - counts["players"] if dry_run else left
-    return counts, max(kept, 0)
+    return counts, max(kept, 0), result["unmatchedShares"]
 
 
 def _games_by_team() -> Dict[str, List[str]]:
@@ -436,7 +438,7 @@ def _scrub_json_file(path, user_id: str, tombstone: str, dry_run: bool) -> int:
     try:
         with open(path, "r") as handle:
             data = json.load(handle)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return 0
     if not isinstance(data, dict):
         return 0
@@ -498,7 +500,7 @@ def _entity_team_id(path) -> Optional[str]:
     try:
         with open(path, "r") as handle:
             data = json.load(handle)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return None
     return data.get("teamId") if isinstance(data, dict) else None
 
@@ -621,9 +623,9 @@ def plan_account_deletion(user_id: str) -> Dict[str, Any]:
 
     counts = _empty_counts()
     teams_to_erase: List[Dict[str, Any]] = []
-    players_kept = 0
+    players_kept = links_left = 0
     for position, team_id in enumerate(cascade_team_ids):
-        team_counts, kept = _erase_team_for_account(
+        team_counts, kept, links_left = _erase_team_for_account(
             team_id, cascade_team_ids, cascade_team_ids[:position], dry_run=True)
         for key, value in team_counts.items():
             counts[key] += value
@@ -697,6 +699,12 @@ def plan_account_deletion(user_id: str) -> Dict[str, Any]:
             f"{surviving_shares} public share link{'s' if surviving_shares != 1 else ''} "
             "you created stay live on teams that continue without you. Their "
             "coaches can revoke them."
+        )
+    if links_left:
+        warnings.append(
+            f"{_plural(links_left, 'damaged share link')} cannot be matched to "
+            "a team and will remain. Such a link opens nothing, but it may "
+            "have belonged to a team that is erased with your account."
         )
     if counts["games"]:
         warnings.append(
@@ -975,7 +983,7 @@ def _delete_local_data(user_id: str, plan: Dict[str, Any]) -> Dict[str, Any]:
             "have another member by now and are kept", len(teams_kept))
     cascaded_team_ids = [team_id for team_id in planned if team_id not in teams_kept]
     for position, team_id in enumerate(cascaded_team_ids):
-        team_counts, _ = _erase_team_for_account(
+        team_counts, _, _ = _erase_team_for_account(
             team_id, cascaded_team_ids, cascaded_team_ids[:position], dry_run=False)
         for key, value in team_counts.items():
             erased[key] += value

@@ -228,6 +228,40 @@ def test_unlink_and_delete(data):
     assert not list((data / "events").glob("*.json"))
 
 
+def test_deleting_the_event_deletes_its_share_links(data):
+    """The plan says so, and the links to the event's games stay."""
+    run(data, "group", "--team", "Team B", "--event", "SL", "--games", "g1", "--yes")
+    eid = only_event(data)["id"]
+    links = {
+        "share_aaaaaaaaaaaa": {"kind": "event", "eventId": eid, "hash": "a" * 12},
+        "share_bbbbbbbbbbbb": {"kind": "game", "gameId": "g1", "hash": "b" * 12},
+    }
+    (data / "shares").mkdir(exist_ok=True)
+    for share_id, link in links.items():
+        (data / "shares" / f"{share_id}.json").write_text(json.dumps(
+            dict(link, id=share_id, teamId="Team-B-abcd", revokedAt=None, expiresAt=None)))
+    look_up_file = data / "shares" / "_index.json"
+    look_up_file.write_text(json.dumps({
+        "byHash": {"a" * 12: "share_aaaaaaaaaaaa", "b" * 12: "share_bbbbbbbbbbbb"},
+        "byGame": {"g1": ["share_bbbbbbbbbbbb"]},
+        "byEvent": {eid: ["share_aaaaaaaaaaaa"]}}))
+
+    def stored():
+        return sorted(p.stem for p in (data / "shares").glob("share_*.json"))
+
+    plan = run(data, "unlink", "--event", eid, "--all", "--delete-event")
+    assert plan.returncode == 0, plan.stderr
+    assert "DELETE the event, and the share links to it" in plan.stdout
+    assert stored() == sorted(links)
+
+    r = run(data, "unlink", "--event", eid, "--all", "--delete-event", "--yes")
+    assert r.returncode == 0, r.stderr
+    assert stored() == ["share_bbbbbbbbbbbb"]
+    assert json.loads(look_up_file.read_text()) == {
+        "byHash": {"b" * 12: "share_bbbbbbbbbbbb"},
+        "byGame": {"g1": ["share_bbbbbbbbbbbb"]}, "byEvent": {}}
+
+
 def test_group_refuses_what_an_event_has_no_room_for(data):
     """An event's list has a limit (storage/event_storage.py). A game that
     does not fit is not linked, and its own record is not changed either."""

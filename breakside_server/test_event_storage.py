@@ -23,7 +23,9 @@ def isolate_test_data(tmp_path):
     import config
     importlib.reload(config)
 
-    from storage import event_storage
+    # share_storage too: deleting an event deletes its share links.
+    from storage import event_storage, share_storage
+    importlib.reload(share_storage)
     importlib.reload(event_storage)
 
     yield test_data_dir
@@ -33,9 +35,10 @@ def isolate_test_data(tmp_path):
     else:
         os.environ.pop("BREAKSIDE_DATA_DIR", None)
 
-    # Reload again so config/event_storage module state points back at the
-    # default data dir instead of this test's (soon to be pruned) tmp_path.
+    # Reload again so the module state points back at the default data dir
+    # instead of this test's (soon to be pruned) tmp_path.
     importlib.reload(config)
+    importlib.reload(share_storage)
     importlib.reload(event_storage)
 
 
