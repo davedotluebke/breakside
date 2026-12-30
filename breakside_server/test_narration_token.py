@@ -194,7 +194,11 @@ class TestNoTestReachesAProvider:
     def test_a_mint_without_a_fake_provider_is_stopped(self, client, monkeypatch):
         """The suite's own net (conftest.no_narration_provider_network): a
         test that forgets to fake the provider fails, it does not spend a
-        real key."""
+        real key. It holds in a run that asks for the live evaluations too:
+        only the tests marked live_llm are let through."""
+        # Not left to the net alone: without it this test would be the one
+        # that sends something.
+        assert narration._transport is not None
         monkeypatch.setenv("OPENAI_API_KEY", OPENAI_KEY)
         with pytest.raises(RuntimeError, match="do not contact a narration provider"):
             mint(client)

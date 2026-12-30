@@ -46,7 +46,7 @@ def no_supabase_network(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def no_narration_provider_network(monkeypatch):
+def no_narration_provider_network(request, monkeypatch):
     """No test reaches a speech or model provider.
 
     A developer's shell may well export the real keys, and a narration route
@@ -56,18 +56,17 @@ def no_narration_provider_network(monkeypatch):
     that refuses to open a connection. A test of what is sent to a provider
     puts a fake one in its place.
 
-    The opt-in evaluations against the real providers
-    (``NARRATION_LIVE_TESTS=1``) are the one exception: they exist to make
-    those calls.
+    The evaluations marked ``live_llm`` are the one exception: they exist to
+    make those calls, and skip themselves unless ``NARRATION_LIVE_TESTS=1``
+    asks for them. Every other test in a run with that flag is still kept
+    from the providers.
     """
-    import os
-
     import httpx
 
     import narration
     import narration_common
 
-    if os.getenv("NARRATION_LIVE_TESTS", "").lower() in ("1", "true", "yes"):
+    if request.node.get_closest_marker("live_llm") is not None:
         yield
         return
 
