@@ -34,9 +34,9 @@ Design: ARCHITECTURE.md § How much an account or a team may make or use,
 - [ ] **Try the take-over question on a real tablet (Dave):** record with no
       signal as one account, close the app, sign in as another. The question
       should name the number of changes.
-- [ ] **Google sign-in, the way back** (branch `google-sign-in-return`, on
-      staging, not merged): waits for a real Google sign-in on staging from
-      the landing page, from an invite link, and from an iPhone's home screen.
+- [x] Coming back from Google: a page takes a session from its address only as
+      the answer to a sign-in started in the same browser. Tried with a real
+      Google account on staging; see § Sign-in mail links.
 - [ ] A limit's sentence is not shown everywhere: a refused share link says
       "check your connection", and a refused event shows the raw answer.
 - [ ] When the server refuses the request that works a narration out, the app
@@ -319,12 +319,14 @@ docs/sign-in-mail-templates.md.
       (`/landing/confirm.html`) and is finished there on the press of a
       button. A real reset link was finished end to end on staging on
       2026-12-29.
-- [ ] A session in an address is taken only as the answer to a Google
+- [x] A session in an address is taken only as the answer to a Google
       sign-in started in the same browser, so links from Supabase's own mail
       templates are no longer taken (ARCHITECTURE.md § Coming back from a
-      sign-in). To try with a real Google account, on staging first: the
-      landing page's button, an invite's, the app's own sign-in screen, and
-      each from an app installed on an iPhone's home screen. The address
+      sign-in). Tried with a real Google account on staging on 2026-12-29,
+      and it worked: from the landing page, from an invite link, and from the
+      app on an iPhone's home screen. The app's own sign-in screen, which
+      shows only when a sign-in has failed or the landing page cannot be
+      loaded, was tried there up to Google's page and back. The address
       Google's answer comes back to has a query (`/?signin=…`), which the
       Supabase project's Redirect URLs have to accept for every copy of the
       site but the main one.
