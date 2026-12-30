@@ -520,6 +520,31 @@ test('an address says to the reader what it says to the sign-in library', () => 
     assert.ok(sessions > 500 && tagged > 200, `too few of the addresses say anything: ${sessions} sessions, ${tagged} tagged`);
 });
 
+for (const [name, copy] of COPIES) {
+    test(`${name}: the answer is read as it comes, whatever the page's own address said of a sign-in`, () => {
+        // The page's query goes along and comes back beside the answer, and
+        // the library reads the query over the fragment: a name of its own
+        // left in there would count for more than the answer's.
+        const names = ['access_token', 'refresh_token', 'expires_in', 'expires_at', 'token_type',
+            'provider_token', 'provider_refresh_token', 'error', 'error_code', 'error_description', 'type'];
+        const answer = askTheLibrary(`/landing/join.html${SESSION}`);
+        assert.deepEqual(Object.keys(answer).sort(), ['access_token', 'expires_in', 'refresh_token', 'token_type']);
+        for (const own of [
+            ...names.map(one => `${one}=1`), ...names.map(one => `${one}=`), names.map(one => `${one}=1`).join('&'),
+            'type=a&type=b', 'refresh%5Ftoken=1', 't%79pe=1', '&&type=1',
+        ]) {
+            const storage = storageWith();
+            const page = `https://site.test/landing/join.html?${own}&code=ABCD1234&${own}&api=http%3A%2F%2Flocalhost%3A8005`;
+            const { pathname, search } = new URL(copy.noteStarted(page, storage, NOW));
+            const { signin, code, api, ...read } = askTheLibrary(pathname + search + SESSION);
+            assert.deepEqual(read, answer, own);
+            // The invite, and what else is not a sign-in's, stay.
+            assert.deepEqual([code, api], ['ABCD1234', 'http://localhost:8005'], own);
+            assert.equal(copy.settle(copy.read(SESSION, search), storage, NOW).take, true, own);
+        }
+    });
+}
+
 test('the landing pages take the result off the address as soon as the library has it', async () => {
     const user = { id: 'account-a', email: 'a@example.org', aud: 'authenticated', app_metadata: {}, user_metadata: {} };
     const part = value => Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -552,6 +577,16 @@ test('the landing pages take the result off the address as soon as the library h
     assert.deepEqual(taken.requests, ['/user']);
     // In place: the browser's history has no entry with the session in it.
     assert.deepEqual(taken.addressChanges, [CLEAN]);
+
+    // Whatever else the page was opened with: the session on the device is
+    // the answer's, and all of it.
+    const other = new URL(noteSignInStarted('https://site.test/landing/join.html?code=ABCD1234&refresh_token=refresh-b', storage, Date.now()));
+    const same = open(other.pathname + other.search + session, { storage, service: knows });
+    assert.equal(await same.signedIn(), 'account-a');
+    assert.deepEqual(same.requests, ['/user']);
+    const kept = same.storage.keys().map(key => same.storage.getItem(key)).join();
+    assert.match(kept, /refresh-a/);
+    assert.doesNotMatch(kept, /refresh-b/);
 
     // The same with no connection: nobody is signed in, and the address is as clean.
     const dropped = open(back(storage) + session, { storage });

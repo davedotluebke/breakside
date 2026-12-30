@@ -95,12 +95,17 @@
     // with a session in the address, and get the address it is to come back
     // to: `page`, a whole address, with the note's value in its query. A
     // second press replaces the note of the first. `now` is in milliseconds.
+    //
+    // The page's query goes along and comes back beside the answer, and the
+    // library reads the query over the answer. So the names it reads a result
+    // from are taken out first, and the answer is all it finds.
     function noteStarted(page, storage, now) {
         var mark = madeUpValue();
         try {
             storage.setItem(STARTED_KEY, JSON.stringify({ mark: mark, at: now }));
         } catch (_) { /* storage off: the answer will not be taken, and the page says so */ }
         var back = new window.URL(page);
+        RESULT_NAMES.concat('type').forEach(function (name) { back.searchParams.delete(name); });
         back.searchParams.set(MARK, mark);
         back.hash = '';     // where the answer goes
         return back.href;

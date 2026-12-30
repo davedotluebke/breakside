@@ -214,6 +214,32 @@ test.describe('A visitor who signs in on the page', () => {
     expect(joined).toEqual([]);
   });
 
+  test('with Google, and comes back some other way: is shown the invite, and joins nothing', async ({ page }) => {
+    // They left for Google, went back, signed in without it, and opened the
+    // invite again: the page has its note that Google was chosen for this
+    // invite, and somebody is signed in, but there is no answer from Google.
+    const { joined } = await setUp(page, { accept: ['correct horse battery'] });
+    const ready = settled(page);
+    await page.goto(`/landing/join.html?code=ABCD1234&${API}`);
+    await ready;
+    const note = () => page.evaluate(() => localStorage.getItem('pendingInviteCode'));
+    await page.route('**/auth/v1/authorize?**', route => route.abort('aborted'));
+    const left = page.waitForRequest('**/auth/v1/authorize?**');
+    await page.click('#googleSignInBtn');
+    await left;
+    await signInInThisTab(page, 'sam@example.org', 'correct horse battery');
+    expect(await note()).not.toBeNull();
+
+    const again = settled(page);
+    await page.goto(`/landing/join.html?code=ABCD1234&${API}`);
+    await again;
+    await expect(page.locator('#userEmailDisplay')).toHaveText('sam@example.org');
+    await expect(page.locator('#joinTeamBtn')).toBeEnabled();
+    await aMoment(page);
+    expect(joined).toEqual([]);
+    expect(await note()).toBeNull();
+  });
+
   test('with Google, for one invite: does not join another opened afterwards', async ({ page }) => {
     const { joined } = await setUp(page, { google: 'sam@example.org' });
     const ready = settled(page);

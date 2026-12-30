@@ -119,6 +119,10 @@ function madeUpValue() {
  * with the note's value in its query. Call it right before the visitor is
  * sent away, from the button they pressed, and give the result to the sign-in
  * library as its redirectTo. A second press replaces the note of the first.
+ *
+ * The page's query goes along and comes back beside the answer, and the
+ * library reads the query over the answer. So the names it reads a result
+ * from are taken out first, and the answer is all it finds.
  * @param {string} page      the page the answer belongs to, as a whole address
  * @param {Storage} storage  localStorage: the answer comes back as a fresh load
  * @param {number} now       milliseconds
@@ -130,6 +134,7 @@ export function noteSignInStarted(page, storage, now) {
         storage.setItem(SIGN_IN_STARTED_KEY, JSON.stringify({ mark, at: now }));
     } catch (_) { /* storage off: the answer will not be taken, and the page says so */ }
     const back = new URL(page);
+    for (const name of [...RESULT_NAMES, 'type']) back.searchParams.delete(name);
     back.searchParams.set(SIGN_IN_MARK, mark);
     back.hash = '';     // where the answer goes
     return back.href;
