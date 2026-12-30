@@ -308,6 +308,8 @@ def save_game_version(game_id: str, game_data: dict,
         for document in (existing, game_data):
             if isinstance(document, dict):
                 tombstones.refuse_if_closed(document.get("teamId"))
+        if new_game:
+            _take_leftover_links(game_id)
 
         game_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -353,8 +355,6 @@ def save_game_version(game_id: str, game_data: dict,
             # merge_pending_lines=False restore (snapshot written verbatim).
             final_data = game_data
 
-        if new_game:
-            _take_leftover_links(game_id)
         path = _write_game_version(game_dir, versions_dir, current_file,
                                    game_id, final_data)
 
