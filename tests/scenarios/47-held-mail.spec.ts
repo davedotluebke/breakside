@@ -51,9 +51,9 @@ async function teamWithLists(page: Page): Promise<string> {
 }
 
 /** Hand the backend a message as a mail service would; answers what became of it. */
-async function receive(request: APIRequestContext, to: string, subject: string, text = 'Is practice on tonight?', name = STRANGER.name) {
+async function receive(request: APIRequestContext, to: string, subject: string, text = 'Is practice on tonight?', name = STRANGER.name, email = STRANGER.email) {
   const raw = [
-    `From: ${name} <${STRANGER.email}>`,
+    `From: ${name} <${email}>`,
     `To: ${to}`,
     `Subject: ${subject}`,
     'Date: Tue, 29 Dec 2026 18:00:00 +0000',
@@ -257,6 +257,41 @@ test.describe('held messages', () => {
     await expect(latest).toContainText('Practice');
     await expect(latest).toContainText('to 2 recipients');       // Nora, and the sender
     expect(answers, 'both questions were asked').toEqual([]);
+  });
+
+  test('an address saved in place in the directory changes what the row says, and closes nothing', async ({ page, request }) => {
+    const slug = await teamWithLists(page);
+    await receive(request, `${slug}@${DOMAIN}`, 'Practice');
+    await receive(request, `${slug}@${DOMAIN}`, 'Something else', 'Hello.', 'Zoe', 'zoe@example.com');
+    await openEmailLists(page);
+    const nora = page.locator('[data-section="directory"] .member-item', { hasText: 'nora@example.com' });
+    await nora.locator('[data-action="edit-contact"]').click();
+    const message = page.locator('.mail-held', { hasText: 'Practice' });
+    await expect(message.locator('.mail-reason')).toHaveText('Sender not in the directory');
+    await message.locator('[data-action="preview-held"]').click();
+    await expect(message.locator('.mail-held-preview')).toHaveText('Is practice on tonight?');
+    const other = page.locator('.mail-held', { hasText: 'Something else' });
+    await other.evaluate(row => row.setAttribute('data-test-same-row', ''));
+
+    // It was Nora, from a second address, which is added to her entry.
+    const emails = page.locator('.mail-contact-editor input[name="emails"]');
+    await emails.fill(`nora@example.com, ${STRANGER.email}`);
+    await emails.press('Tab');
+    await expect(message.locator('.mail-reason')).toHaveText('Sender was not active in the directory when it came');
+    await expect(message.locator('[data-action="release-add"]')).toHaveCount(0);
+    await expect(message.locator('.mail-held-preview')).toBeVisible();
+    await expect(message.locator('.mail-held-preview')).toHaveText('Is practice on tonight?');
+    await expect(emails, 'her entry is still being edited').toBeVisible();
+    await expect(other.locator('.mail-reason')).toHaveText('Sender not in the directory');
+
+    // And taken out again.
+    await emails.fill('nora@example.com');
+    await emails.press('Tab');
+    await expect(message.locator('.mail-reason')).toHaveText('Sender not in the directory');
+    await expect(message.locator('[data-action="release-add"]')).toHaveCount(1);
+    await message.locator('[data-action="preview-held"]').click();
+    await expect(message.locator('.mail-held-preview')).toBeHidden();
+    await expect(other, 'a row that says the same as before is not drawn again').toHaveAttribute('data-test-same-row', '');
   });
 
   test('a delivery the server will not make: its sentence, and the message stays', async ({ page, request }) => {

@@ -54,6 +54,8 @@ let directorySort = loadDirectorySort();
 // place (a full re-render would steal the focus mid-tab), so the set only
 // matters when something structural re-renders the screen.
 const openEditors = new Set();
+// Held messages as their rows were last drawn, by id: `{ item, html }`.
+const heldRows = new Map();
 // Directory search (teams/mailSearch.js). One box above the Directory and
 // Player addresses cards filters both; a query that is an address also asks
 // the server what the relay would do with mail from it (the lookup banner).
@@ -950,7 +952,8 @@ async function loadLog() {
     try {
         if (state.quarantineCount && qlist) {
             const q = await api('/quarantine');
-            qlist.innerHTML = q.items.length ? q.items.map(renderHeld).join('') : '<p class="info-message">Nothing held.</p>';
+            heldRows.clear();
+            qlist.innerHTML = q.items.length ? q.items.map(drawHeld).join('') : '<p class="info-message">Nothing held.</p>';
         }
         if (list) {
             const data = await api('/log?limit=40');
@@ -991,6 +994,30 @@ function renderHeld(item) {
                 <button class="icon-button remove-member-btn" data-action="discard" data-id="${escAttr(item.id)}" title="Discard"><i class="fas fa-trash"></i></button>
             </div>
         </div>`;
+}
+
+/** A held message's markup, kept to tell later whether a change to the directory changes it. */
+function drawHeld(item) {
+    const html = renderHeld(item);
+    heldRows.set(item.id, { item, html });
+    return html;
+}
+
+/**
+ * A held message's row says how its sender stands in the directory, and an
+ * address that is saved in place can change that. Only the rows it changes
+ * are drawn again, so that a button being pressed in another one stays where
+ * it is, and a message that is being read stays open.
+ */
+function redrawHeld() {
+    for (const { item, html } of [...heldRows.values()]) {
+        const find = () => document.querySelector(`[data-held-id="${CSS.escape(item.id)}"]`);
+        const row = find();
+        if (!row || renderHeld(item) === html) continue;
+        const preview = row.querySelector('.mail-held-preview');
+        row.outerHTML = drawHeld(item);
+        find().querySelector('.mail-held-preview').replaceWith(preview);
+    }
 }
 
 /** A sender's name as a button that looks them up in the directory search (plain text when the address is unknown). */
@@ -1476,13 +1503,14 @@ async function saveField(input) {
     }
 }
 
-/** Reflect a saved contact in `state` and in the row's summary, without re-rendering. */
+/** Reflect a saved contact in `state`, in the row's summary and in the held messages, without re-rendering. */
 function applyContactUpdate(contact, form) {
     const eventId = form?.dataset.event;
     const ev = eventId ? (state?.events || []).find(e => e.id === eventId) : null;
     const list = ev ? (ev.contacts || []) : (state?.contacts || []);
     const at = list.findIndex(c => c.id === contact.id);
     if (at >= 0) list[at] = { ...list[at], ...contact };
+    redrawHeld();
     const row = form?.closest('[data-contact-id]');
     if (!row) return;
     if (ev) {

@@ -1556,19 +1556,23 @@ taken out again, so a coach who asked for both gets both or neither.
 
 **What the screen says of it.** The server gives a reason as a key
 (`unverified-sender`, `team-hourly-limit`), and `teams/mailReasons.js`, pure
-and unit-tested, has the words: a label, which a held message and the
-activity log share, and for a held message a second line with what a coach
-should know before delivering it. A message is held for the first reason
-that applies: one that waits because its list is turned off can also be a
-stranger's, or one that nothing ties to the person it names. So that line
-says, whatever the reason, how a sender whom the server did not know
-(`knownSender`) stands in the directory, and when it could not be confirmed
-who sent the message (`senderCheck`). How the sender stands is looked up in
-the directory as it is now (`contactWith` in `teamMail.js`): the server
-takes mail only from active contacts, so that of a paused one is held like a
-stranger's, and a stranger may have been added since. Where the headers can
-be read in more than one way (`oddHeaders`), the address on the row need not
-be the writer's, and nothing is said of how it stands.
+and unit-tested, has the words: a label for every key, and for a held
+message a second line with what a coach should know before delivering it. A
+message is held for the first reason that applies: one that waits because
+its list is turned off can also be a stranger's, or one that nothing ties to
+the person it names. So that line says, whatever the reason, how a sender
+whom the server did not know (`knownSender`) stands in the directory, and
+when it could not be confirmed who sent the message (`senderCheck`).
+
+How the sender stands is looked up in the directory as it is now
+(`contactWith` in `teamMail.js`): the server takes mail only from active
+contacts, so that of a paused one is held like a stranger's, and a stranger
+may have been added since. A contact's field saves in place, without a new
+drawing of the screen, and the held rows whose words that changes follow it
+(`redrawHeld`). The activity log stays with the key's own label, which has
+to do for all of these. Where the headers can be read in more than one way
+(`oddHeaders`), the address on the row need not be the writer's, and nothing
+is said of how it stands.
 
 The unit test reads the keys out of `policy.py`, `relay.py` and `limits.py`,
 so one that is added there without words here fails it; a key the app does
