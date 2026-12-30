@@ -208,15 +208,29 @@ test.describe('held messages', () => {
 
   test('what it says of itself is shown as text, never as markup', async ({ page, request }) => {
     const slug = await teamWithLists(page);
-    await receive(request, `${slug}@${DOMAIN}`, 'Practice <b>tonight</b>', 'Is it <b>on</b>?', '"Morgan <b>Vale</b>"');
+    // The name and the address are also put into attributes, where a quote
+    // would be the end of the value.
+    const name = 'Morgan "MV" <b>Vale</b>';
+    const address = 'morgan"mv"<b>@example.com';
+    await receive(request, `${slug}@${DOMAIN}`, 'Practice <b>tonight</b>', 'Is it <b>on</b>?', `"${name.replace(/"/g, '\\"')}"`);
+    await page.route(/\/mail\/(quarantine|log)(\?|$)/, async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      for (const one of json.items || json.entries) one.from = address;
+      await route.fulfill({ response, json });
+    });
     await openEmailLists(page);
     const message = page.locator('.mail-held');
     await expect(message.locator('.member-name')).toHaveText('Practice <b>tonight</b>');
-    await expect(message.locator('.mail-link')).toContainText('Morgan <b>Vale</b>');
+    await expect(message.locator('.mail-link')).toHaveText(`${name} <${address}>`);
+    await expect(message.locator('.mail-link')).toHaveAttribute('data-email', address);
+    await expect(message.locator('[data-action="release-add"]')).toHaveAttribute('data-name', name);
+    await expect(message.locator('[data-action="release-add"]')).toHaveAttribute('data-from', address);
     await message.locator('[data-action="preview-held"]').click();
     await expect(message.locator('.mail-held-preview')).toHaveText('Is it <b>on</b>?');
-    await expect(page.locator('.mail-log')).toContainText('Morgan <b>Vale</b>');
     await expect(page.locator('.mail-log')).toContainText('Practice <b>tonight</b>');
+    await expect(page.locator('.mail-log .mail-link')).toContainText(name);
+    await expect(page.locator('.mail-log .mail-link')).toHaveAttribute('data-email', address);
     await expect(page.locator('#teamMailContent b')).toHaveCount(0);
   });
 
