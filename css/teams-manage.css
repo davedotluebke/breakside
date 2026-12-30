@@ -2386,8 +2386,27 @@
     vertical-align: middle;
 }
 
+/* A held message: its words beside its buttons while both have room, else
+   the buttons go below and each has the row's whole width. A subject or a
+   text can hold a word of any length, such as a link, so a long one breaks
+   instead of pushing the buttons off the screen. */
+.mail-held {
+    flex-wrap: wrap;
+}
+
+.mail-held .member-info {
+    flex: 1000 1 20em;
+    min-width: 0;
+}
+
 .mail-held .member-details {
     gap: 2px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.mail-held .mail-contact-actions {
+    flex: 1 1 auto;
 }
 
 .mail-reason {
@@ -2403,21 +2422,6 @@
     font-size: 0.85rem;
     max-height: 14em;
     overflow: auto;
-}
-
-/* On a phone the words of a held message have the row's whole width and its
-   buttons go below them. Beside the buttons, the text had a column of two or
-   three words. */
-@media (max-width: 520px) {
-    .mail-held {
-        flex-wrap: wrap;
-    }
-
-    .mail-held .member-info,
-    .mail-held .mail-contact-actions {
-        flex: 1 1 100%;
-        min-width: 0;
-    }
 }
 
 .mail-import summary {

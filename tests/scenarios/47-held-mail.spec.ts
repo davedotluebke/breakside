@@ -49,7 +49,7 @@ async function teamWithLists(page: Page): Promise<string> {
 }
 
 /** Hand the backend a message as a mail service would; answers what became of it. */
-async function receive(request: APIRequestContext, to: string, subject: string) {
+async function receive(request: APIRequestContext, to: string, subject: string, text = 'Is practice on tonight?') {
   const raw = [
     `From: ${STRANGER.name} <${STRANGER.email}>`,
     `To: ${to}`,
@@ -59,7 +59,7 @@ async function receive(request: APIRequestContext, to: string, subject: string) 
     'MIME-Version: 1.0',
     'Content-Type: text/plain; charset=utf-8',
     '',
-    'Is practice on tonight?',
+    text,
     '',
   ].join('\r\n');
   const response = await request.post(`${BACKEND_URL}/api/mail/dev/inbound`, {
@@ -152,15 +152,32 @@ test.describe('held messages', () => {
     });
     await expect(page.locator('#mailQuarantineSection .section-description')).toContainText('sooner when there is no room for more');
     await expect(page.locator('#teamMailContent')).toContainText('can be held too, for instance when it cannot be confirmed who sent it');
+  });
 
-    // On a phone the words have the row's width, and the buttons are below them.
-    await page.setViewportSize({ width: 375, height: 812 });
+  test('has room for its words beside its buttons, or the buttons go below; a long word breaks', async ({ page, request }) => {
+    const slug = await teamWithLists(page);
+    const link = `https://example.com/${'practice'.repeat(25)}`;
+    await receive(request, `${slug}@${DOMAIN}`, `Directions ${link}`, `The field is here: ${link}`);
+    await receive(request, `${slug}@${DOMAIN}`, 'Practice');
+    await openEmailLists(page);
+    const messages = page.locator('.mail-held');
+    await expect(messages).toHaveCount(2);
     for (const message of await messages.all()) {
-      const [row, words, buttons] = await Promise.all(
-        [message, message.locator('.member-details'), message.locator('.mail-contact-actions')].map(part => part.boundingBox()));
-      expect(words!.width).toBeGreaterThan(row!.width - 30);
-      expect(buttons!.y).toBeGreaterThanOrEqual(words!.y + words!.height);
-      expect(buttons!.x + buttons!.width, 'nothing sticks out of the row').toBeLessThanOrEqual(row!.x + row!.width);
+      await message.locator('[data-action="preview-held"]').click();
+      await expect(message.locator('.mail-held-preview')).toBeVisible();
+    }
+    for (const width of [320, 375, 521, 667, 844, 1280]) {
+      await page.setViewportSize({ width, height: 800 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth), `the page at ${width}`).toBeLessThanOrEqual(width);
+      for (const message of await messages.all()) {
+        const row = (await message.boundingBox())!;
+        const words = (await message.locator('.member-details').boundingBox())!;
+        expect(words.width, `the words at ${width}`).toBeGreaterThanOrEqual(Math.min(300, row.width - 30));
+        for (const button of await message.locator('button:visible').all()) {
+          const place = (await button.boundingBox())!;
+          expect(place.x + place.width, `${await button.getAttribute('data-action')} at ${width}`).toBeLessThanOrEqual(row.x + row.width);
+        }
+      }
     }
   });
 
