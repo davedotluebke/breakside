@@ -1288,8 +1288,12 @@ menu's Give Feedback dialog in `ui/feedbackDialog.js`) delivers to the same
 <help@<base>>` (the list domain when no base domain is set), To the support
 address, Reply-To the signed-in user, and our loop marker. The body is the
 user's text, then their name, email and user ID, then the diagnostics the
-client attached (version, device, team and game IDs, sync state; the dialog
-shows the user the exact list). Nothing is stored, the send included, so a
+client attached (version, device, team and game IDs, sync state). The dialog
+names every one of them in a sentence above its Send button, built from the
+object it sends (`describeIncluded()` in `utils/feedbackInfo.js`), with the
+values folded away below it; a line added to `buildDiagnostics()` needs words
+in `INCLUDED_WORDS`, and `privacy.html` lists the same details. Nothing is
+stored, the send included, so a
 bounce of the message marks no contact. Limits are in memory:
 5 per account per hour and 60 server-wide, a failed send gives its slot
 back. Refusals map to 400 / 429 / 503 (no `help=` forward) / 502 (provider),

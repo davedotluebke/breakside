@@ -6,10 +6,12 @@
  * (breakside_server/mail/feedback.py). It replaced a link to a GitHub
  * new-issue form, which most coaches and parents have no account for.
  *
- * What it sends besides the text is shown under "Included with your message"
- * before the user taps Send: app version, device, current team and game, and
- * sync state, so a report can be matched to the server's copy of the game.
- * The account's name and email are added by the server from the session.
+ * What it sends besides the text is said in a sentence above the Send button
+ * (describeIncluded), with each value one tap away under "See exactly what is
+ * sent": app version, device, current team and game, and sync state, so a
+ * report can be matched to the server's copy of the game. The sentence and
+ * the values are drawn from the one object that is sent. The account's name
+ * and email are added by the server from the session.
  *
  * Every failure (offline, expired sign-in, rate limit, server refusing)
  * keeps the typed text, saved as a draft on this device, and points at the
@@ -25,7 +27,7 @@ import { currentTeam, currentTeamRole } from '../store/storage.js';
 import { log } from '../utils/logger.js';
 import {
     FEEDBACK_EMAIL, MAX_MESSAGE_CHARS,
-    buildDiagnostics, buildMailtoUrl, describeFailure,
+    buildDiagnostics, buildMailtoUrl, describeFailure, describeIncluded,
 } from '../utils/feedbackInfo.js';
 
 const DRAFT_KEY = 'breakside_feedback_draft';
@@ -150,8 +152,12 @@ function showFeedbackDialog() {
         ? `We'll reply to ${email}.`
         : "We'll reply to the email address on your account.";
     el('feedbackAddress').textContent = FEEDBACK_EMAIL;
+    // What goes with the message: named in a sentence that is always in
+    // view, with the values themselves folded away below it.
+    const diagnostics = buildDiagnostics(snapshot());
+    el('feedbackIncluded').textContent = describeIncluded(diagnostics);
     el('feedbackDetails').open = false;
-    renderDetails(buildDiagnostics(snapshot()));
+    renderDetails(diagnostics);
     updateMailLink();
     updateCount();
     dialog.style.display = 'flex';

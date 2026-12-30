@@ -1472,6 +1472,14 @@
     flex-shrink: 0;
 }
 
+/* What goes with the message, always in view (ui/feedbackDialog.js). */
+.feedback-included {
+    margin: 0;
+    font-size: 0.82rem;
+    line-height: 1.4;
+    color: var(--text-secondary);
+}
+
 .feedback-details {
     font-size: 0.82rem;
     color: var(--text-secondary);
