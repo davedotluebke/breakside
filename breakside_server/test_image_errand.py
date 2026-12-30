@@ -12,6 +12,7 @@ import asyncio
 import base64
 import datetime
 import json
+import os
 import signal
 import socketserver
 import ssl
@@ -403,6 +404,32 @@ class TestItsTime:
                                timeout=20)
         assert ended.returncode == -signal.SIGALRM and ended.stdout == b""
         assert time.monotonic() - began < 10
+
+    @pytest.mark.parametrize("then", ["raise SystemExit(0)", "time.sleep(60)"],
+                             ids=["it ends", "it stays"])
+    def test_what_it_leaves_behind_is_not_waited_for_either(self, program, monkeypatch, tmp_path, then):
+        """The program starts nothing itself. If it did, what it started
+        would hold the pipe its answer comes through."""
+        monkeypatch.setattr(config, "IMAGE_FETCH_SECONDS", 0.5)
+        note = tmp_path / "left"
+        program(f'''
+            import subprocess, time
+            left = subprocess.Popen(["/bin/sleep", "60"])
+            open({str(note)!r}, "w").write(str(left.pid))
+            {then}
+        ''')
+        began = time.monotonic()
+        assert refusal("picture") == (504, TOO_SLOW)
+        assert time.monotonic() - began < 10
+        left = int(note.read_text())
+        for _ in range(100):
+            try:
+                os.kill(left, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("something the program started is still running")
 
     def test_the_server_ends_one_that_does_not_keep_its_time(self, program, monkeypatch):
         monkeypatch.setattr(config, "IMAGE_FETCH_SECONDS", 0.5)

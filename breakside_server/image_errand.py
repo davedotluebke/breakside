@@ -21,7 +21,9 @@ hand it the address, read its answer, and see that it has ended.
 """
 import json
 import logging
+import os
 import re
+import selectors
 import signal
 import subprocess
 import sys
@@ -66,6 +68,39 @@ def _limits() -> dict:
     }
 
 
+def _hear(pipe, until: float) -> bytes:
+    """What comes out of ``pipe`` until it is closed, no longer than
+    ``until`` and no more than one byte past what an answer may be."""
+    said = bytearray()
+    with selectors.DefaultSelector() as ready:
+        ready.register(pipe, selectors.EVENT_READ)
+        while len(said) <= _MAX_ANSWER_BYTES:
+            left = until - time.monotonic()
+            if left <= 0:
+                break
+            if ready.select(left):
+                piece = os.read(pipe.fileno(), 65536)
+                if not piece:
+                    break
+                said += piece
+    return bytes(said)
+
+
+def _end(process: subprocess.Popen) -> None:
+    """The program is gone after this, with anything it started. (It was
+    started as a group of its own, which keeps its number until ``wait``.)"""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass            # it has ended by itself
+    for pipe in (process.stdin, process.stdout):
+        try:
+            pipe.close()
+        except OSError:
+            pass
+    process.wait()
+
+
 def _run(order: dict) -> Tuple[bytes, int, bool]:
     """Start the program, give it its order and see it ended. What it said,
     how it ended (as ``subprocess`` counts it: below zero for a signal), and
@@ -76,23 +111,17 @@ def _run(order: dict) -> Tuple[bytes, int, bool]:
         _PROGRAM, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         env={}, cwd="/", start_new_session=True,
     )
-    clock = threading.Timer(seconds + 1, process.kill)
-    clock.daemon = True
-    clock.start()
     try:
         try:
             process.stdin.write(json.dumps(order).encode("ascii"))
             process.stdin.close()
         except OSError:
             pass        # it has ended already; how, is read below
-        said = process.stdout.read(_MAX_ANSWER_BYTES + 1)
+        said = _hear(process.stdout, started + seconds + 1)
     finally:
-        # Ended here in every case: with its answer out it is ending anyway,
-        # and one that said too much is not waited for.
-        clock.cancel()
-        process.kill()
-        process.stdout.close()
-        process.wait()
+        # In every case: with its answer out it is ending anyway, and one
+        # that said too much, or took too long, is not waited for.
+        _end(process)
     return said, process.returncode, time.monotonic() - started >= seconds
 
 
