@@ -1696,7 +1696,7 @@ below).
 - `POST /api/events` - Create a tournament event
 - `GET /api/events/{event_id}` - Get an event
 - `PUT /api/events/{event_id}` - Update an event (name, defaults, roster, `phases`)
-- `DELETE /api/events/{event_id}` - Delete an event (games become standalone)
+- `DELETE /api/events/{event_id}` - Delete an event and its share links (its games become standalone, and keep theirs: § Share Links, "How long a link lasts")
 
 #### Players
 - `POST /api/players` - Create a player, or update one by ID
@@ -1898,9 +1898,9 @@ by taking out whatever is still filed under that team's or that account's ID,
 so the index does not name it afterwards.
 
 The share links' one files a link under its hash, which is what a guest's
-request brings, and under the game or the event it opens. Deleting a game
-deletes its links, the records and what is filed about them (§ Share Links,
-"How long a link lasts").
+request brings, and under the game or the event it opens. Deleting a game or
+an event deletes its links, the records and what is filed about them (§ Share
+Links, "How long a link lasts").
 
 ### Roster Snapshots
 
@@ -3696,8 +3696,9 @@ existed read as game shares; the index gains a `byEvent` bucket), so nothing
 in the routing table above changes. `POST /api/events/{id}/share` mints one
 (coach of the event's team; default expiry 31 days, since an event is
 reviewed in the weeks after it); `GET /api/events/{id}/shares` lists them;
-revoke is the shared `DELETE /api/shares/{id}`. The team erase cascade
-removes them with the event.
+revoke is the shared `DELETE /api/shares/{id}`. They go with the event,
+whether it is deleted by itself or with its team ("How long a link lasts",
+below).
 
 What the public endpoints answer, for an event hash:
 
@@ -3746,10 +3747,8 @@ the Export dialog. `test_shares.py::TestEventShares` pins the server
 contract; `tests/unit/eventShare.test.mjs` the pure helpers.
 
 **How long a link lasts.** Until its date passes or a coach turns it off
-(410 from then on), or until the game or the event it opens is deleted. A
-deleted game's links are a 404, whatever state they were in: nothing is kept
-about them. The records of an event's links stay when the event is deleted,
-so a link to it is a 404 if it was good and still a 410 if it was not.
+(410 from then on), or until the game or the event it opens is deleted. From
+then on it is a 404, whatever state it was in: nothing is kept about it.
 
 - *A game's own links go with the game.* Deleting a game deletes its share
   records and what the look-up file has about them, the links that had run
@@ -3775,17 +3774,24 @@ so a link to it is a 404 if it was good and still a 410 if it was not.
   before, and an event whose games are all deleted is a page with no games.
   A game that is stored again and names the event is on the list again, and
   so on the page.
+- *An event's links go with the event.* Deleting an event deletes the links to
+  it in the same way (`share_storage.delete_event_shares`, called by
+  `event_storage.delete_event`, so a team erase does it for each of the team's
+  events). The event's games stay, and so do the links to them. Here the links
+  go first and the event after them. A delete that fails in between then leaves
+  an event, which can be deleted again, and not links to an event that is gone,
+  which no request could reach: unlike a game, an event is never stored again
+  under its old ID.
 
-Which links are a game's is read from the records themselves, since the
-look-up file is worked out from them; a record that cannot be read goes by
-where the look-up file has it. The records go before their entries, so a
-delete that stops between the two leaves entries that lead nowhere and not a
+Which links are a game's or an event's is read from the records themselves,
+since the look-up file is worked out from them; a record that cannot be read
+goes by where the look-up file has it. The records go before their entries, so
+a delete that stops between the two leaves entries that lead nowhere and not a
 link that opens something. Whatever changes or deletes a stored record holds
 one lock from reading it to writing it (`share_storage.records_lock`), so a
 record that is being changed (a link turned off, a deleted account's ID taken
-out) while its game is deleted is not written back.
-`test_share_links_after_delete.py` pins all of this but the event's own
-records.
+out) while its game or its event is deleted is not written back.
+`test_share_links_after_delete.py` pins all of this.
 
 **Public listing exists but is disabled (2026-09-07).** The share flow once
 had a second, separate opt-in: `POST /api/games/{id}/share?listed=true` (a
