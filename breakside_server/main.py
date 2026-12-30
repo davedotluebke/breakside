@@ -11,6 +11,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -26,6 +28,7 @@ try:
     from storage.mail_storage import purge_expired_quarantine_everywhere
     from storage.tombstones import TeamClosed
     from auth.dependencies import team_closed_error
+    from json_response import SafeJSONResponse
     import account_deletion
     from narration import router as narration_router
     from narration_lineup import router as narration_lineup_router
@@ -43,6 +46,7 @@ except ImportError:
     from breakside_server.storage.mail_storage import purge_expired_quarantine_everywhere
     from breakside_server.storage.tombstones import TeamClosed
     from breakside_server.auth.dependencies import team_closed_error
+    from breakside_server.json_response import SafeJSONResponse
     from breakside_server import account_deletion
     from breakside_server.narration import router as narration_router
     from breakside_server.narration_lineup import router as narration_lineup_router
@@ -141,6 +145,9 @@ app = FastAPI(
     # of whoever wrote the request. No route here is spelled with a slash at
     # the end, and the app asks for none that way.
     redirect_slashes=False,
+    # An answer made from a stored document is written even when the
+    # document holds a value JSON cannot carry (json_response.py).
+    default_response_class=SafeJSONResponse,
 )
 
 # CORS middleware.
@@ -156,8 +163,10 @@ app.add_middleware(
     # governs what the browser may *send*, and JS can only read a response
     # header if it is CORS-safelisted or named here. X-Game-Stamp is neither
     # safelisted nor covered by the wildcard above, so without this the header
-    # arrives on the wire and reads back as null in fetch().
-    expose_headers=["X-Game-Stamp", "X-Game-Play"],
+    # arrives on the wire and reads back as null in fetch(). Retry-After is
+    # here for the same reason: an answer that says "not now" says when, and
+    # the app can only wait that long if it may read the header.
+    expose_headers=["X-Game-Stamp", "X-Game-Play", "Retry-After"],
 )
 
 
@@ -205,6 +214,14 @@ def _cors_headers_for_error(request: Request, allowed_origins=None) -> dict:
         headers["Access-Control-Allow-Origin"] = origin
         headers["Vary"] = "Origin"
     return headers
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_handler(request: Request, exc: RequestValidationError):
+    """FastAPI's own answer to a request in the wrong form, as it would give
+    it. It repeats the value that was wrong, which can be one that the plain
+    way has no form for (json_response.py)."""
+    return SafeJSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
 
 
 @app.exception_handler(TeamClosed)

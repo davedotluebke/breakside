@@ -17,6 +17,9 @@
 # from it resolves to whatever PyPI serves that day — a set nobody has tested.
 # Install from THIS file. Upgrade deliberately, and re-run the suite.
 #
+# 2026-12-29: Pillow 12.3.0 -> 13.0.0, alone. Nothing else in the set requires
+# it; the full backend suite passes on this file's versions with it.
+#
 # Note: `soundfile` is absent by design — it is a test-only dep (narration audio
 # scenarios) and is not installed in production.
 #
@@ -37,7 +40,7 @@ httpx==0.28.1
 idna==3.11
 iniconfig==2.1.0
 packaging==25.0
-pillow==12.3.0
+pillow==13.0.0
 pluggy==1.5.0
 pycparser==2.23
 pydantic==2.10.6

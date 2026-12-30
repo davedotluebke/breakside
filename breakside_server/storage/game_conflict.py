@@ -53,10 +53,14 @@ def play_token(game: Optional[dict]) -> str:
     anyone recording play (a Line Coach's lines, a squad PATCH, End
     Scrimmage), and a token that moved with them would call every such
     write a divergence.
+
+    Points stored before text was mended on the way in (document_checks.py)
+    can hold half of a character pair, which has no UTF-8 form of its own;
+    ``surrogatepass`` gives it one. Whole text hashes as it always did.
     """
     points = (game or {}).get("points") or []
     blob = json.dumps(points, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(blob.encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
 def _list(value: Any) -> list:

@@ -26,21 +26,30 @@ import logging
 import os
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from ._config import config
 
 logger = logging.getLogger(__name__)
 
 
-def atomic_write_json(path, data: Any, indent: int = 2) -> None:
-    """Write ``data`` as JSON to ``path`` atomically (temp file + os.replace)."""
+def atomic_write_json(path, data: Any, indent: Optional[int] = None) -> None:
+    """Write ``data`` as JSON to ``path`` atomically (temp file + os.replace).
+
+    Compact unless ``indent`` is given: no line breaks, no indentation, no
+    space after a separator. These files are read by programs. An indented
+    file also grows with how deeply its content is nested, not only with how
+    much content there is, and the size of a stored document should follow
+    from the size of what was sent. ``indent`` is for a file a person is
+    meant to open.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         with open(tmp, "w") as f:
-            json.dump(data, f, indent=indent)
+            json.dump(data, f, indent=indent,
+                      separators=(",", ":") if indent is None else None)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)  # atomic on POSIX

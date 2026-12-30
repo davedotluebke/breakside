@@ -169,6 +169,14 @@ RELEASE_COOLDOWN_SECONDS = 60
 # Track all coaches polling each game: {game_id: {user_id: last_ping_datetime}}
 _connected_coaches: Dict[str, Dict[str, datetime]] = {}
 
+# The three tables above get an entry for every game anyone looks at, and
+# each is otherwise tidied only when that same game is looked at again. So
+# that a game nobody returns to does not stay in memory until the next
+# restart, all of them are swept now and then (see _sweep_locked): at most
+# once in this many seconds, on the way through a ping or a status read.
+SWEEP_INTERVAL_SECONDS = 60
+_last_sweep: Optional[datetime] = None
+
 
 # =============================================================================
 # Helper Functions
@@ -229,6 +237,42 @@ def _auto_approve_handoff(state: ControllerState) -> None:
     state["pendingHandoff"] = None
 
 
+def _sweep_locked(now: datetime) -> None:
+    """Forget what has run out, for every game at once. Caller holds _lock.
+
+    None of it is missed. A coach who has not pinged within the stale
+    timeout is already left out of every count and list; a game whose roles
+    have all lapsed and which has no handoff pending reads the same as a
+    game with no entry; a release older than its cooldown is ignored. One
+    thing can come sooner than it would: a handoff whose time is up is
+    approved here (``_clean``), where it otherwise waits for the next look
+    at its game.
+    """
+    global _last_sweep
+    if _last_sweep is not None and (now - _last_sweep).total_seconds() < SWEEP_INTERVAL_SECONDS:
+        return
+    _last_sweep = now
+
+    cutoff = now - timedelta(seconds=STALE_TIMEOUT_SECONDS)
+    for game_id in list(_connected_coaches):
+        coaches = _connected_coaches[game_id]
+        live = {uid: info for uid, info in coaches.items() if info["lastPing"] > cutoff}
+        if live:
+            _connected_coaches[game_id] = live
+        else:
+            del _connected_coaches[game_id]
+
+    for game_id in list(_controller_states):
+        state = _controller_states[game_id]
+        _clean(state)
+        if not (state.get("activeCoach") or state.get("lineCoach") or state.get("pendingHandoff")):
+            del _controller_states[game_id]
+
+    for key in list(_recent_releases):
+        if (now - _recent_releases[key]).total_seconds() >= RELEASE_COOLDOWN_SECONDS:
+            del _recent_releases[key]
+
+
 def _clean(state: ControllerState) -> None:
     """
     Drop stale role claims and auto-approve an expired handoff.
@@ -266,6 +310,7 @@ def get_controller_state(game_id: str) -> ControllerState:
         Current controller state (copy, safe to modify)
     """
     with _lock:
+        _sweep_locked(datetime.now())
         state = _controller_states.get(game_id, _get_empty_state())
 
         _clean(state)
@@ -671,6 +716,7 @@ def record_coach_ping(
     instance_id = _usable_instance_id(instance_id)
     with _lock:
         now = datetime.now()
+        _sweep_locked(now)
         if game_id not in _connected_coaches:
             _connected_coaches[game_id] = {}
 

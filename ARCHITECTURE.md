@@ -1555,6 +1555,11 @@ breakside_server/
 ├── narration.py         # AI narration router (token + finalize endpoints)
 ├── mail/                # Team mailing lists: addresses, policy, rewrite, transport, relay, inbound poller
 ├── validation.py        # ID validation
+├── document_checks.py   # The shape of a game, team, player or event a client sends (§ What the server takes from a client)
+├── public_view.py       # What a share link shows, field by field and form by form (§ Share Links)
+├── json_response.py     # The API's JSON answer, written even when a stored document holds a value JSON cannot carry
+├── image_errand.py      # The process each team-icon errand runs in (§ Team icon fetch)
+├── image_fetch.py       # The errand itself: fetch a picture, make an icon (§ Team icon fetch)
 ├── requirements.txt     # Python dependencies
 │
 ├── routers/             # API endpoints, one APIRouter per group
@@ -1665,7 +1670,7 @@ below).
 #### Games
 - `POST /api/games/{game_id}/sync` - Sync complete game state
 - `GET /api/games/{game_id}` - Get current game state
-- `GET /api/games` - List all games (list metadata includes each game's `phase`)
+- `GET /api/games` - List the games of the caller's teams (list metadata includes each game's `phase`)
 - `PATCH /api/games/{game_id}/phase` - Update only a game's `phase` label (retroactive event-phase labeling). Metadata-only write — does **not** create a version backup like a full sync does
 - `DELETE /api/games/{game_id}` - Delete a game, with its version backups and its share links, and take it off its event's list (§ Share Links, "How long a link lasts")
 
@@ -1810,6 +1815,8 @@ function generateShortId(name) {
 - On sync, if ID exists with different data, append 2 more chars
 - Example: `Alice-7f3a` collides → try `Alice-7f3a2b`
 - Extremely rare with 4-char hash (1 in 1.6M chance per name)
+
+**What the server takes as an ID** (`breakside_server/validation.py` `is_valid_id`, the one rule for every kind): text of 1 to 200 characters (`MAX_ID_CHARS`), letters, digits, `_` and `-` only, not starting with `_` (the server keeps its own files under such names), and not the name of something every JavaScript object inherits (`__proto__`, `constructor`, `toString` and the like), since IDs are used as object keys in the app. Anything else in a path or a body is a `400`; in a stored list it is passed over. A game's ID is made of its date, both team names and a time stamp, so the limit allows the two names about 170 characters together.
 
 ### point.players entries: names OR ids (data eras)
 
@@ -2338,6 +2345,57 @@ sync still succeeds — `current.json` is written and the client gets a normal
 and since the app now attaches CORS headers to unhandled 500s (exception
 handler in `main.py`), the browser sees a real 500 instead of an opaque
 network `TypeError` the sync layer would misread as "offline".
+
+### What the server takes from a client
+
+A game, team, player or event arrives as a whole JSON document, written by whatever copy of the app a coach has open, including one that has been off line for a week. The server stores most of it without reading it. Three rules decide what happens to the rest (`breakside_server/document_checks.py`, pure code: no storage, no web framework):
+
+1. **A wrong type where the server reads is refused.** The server reads a game's `points`, each point's `players` and `possessions`, each possession's `events`, the names in an event, the roster snapshot, `team`, `opponent` and `teamId`; a team's `name` and `teamSymbol`; a player's `name`, `nickname` and `number`; an event's `name` and `phases`. One of those in a form the app never writes (a number where a list belongs, an object where a name belongs) gets a `400` that names the field, and nothing is written. No copy of the app sends such a document, and before this rule one of them stored was a fault on every later read of that game.
+2. **Length, and a field the server does not need, never refuse a whole document.** The sync queue sends whole documents again, tries five times and then sets the change aside (§ Offline Support), so a refusal there loses a coach's work. Text that is too long is cut. An `eventId` that is not an ID, or that names another team's event, is left out (one that names an event the server has not seen yet is kept: an event made off line can arrive after its games). A `phase` or `scrimmageName` that is not text, a `gender` the app does not write, a team icon that is not an inline PNG, JPEG, GIF or WebP are left out. The write goes through, and the server logs what it did by field name and length, never by value. Three bounds are the exception and do refuse, because nothing can be cut to fit them: a document nested more than `MAX_JSON_DEPTH` deep, an ID longer than `MAX_ID_CHARS` (a game's ID is made from both teams' names, so two very long names can reach it), and a roster of more than 500 players.
+3. **A value that has no form in an answer is replaced** (`settle`). A key with the name of something every JavaScript object inherits (`__proto__`, `constructor` and the like) is removed at every level. Half of a character pair becomes U+FFFD: text cut by a count of UTF-16 units, as the app cuts some of its labels (`.slice(0, 20)`), can end in the first half of an emoji, and that half has no form in UTF-8. A number that is not finite becomes null, which is what a browser writes for one.
+
+An edit that arrives without a name keeps the name the record has; a new record without one is refused.
+
+**One line of text** (`clean_line`) is what a name, a nickname, a symbol, a jersey number and a phase label are stored as: a run of control characters or line breaks becomes one space, so that a name pasted from a spreadsheet cell keeps its words apart; marks that turn the direction of the text are taken out; then the text is cut to its limit and loses the white space at its ends. Doing it twice gives what doing it once gave, which matters for a **phase label**: an event lists its phases and each of its games names one, and they are compared as text, so the label goes through the same function (`clean_phase`) at the event, at a game's sync and at `PATCH /api/games/{id}/phase`.
+
+The limits are settings in `config.py`, each read from the environment (`BREAKSIDE_` and the name) with the default below. They are far above anything the app produces: the point of them is that there is a limit.
+
+| Setting | Default | What it bounds |
+|---|---|---|
+| `MAX_JSON_DEPTH` | 32 | Levels of nesting in a document (a game from the app has 8) |
+| `MAX_ID_CHARS` | 200 | The length of an ID |
+| `MAX_NAME_CHARS` | 100 | A team, opponent, player, event or display name |
+| `MAX_SYMBOL_CHARS` | 8 | A team's symbol (the app writes 4) |
+| `MAX_JERSEY_CHARS` | 20 | A jersey number written as text (the roster takes any text there once the coach confirms it) |
+| `MAX_ICON_CHARS` | 400,000 | A team's inline icon (the app keeps its own under 256 KB) |
+| `MAX_EVENT_PHASES`, `MAX_PHASE_CHARS` | 50, 40 | An event's phases, and the length of one |
+| `MAX_GAME_PLAYER_IDS` | 500 | The player IDs of one game that go into the index (as many as a roster may hold) |
+
+Where the rules run: a game at `POST /api/games/{id}/sync`; a team, player or event at its create and update routes. The game check runs after the caller is known to be allowed to write, and before anything reads the body. The routes that change one part of a stored game give that part the same form: `PATCH .../phase` the label, `PATCH .../scrimmage` the squad names, the nesting limit and `settle`, `PATCH .../end` a time that reads as one. A version restore asks only whether the version has the shape of a game (rule 1 and the nesting limit) and writes it back as it is, repairs not made, because a restore is meant to be exact.
+
+A setting given a value that is not a whole number in its range stops the server from starting, with a message that names the setting and not the value: a mistyped limit should not quietly become some other limit.
+
+**Display names** are one line of text of at most `MAX_NAME_CHARS`, without control characters, wherever they come from. A profile edit in another form is a `400`. The name the sign-in service passes along is cleaned and never refused, with the part of the email address before the `@` as the fallback. A stored one is read through the same rule (`storage/user_storage.py` `display_name_for`).
+
+**Readers do not assume what writers check.** A file written before a rule existed, or by hand, can hold anything. The list of games (`storage/game_storage.py` `list_all_games`) is made from one line per game, each field taken only in the form and up to the length the list has for it, and a file that is not a game is passed over. A line is remembered and read again only after its game's file changed, whoever asks, so the list costs a `stat` per stored game instead of a parse; the team's active-game route reads the same lines. A read that failed is not remembered: the line from before stands and the next listing tries again. Someone who is on no team gets an empty list of games or teams without a file being looked at, and the list of teams opens only the caller's own teams' files. A game's play token (§ Diverged game copies) and the list of erased names have a value for half of a character pair too. What a route returns is written by `json_response.py` `SafeJSONResponse`, the app's default: a number that is not finite is written as null and half of a character pair escaped. So is FastAPI's own 422, which quotes a request in the wrong form. (The detail of an `HTTPException` and the narration routes' own 422 are written the plain way.) The lists of teams, players and events pass over a file that is not a record and sort without assuming a text name. The index (§ Server-Side Index) takes only what could be an ID, and a file that is not an index is rebuilt.
+
+**Stored compactly.** Every JSON file the server writes has no indentation and no spaces between items (`storage/file_utils.py` `atomic_write_json`). Indented, a deeply nested document took several times the space on disk that it took on the wire, in every version backup. Files written before this are indented and read the same; nothing rewrites them, each becomes compact when it is next written. Read a file with `python3 -m json.tool` or `jq`.
+
+Tests: `test_document_checks.py` (the rules), `test_input_checks.py` (the routes, the lists, the index), `test_public_view.py` and `test_shares.py` (what a share link shows: § Share Links).
+
+### Team icon fetch (`POST /api/proxy-image`)
+
+A browser cannot read a picture from another site, so for a team icon the server fetches it, makes it at most 256 pixels a side and returns it inline as a PNG. That is the server going to an address of someone else's choosing and decoding what comes back. How fast the far side talks, and how long a decoder works on a file, are not the server's to decide, so **each errand is a process of its own**: `image_errand.py` starts `image_fetch.py` as a program, hands it the address and the limits, reads its answer and sees that it has ended. Starting one takes a fraction of a second, and icons are fetched rarely.
+
+- **Its time.** `IMAGE_FETCH_SECONDS` (15) from start to end, decoding included. The program asks the system to end it then (an alarm, which holds whatever it is busy with, and also when the server has gone away meanwhile), and the server ends it a second later if it is still there. The coach gets a `504`; not a `408`, which some browsers answer by sending the request again.
+- **What it is given.** The address and the limits. It starts with an empty environment, no open file or connection of the server's, and imports none of its code; only the libraries installed with the server's own interpreter are there for it (a virtual environment is fine, a `PYTHONPATH` is not looked at). It runs at a lower priority than the server, may not write a file, and has a bound on memory that follows from `IMAGE_MAX_PIXELS`.
+- **Where it goes.** `http` or `https` on that scheme's own port; a host that is a name or an IPv4 address written as four decimal numbers; no user name in the address. The name is resolved once, every address it resolves to must be public, and the connection is made to that very address, with the name sent for the far side to pick the site and, on `https`, checked against its certificate. A name that leads somewhere not public is answered like a name that does not exist. A redirect is not followed; the coach is asked for the address of the picture itself.
+- **How much it takes.** The picture is read in pieces and reading stops at `IMAGE_FETCH_MAX_BYTES` (5 MB); a size announced as larger is refused unread.
+- **What it decodes.** PNG, JPEG, GIF and WebP only. A picture of more than `IMAGE_MAX_PIXELS` (16 million) is refused from its header, before it is decoded. The icon is made from the decoded pixels alone: a colour profile, notes or a preview the file carries stay behind (so a picture in a wide-gamut profile comes out slightly less saturated). A grey picture of 16 bits a pixel is scaled to 8. Without the image library the answer is a `503`, never the fetched bytes.
+- **How many.** One errand at a time for an account, `IMAGE_FETCH_CONCURRENCY` (2) for the server; one more gets a `503` with `Retry-After`. An errand counts until its process has ended, whether or not the browser is still waiting.
+- **What it says.** An inline PNG or one of a few fixed sentences (the constants at the top of `image_fetch.py`), which the server checks before it passes them on and the coach sees as they are. Nothing the far side sent, and nothing of the address, goes into an answer or into the log; the log gets the kind of fault. A fault of the program's own (a library it cannot find, say) is a `503` and an error in the log, not a verdict on the picture.
+
+The request names the app (`User-Agent` with `APP_ORIGIN`); some sites refuse a program that does not say who it is. Tests: `test_image_fetch.py` (what it fetches and decodes, with a stand-in for the network) and `test_image_errand.py` (the real program against a small server on the same machine).
 
 ### Offline Support
 
@@ -3259,6 +3317,7 @@ The server separately tracks all coaches actively polling each game, regardless 
 - The ping response includes `connectedCoaches` so clients know how many coaches are present
 - The GET `/controller` endpoint does NOT return `connectedCoaches` (only POST `/ping` does)
 - Note: Viewers do not call the ping endpoint, so they do not appear in connected coaches
+- The in-memory tables (connected coaches, role state, recent releases) are swept for every game at most once a minute, on the way through a ping or a status read (`_sweep_locked`), so a game nobody returns to does not stay in memory until the next restart. The sweep removes only what already counts for nothing: a coach past the stale timeout, a game with no role held and no handoff pending, a release past its cooldown
 
 **Client-Side Role Button Visibility:**
 
@@ -3497,14 +3556,29 @@ dark default, unless a preference is stored on that origin (a coach
 opening a link on their own phone) — the pre-paint boot (`boot.js`) and
 `startShareGuest()` make the same call.
 
-**What the public payload carries** (`routers/shares.py` `_PUBLIC_*_FIELDS`,
-pinned by `test_shares.py::TestPublicGameProjection`): names/ids of the
+**What the public payload carries** (`breakside_server/public_view.py`
+`PUBLIC_*_FIELDS`, pinned by `test_shares.py::TestPublicGameProjection`):
+names/ids of the
 players who appeared, the flags and `quality` of every event, and — since
 the viewer's field replay (2026-09-05, § Replay viewer) — each event's
 `from`/`to` field positions, `at` timestamp and pull `hang`, possession
 `startedAt`, and the point's `startingPosition` / `startTimestamp` /
 `endTimestamp`. Still stripped: `description`, `calledBy`/`calledByName`,
 `pullerGender`, roster gender/number/position, and every coaching field.
+
+**And in which form.** A stored game is whatever a client sent, so the same
+module also fixes the form of each field it lets through: a score is a whole
+number (0 otherwise), a name or an ID is text of limited length, a time is a
+number or a short text, a field position is its numbers and nothing else, a
+flag is a boolean. A value in another form is shown as `null`, and a point,
+possession, play or roster entry that is not an object is left out, so a
+game in a form nobody foresaw gives a page with holes in it, not an error
+and not a value the viewer has no place for. A stored file that is not a
+game at all opens as "not found". The cards of an event's games and of the
+public list take the same forms. The module is pure, so it can be run over
+stored games to see what a change to it would alter before the change ships;
+`test_public_view.py` pins that a game in a regular form comes out as it
+always did.
 
 **Event share links (2026-10).** One link for a whole event: its games and
 its stats. Same URL shape and the same funnel as a game link — the share
@@ -3521,9 +3595,9 @@ What the public endpoints answer, for an event hash:
 
 | Endpoint | Payload |
 |----------|---------|
-| `GET /api/share/{hash}` | `event` (allowlist `_PUBLIC_TOURNAMENT_FIELDS`: name, phases, status — never the roster, defaults or ids), `games` (one card per listed game that is stored and belongs to the event's team: id, phase, both team names, score, start/end timestamps, that game's change stamp as `version`, `updatedAt`; chronological), `version`, `viewerStatsLevel`, `shareInfo`. A card takes each field only in the shape a card has (a stored game is whatever a client sent: a score that is not a whole number reads 0, a name that is not text reads "Unknown"), and a game no card can be made of is left out, so one odd game does not take the link down for the rest |
+| `GET /api/share/{hash}` | `event` (allowlist `PUBLIC_TOURNAMENT_FIELDS` in `public_view.py`: name, phases, status — never the roster, defaults or ids), `games` (one card per listed game that is stored and belongs to the event's team: id, phase, both team names, score, start/end timestamps, that game's change stamp as `version`, `updatedAt`; chronological), `version`, `viewerStatsLevel`, `shareInfo`. A card takes each field only in the shape a card has (a stored game is whatever a client sent: a score that is not a whole number reads 0, a name that is not text reads "Unknown"), and a game no card can be made of is left out, so one odd game does not take the link down for the rest |
 | `GET /api/share/{hash}/poll` | `version` only: a hash over the event file's mtime and the (id, stamp) of every game the link shows (`_event_games`, the same list the full view is made from), so it moves when the event is renamed, one of its games changes, or a game joins or leaves the event, and does not move for a game on the list that is not shown. One `stat` per listed game; a game is opened only if it changed since it was last looked at, to learn whose it is (the card is remembered with its stamp) |
-| `GET /api/share/{hash}/games/{game_id}` (+ `/poll`) | exactly what a game share serves — `_public_game_view`, same allowlist — but only for a game the event lists **now** and that belongs to the event's team (`_shared_event_game_or_raise`): a game added later is reachable without a new link; a game removed from the event, one that is not stored and one of another team are the same 404 through it; and a single-game hash answers 404 here. A card carries the game's id because it is the fetch key; the id is `{date}_{team}_vs_{opponent}_{hash}`, nothing the card doesn't already say |
+| `GET /api/share/{hash}/games/{game_id}` (+ `/poll`) | exactly what a game share serves — `public_game_view`, same allowlist — but only for a game the event lists **now** and that belongs to the event's team (`_shared_event_game_or_raise`): a game added later is reachable without a new link; a game removed from the event, one that is not stored and one of another team are the same 404 through it; and a single-game hash answers 404 here. A card carries the game's id because it is the fetch key; the id is `{date}_{team}_vs_{opponent}_{hash}`, nothing the card doesn't already say |
 
 The guest (`teams/shareGuest.js`) sees `event` in the payload and lands on
 `#shareEventScreen` (`teams/shareEventScreen.js`): the record, the games by

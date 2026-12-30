@@ -12,6 +12,7 @@ from ._config import config
 from .entity_store import JsonEntityStore
 from .file_utils import entity_lock
 from .id_utils import generate_entity_id
+from .index_storage import is_valid_id
 
 EVENTS_DIR = config.EVENTS_DIR
 
@@ -123,9 +124,13 @@ def add_game_to_event(event_id: str, game_id: str) -> bool:
     Whether the game belongs in the event at all (same team) is the caller's
     question: see ``routers/games.py``.
 
+    Only an ID names a game or an event: anything else is added nowhere.
+
     Returns:
         True if the event lists the game afterwards.
     """
+    if not is_valid_id(event_id) or not is_valid_id(game_id):
+        return False
     # Serialize so two games syncing into the same event concurrently can't
     # each read the old gameIds and drop one another's addition. Uses the same
     # lock key as update_event (via the store's "event:{id}" convention).

@@ -3,19 +3,20 @@ Game storage using JSON files with versioning support.
 """
 import json
 import logging
+import math
 import os
 import subprocess
 import threading
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 import shutil
 
 from . import share_storage, tombstones
 from ._config import config
 from .file_utils import atomic_write_json
 from .game_conflict import play_token, resolve_divergence
-from .index_storage import remove_game_from_index, update_index_for_game
+from .index_storage import is_valid_id, remove_game_from_index, update_index_for_game
 
 logger = logging.getLogger(__name__)
 
@@ -47,15 +48,18 @@ def _safe_game_dir(game_id: str) -> Path:
     """Resolve a game's directory and confirm it stays under GAMES_DIR.
 
     Defense-in-depth against path traversal: the API layer validates IDs
-    against ``^[A-Za-z0-9_-]+$``, but this storage helper independently
-    rejects any ``game_id`` (or ``timestamp``) that would escape GAMES_DIR,
-    so a missed validation upstream still can't read/write outside the games
-    tree. Raises FileNotFoundError on escape (treated as "not found").
+    (``validation.is_valid_id``), but this storage helper independently
+    rejects any ``game_id`` that is not an ID or would escape GAMES_DIR, so
+    a missed validation upstream still can't read/write outside the games
+    tree, or make a folder there under a name no game can have. Raises
+    FileNotFoundError (treated as "not found").
     """
+    if not is_valid_id(game_id):
+        raise FileNotFoundError("Invalid game id")
     base = GAMES_DIR.resolve()
     candidate = (base / game_id).resolve()
     if base != candidate and base not in candidate.parents:
-        raise FileNotFoundError(f"Invalid game id: {game_id!r}")
+        raise FileNotFoundError("Invalid game id")
     return candidate
 
 # odOnDeckLine is the side-agnostic "On Deck" line (point-after-next); it
@@ -71,11 +75,13 @@ def _ts(value) -> float:
     """
     if value is None:
         return 0.0
-    if isinstance(value, (int, float)):
-        return float(value)
     try:
+        if isinstance(value, (int, float)):
+            number = float(value)
+            return number if math.isfinite(number) else 0.0
         return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
-    except ValueError:
+    except (ValueError, OverflowError):
+        # Not a time, or a number no clock holds.
         return 0.0
 
 
@@ -869,54 +875,151 @@ def delete_game(game_id: str) -> bool:
     return existed
 
 
-def list_all_games() -> List[Dict[str, Any]]:
+# A game's line in the list of games, remembered with the modification time
+# and size of the file it was read from. A listing then opens only the games
+# that changed since the last one, instead of parsing every stored game each
+# time anyone opens the app. Lost on restart, when the first listing reads
+# everything once. An entry of None is a file no line could be made of.
+_SUMMARY_CACHE: Dict[str, Tuple[Tuple[int, int, int], Optional[Dict[str, Any]]]] = {}
+_SUMMARY_LOCK = threading.Lock()
+
+
+# The longest a time written as text gets, with room to spare, and the
+# longest word the app picks from a fixed list (which squad of a scrimmage).
+_TIME_CHARS = 40
+_WORD_CHARS = 40
+
+
+def _line_text(value: Any, limit: int) -> Optional[str]:
+    """``value`` if it is text, cut to ``limit`` characters; else None."""
+    return value[:limit] if isinstance(value, str) else None
+
+
+def _line_time(value: Any) -> Any:
+    """A time as the list carries it: text, or a number a clock could hold.
+    Anything else, a number that is not finite among them, is None."""
+    if isinstance(value, str):
+        return value[:_TIME_CHARS]
+    if type(value) is int:
+        return value if abs(value) < 10 ** 15 else None
+    if type(value) is float:
+        return value if math.isfinite(value) and abs(value) < 1e15 else None
+    return None
+
+
+def _whole_number(value: Any) -> int:
+    """A score as stored, if it is a whole number (and not ``True``)."""
+    return value if type(value) is int else 0
+
+
+def _summarize_game(game_id: str, game_data: Any) -> Optional[Dict[str, Any]]:
+    """One game's line in the list of games, or None for a document that is
+    not a game at all. A stored game is whatever a client once sent, so each
+    field is taken only in the form, and up to the length, the list has for
+    it: an odd value costs its own field and nothing else."""
+    if not isinstance(game_data, dict):
+        return None
+    scores = game_data.get("scores")
+    scores = scores if isinstance(scores, dict) else {}
+    points = game_data.get("points")
+    return {
+        "game_id": game_id,
+        "team": _line_text(game_data.get("team"), config.MAX_NAME_CHARS) or "Unknown",
+        "teamId": _line_text(game_data.get("teamId"), config.MAX_ID_CHARS),
+        "opponent": _line_text(game_data.get("opponent"), config.MAX_NAME_CHARS) or "Unknown",
+        "game_start_timestamp": _line_time(game_data.get("gameStartTimestamp")),
+        "game_end_timestamp": _line_time(game_data.get("gameEndTimestamp")),
+        "scores": {
+            "team": _whole_number(scores.get("team")),
+            "opponent": _whole_number(scores.get("opponent")),
+        },
+        "points_count": len(points) if isinstance(points, list) else 0,
+        "eventId": _line_text(game_data.get("eventId"), config.MAX_ID_CHARS),
+        "phase": _line_text(game_data.get("phase"), config.MAX_PHASE_CHARS),
+        # Intrasquad scrimmage: two games share a scrimmageId, one
+        # per squad. The team list groups them by it, so the summary
+        # has to carry it; null on every ordinary game.
+        "scrimmageId": _line_text(game_data.get("scrimmageId"), config.MAX_ID_CHARS),
+        "scrimmageSquad": _line_text(game_data.get("scrimmageSquad"), _WORD_CHARS),
+        "scrimmageName": _line_text(game_data.get("scrimmageName"), config.MAX_NAME_CHARS),
+    }
+
+
+def _game_summary(game_dir: Path) -> Optional[Dict[str, Any]]:
+    """The remembered line for the game in ``game_dir``, read again only if
+    its current file changed. None when there is no file or no line.
+
+    A file that could not be read this time says nothing about the game, so
+    nothing is remembered of it: the line from before stands, if there is
+    one, and the next listing tries again."""
+    game_id = game_dir.name
+    current_file = game_dir / "current.json"
+    try:
+        info = current_file.stat()
+    except OSError:
+        return None
+    # Every write puts a new file in place, so the file's number changes
+    # even when two writes share a time and a size.
+    stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
+    key = str(current_file)
+    with _SUMMARY_LOCK:
+        cached = _SUMMARY_CACHE.get(key)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    try:
+        with open(current_file, 'r') as f:
+            summary = _summarize_game(game_id, json.load(f))
+    except OSError as failure:
+        logger.warning("Game %s could not be read for the list (%s)", game_id, type(failure).__name__)
+        return cached[1] if cached is not None else None
+    except (ValueError, RecursionError):
+        summary = None
+    if summary is None:
+        # Said once per change of the file, not on every listing.
+        logger.warning("Game %s is left out of the list: its file does not read as a game", game_id)
+    with _SUMMARY_LOCK:
+        _SUMMARY_CACHE[key] = (stamp, summary)
+    return summary
+
+
+def list_all_games(team_ids: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
     """
-    List all games with metadata.
-    
+    List games with metadata.
+
+    Args:
+        team_ids: Only games of these teams. None lists every game.
+
     Returns:
-        List of dictionaries with game_id and metadata
+        List of dictionaries with game_id and metadata. A stored file that
+        does not read as a game is left out and logged; it does not stop the
+        others from being listed.
     """
     games = []
+    wanted = None if team_ids is None else set(team_ids)
     # Guard like entity_store.list() / index_storage: the dir doesn't exist
     # until the first game is saved (fresh BREAKSIDE_DATA_DIR, or the e2e
     # suite wiping tests/test-data-dir), and iterdir() on a missing dir made
     # GET /api/games 500 with FileNotFoundError.
-    if not GAMES_DIR.exists():
+    if not GAMES_DIR.exists() or (wanted is not None and not wanted):
         return games
+    seen = set()
     for game_dir in GAMES_DIR.iterdir():
         if not game_dir.is_dir():
             continue
-        
-        current_file = game_dir / "current.json"
-        if not current_file.exists():
+        summary = _game_summary(game_dir)
+        if summary is None:
             continue
-        
-        try:
-            with open(current_file, 'r') as f:
-                game_data = json.load(f)
-            
-            # Extract metadata
-            games.append({
-                "game_id": game_dir.name,
-                "team": game_data.get("team", "Unknown"),
-                "teamId": game_data.get("teamId"),
-                "opponent": game_data.get("opponent", "Unknown"),
-                "game_start_timestamp": game_data.get("gameStartTimestamp"),
-                "game_end_timestamp": game_data.get("gameEndTimestamp"),
-                "scores": game_data.get("scores", {}),
-                "points_count": len(game_data.get("points", [])),
-                "eventId": game_data.get("eventId"),
-                "phase": game_data.get("phase"),
-                # Intrasquad scrimmage: two games share a scrimmageId, one
-                # per squad. The team list groups them by it, so the summary
-                # has to carry it; null on every ordinary game.
-                "scrimmageId": game_data.get("scrimmageId"),
-                "scrimmageSquad": game_data.get("scrimmageSquad"),
-                "scrimmageName": game_data.get("scrimmageName"),
-            })
-        except (json.JSONDecodeError, KeyError):
-            # Skip invalid game files
+        seen.add(str(game_dir / "current.json"))
+        if wanted is not None and summary["teamId"] not in wanted:
             continue
-    
+        # A copy: callers add to what they are given.
+        games.append({**summary, "scores": dict(summary["scores"])})
+
+    # Forget games that are gone, so the memory follows what is stored.
+    with _SUMMARY_LOCK:
+        for key in [k for k in _SUMMARY_CACHE if k not in seen]:
+            if not os.path.exists(key):
+                del _SUMMARY_CACHE[key]
+
     return games
 

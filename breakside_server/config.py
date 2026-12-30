@@ -113,6 +113,82 @@ APP_ORIGIN = _configured_app_origin(os.getenv("BREAKSIDE_APP_ORIGIN"))
 ENABLE_GIT_VERSIONING = os.getenv("BREAKSIDE_ENABLE_GIT_VERSIONING", "false").lower() == "true"
 
 # =============================================================================
+# Limits on what a client may send
+# =============================================================================
+# Every number below is one setting: change the default here, or set the
+# environment variable for one server. They are read where they are used
+# (``config.MAX_...``), so a test can change one for its own duration. A
+# value that is not a whole number in range stops the server from starting.
+#
+# The rule they follow (document_checks.py): length is never a reason to
+# refuse a document. A value over its limit is cut, and a field the server
+# can do without is left out, because the app re-sends whole documents from
+# its offline queue and gives up on one that keeps being refused. Only the
+# nesting depth, the length of an ID and a roster over its size are refused
+# outright.
+
+def _int_setting(name: str, default: int, minimum: int = 0,
+                 maximum: Optional[int] = None) -> int:
+    """A whole-number setting, read from the environment variable ``name``.
+
+    Unset or blank is the default. Anything else has to be a whole number in
+    range: a limit that was mistyped refuses the start instead of quietly
+    becoming some other limit. The message names the variable and the range,
+    and never repeats the value it was given.
+    """
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    wanted = (f"a whole number of at least {minimum}" if maximum is None
+              else f"a whole number from {minimum} to {maximum}")
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise RuntimeError(f"{name} must be {wanted}") from None
+    if value < minimum or (maximum is not None and value > maximum):
+        raise RuntimeError(f"{name} must be {wanted}")
+    return value
+
+
+# How deeply a JSON document a client sends may be nested. A game as the app
+# writes it is 8 levels deep (game > points > point > possessions >
+# possession > events > event > a position).
+MAX_JSON_DEPTH = _int_setting("BREAKSIDE_MAX_JSON_DEPTH", 32, minimum=1)
+# Characters in an ID (game, team, player, event). An ID becomes a file or
+# directory name, which a filesystem holds to 255 bytes; the app's own IDs
+# are a name cut to 20 characters plus a suffix, and a game's ID is its date,
+# both team names and a timestamp.
+MAX_ID_CHARS = _int_setting("BREAKSIDE_MAX_ID_CHARS", 200, minimum=1)
+# Characters in a name: a team, an opponent, a player, a nickname, an event,
+# a signed-in user's display name. Longer ones are cut to this.
+MAX_NAME_CHARS = _int_setting("BREAKSIDE_MAX_NAME_CHARS", 100, minimum=1)
+# A team's symbol (the app makes them 4 characters).
+MAX_SYMBOL_CHARS = _int_setting("BREAKSIDE_MAX_SYMBOL_CHARS", 8, minimum=1)
+# A jersey number. The roster takes any text there once the coach confirms
+# it, so this leaves room for more than digits.
+MAX_JERSEY_CHARS = _int_setting("BREAKSIDE_MAX_JERSEY_CHARS", 20, minimum=1)
+# A team's icon is an image inlined in the team document. The app keeps
+# them under 256 KB of image, which is about 350,000 characters here.
+MAX_ICON_CHARS = _int_setting("BREAKSIDE_MAX_ICON_CHARS", 400_000, minimum=1)
+# An event's phases ("Pool play", "Bracket"): how many, and how long each.
+MAX_EVENT_PHASES = _int_setting("BREAKSIDE_MAX_EVENT_PHASES", 50, minimum=1)
+MAX_PHASE_CHARS = _int_setting("BREAKSIDE_MAX_PHASE_CHARS", 40, minimum=1)
+# Player IDs one game may put into the index of who played where: as many as
+# a roster may hold. The rest of a longer list is left out of the index (the
+# game itself is stored whole).
+MAX_GAME_PLAYER_IDS = _int_setting("BREAKSIDE_MAX_GAME_PLAYER_IDS", 500, minimum=1)
+
+# The team-icon fetcher (POST /api/proxy-image): the most it downloads, the
+# most pixels it decodes, how long one errand may take from start to end,
+# decoding included, and how many run at once (one more is told to try again
+# in a moment; an account has one at a time). Each runs in a process of its
+# own (image_errand.py), whose bound on memory follows from the pixels.
+IMAGE_FETCH_MAX_BYTES = _int_setting("BREAKSIDE_IMAGE_FETCH_MAX_BYTES", 5 * 1024 * 1024, minimum=1)
+IMAGE_MAX_PIXELS = _int_setting("BREAKSIDE_IMAGE_MAX_PIXELS", 16_000_000, minimum=1)
+IMAGE_FETCH_SECONDS = _int_setting("BREAKSIDE_IMAGE_FETCH_SECONDS", 15, minimum=1)
+IMAGE_FETCH_CONCURRENCY = _int_setting("BREAKSIDE_IMAGE_FETCH_CONCURRENCY", 2, minimum=1)
+
+# =============================================================================
 # Feature flags
 # =============================================================================
 def auth_required() -> bool:
@@ -152,29 +228,6 @@ def public_listing_enabled() -> bool:
     test. Read at call time, like ``auth_required()``.
     """
     return os.getenv("BREAKSIDE_PUBLIC_LISTING", "false").lower() == "true"
-
-
-def _int_setting(name: str, default: int, minimum: int = 0,
-                 maximum: Optional[int] = None) -> int:
-    """A whole-number setting, read from the environment variable ``name``.
-
-    Unset or blank is the default. Anything else has to be a whole number in
-    range: a limit that was mistyped refuses the start instead of quietly
-    becoming some other limit. The message names the variable and the range,
-    and never repeats the value it was given.
-    """
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    wanted = (f"a whole number of at least {minimum}" if maximum is None
-              else f"a whole number from {minimum} to {maximum}")
-    try:
-        value = int(raw.strip())
-    except ValueError:
-        raise RuntimeError(f"{name} must be {wanted}") from None
-    if value < minimum or (maximum is not None and value > maximum):
-        raise RuntimeError(f"{name} must be {wanted}")
-    return value
 
 
 # =============================================================================

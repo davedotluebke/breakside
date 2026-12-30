@@ -227,12 +227,23 @@ class TestDeletingAGame:
         assert after["playerTeams"] == before["playerTeams"]
 
     def test_the_index_status_counts_the_games_that_are_stored(self, client, world):
-        act_as(COACH_A)
+        act_as(ADMIN)
         assert client.get("/api/index/status").json()["gameCount"] == 3
 
+        act_as(COACH_A)
         assert client.delete(f"/api/games/{GAME_A1}").status_code == 200
 
+        act_as(ADMIN)
         assert client.get("/api/index/status").json()["gameCount"] == 2
+
+    @pytest.mark.parametrize("user", [COACH_A, VIEWER_A], ids=["coach", "viewer"])
+    def test_the_index_status_is_for_an_administrator(self, client, world, user):
+        """How many teams, players and games the server holds is not for
+        everyone who is signed in."""
+        act_as(user)
+        response = client.get("/api/index/status")
+        assert response.status_code == 403
+        assert "gameCount" not in response.json()
 
     def test_a_game_synced_again_under_the_same_id_is_indexed_again(self, client, world):
         """A device that still holds a deleted game stores it anew with its

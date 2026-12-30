@@ -21,10 +21,10 @@ from .jwt_validation import get_current_user, get_optional_user
 # Single source of truth for whether auth is enforced (defaults true).
 try:
     from config import auth_required
-    from validation import validate_id
+    from validation import is_valid_id, validate_id
 except ImportError:
     from breakside_server.config import auth_required
-    from breakside_server.validation import validate_id
+    from breakside_server.validation import is_valid_id, validate_id
 
 # Import storage - handle both relative and absolute imports
 try:
@@ -444,6 +444,15 @@ async def require_game_sync_recorder(
     if game_id is not None:
         validate_id(game_id, "game_id")
 
+    # The body's teamId is looked up below, so it is an ID or it is nothing
+    # (absent, null or ""; a stored game then keeps the team it has).
+    claimed_team_id = game_data.get("teamId")
+    if claimed_team_id is not None and claimed_team_id != "" and not is_valid_id(claimed_team_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid teamId"
+        )
+
     if not auth_required():
         return user
 
@@ -451,7 +460,6 @@ async def require_game_sync_recorder(
     if game_id and game_exists(game_id):
         stored_team_id = get_game_current(game_id).get("teamId")
 
-    claimed_team_id = game_data.get("teamId")
     team_id = stored_team_id or claimed_team_id
 
     if not team_id:

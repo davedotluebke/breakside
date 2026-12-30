@@ -845,3 +845,240 @@ class TestShareStorageCompat:
         rebuilt = share_storage.rebuild_share_index()
         assert rebuilt["byEvent"][seeded["event_id"]] == [share["id"]]
         assert share["id"] not in sum(rebuilt["byGame"].values(), [])
+
+
+# =============================================================================
+# Stored games and events in a form nobody meant
+# =============================================================================
+#
+# A stored game is whatever a client sent, at any time since the app began.
+# Whatever it looks like, the pages a share link opens answer, and carry each
+# field only in the form it is meant to have (public_view.py).
+
+ODD_GAME_ID = "2026-07-04_Share-Test-Team_vs_Odd_0dd0"
+
+ODD_VALUES = [7, 2.5, True, "text", ["a", 1], {"a": {"b": 1}}, None]
+
+# Whole files that are not a game at all.
+NOT_A_GAME = {
+    "a list": "[1, 2, 3]",
+    "a number": "7",
+    "text": "\"a game\"",
+    "null": "null",
+    "not JSON": "{\"team\": ",
+    "empty": "",
+}
+
+
+def _odd_game(**changes):
+    """A game of the seeded team with one field or more in an odd form."""
+    game = {
+        "id": ODD_GAME_ID,
+        "teamId": "Share-Test-Team",
+        "team": "Share Test Team",
+        "opponent": "Odd",
+        "scores": {"team": 1, "opponent": 0},
+        "gameStartTimestamp": "2026-07-04T18:00:00Z",
+        "gameEndTimestamp": None,
+        "phase": "Pool",
+        "rosterSnapshot": {"players": [{"id": "Alice-1a2b", "name": "Alice", "nickname": ""}]},
+        "points": [{
+            "players": ["Alice-1a2b"], "winner": "team", "totalPointTime": 1000,
+            "startingPosition": "offense", "startTimestamp": "2026-07-04T18:01:00Z",
+            "endTimestamp": "2026-07-04T18:02:00Z",
+            "possessions": [{"offensive": True, "events": [
+                {"type": "Throw", "thrower": "Alice", "throwerId": "Alice-1a2b", "score_flag": True}]}],
+        }],
+    }
+    game.update(changes)
+    return game
+
+
+@pytest.fixture
+def odd_game(seeded):
+    """Write whatever a test hands over as the current file of one game, as
+    the file would be if it had been stored long ago; gone after the test."""
+    import json
+    import shutil
+    from routers import shares as shares_router
+    from storage import event_storage, game_storage
+
+    game_dir = game_storage.GAMES_DIR / ODD_GAME_ID
+
+    def write(document, listed_in_event=False):
+        game_dir.mkdir(parents=True, exist_ok=True)
+        text = document if isinstance(document, str) else json.dumps(document)
+        (game_dir / "current.json").write_text(text)
+        shares_router._card_cache.clear()
+        if listed_in_event:
+            assert event_storage.add_game_to_event(seeded["event_id"], ODD_GAME_ID)
+
+    yield write
+    event_storage.remove_game_from_event(seeded["event_id"], ODD_GAME_ID)
+    shutil.rmtree(game_dir, ignore_errors=True)
+    shares_router._card_cache.clear()
+
+
+def _all_leaves(value):
+    if isinstance(value, dict):
+        for inner in value.values():
+            yield from _all_leaves(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from _all_leaves(inner)
+    else:
+        yield value
+
+
+class TestOddStoredGames:
+    @pytest.mark.parametrize("name", sorted(NOT_A_GAME))
+    def test_a_file_that_is_not_a_game_opens_as_not_found(self, client, seeded, odd_game, name):
+        odd_game(NOT_A_GAME[name], listed_in_event=True)
+        share = _mint(game_id=ODD_GAME_ID)
+        event_share = _mint_event(seeded["event_id"])
+        _anon()
+        assert client.get(f"/api/share/{share['hash']}").status_code == 404
+        assert client.get(f"/api/share/{share['hash']}/poll").status_code == 200
+        # The event's page still opens, without that game.
+        page = client.get(f"/api/share/{event_share['hash']}")
+        assert page.status_code == 200, page.text
+        assert [c["id"] for c in page.json()["games"]] == [GAME_ID, GAME_ID_2]
+        assert client.get(f"/api/share/{event_share['hash']}/poll").status_code == 200
+        assert client.get(f"/api/share/{event_share['hash']}/games/{ODD_GAME_ID}").status_code == 404
+        assert client.get(f"/api/share/{event_share['hash']}/games/{ODD_GAME_ID}/poll").status_code == 404
+
+    @pytest.mark.parametrize("field", [
+        "team", "opponent", "scores", "gameStartTimestamp", "gameEndTimestamp", "phase",
+        "points", "rosterSnapshot", "gameTo", "fieldName",
+    ])
+    @pytest.mark.parametrize("value", ODD_VALUES, ids=repr)
+    def test_a_game_with_an_odd_field_still_opens_in_form(self, client, seeded, odd_game, field, value):
+        from test_public_view import assert_in_form
+        odd_game(_odd_game(teamId=seeded["team_id"], **{field: value}), listed_in_event=True)
+        share = _mint(game_id=ODD_GAME_ID)
+        event_share = _mint_event(seeded["event_id"])
+        _anon()
+
+        page = client.get(f"/api/share/{share['hash']}")
+        assert page.status_code == 200, page.text
+        assert_in_form(page.json()["game"])
+
+        event_page = client.get(f"/api/share/{event_share['hash']}")
+        assert event_page.status_code == 200, event_page.text
+        card = next(c for c in event_page.json()["games"] if c["id"] == ODD_GAME_ID)
+        assert set(card) == GAME_CARD_KEYS
+        assert isinstance(card["team"], str) and isinstance(card["opponent"], str)
+        assert card["phase"] is None or isinstance(card["phase"], str)
+        assert all(type(n) is int for n in card["scores"].values()) and set(card["scores"]) == {"team", "opponent"}
+        for key in ("gameStartTimestamp", "gameEndTimestamp"):
+            assert card[key] is None or isinstance(card[key], str)
+
+        through_event = client.get(f"/api/share/{event_share['hash']}/games/{ODD_GAME_ID}")
+        assert through_event.status_code == 200, through_event.text
+        assert through_event.json()["game"] == page.json()["game"]
+
+    @pytest.mark.parametrize("value", ODD_VALUES, ids=repr)
+    def test_odd_values_deep_inside_a_game_do_not_reach_the_page(self, client, seeded, odd_game, value):
+        from test_public_view import assert_in_form
+        game = _odd_game()
+        point = game["points"][0]
+        point["players"] = [value, "Alice-1a2b"]
+        point["winner"] = value
+        point["possessions"][0]["set"] = value
+        point["possessions"][0]["events"][0].update(
+            {"thrower": value, "receiverId": value, "from": value, "at": value, "odd_flag": value})
+        point["possessions"].append(value)
+        game["points"].append(value)
+        game["rosterSnapshot"]["players"].append({"id": value, "name": value, "nickname": value})
+        odd_game(game)
+        share = _mint(game_id=ODD_GAME_ID)
+        _anon()
+        page = client.get(f"/api/share/{share['hash']}")
+        assert page.status_code == 200, page.text
+        assert_in_form(page.json()["game"])
+        # Nothing of a form the page has no place for came through: no nested
+        # object under a name, a time or a flag.
+        play = page.json()["game"]["points"][0]["possessions"][0]["events"][0]
+        assert play["thrower"] == (value if isinstance(value, str) else None)
+        assert play["receiverId"] == (value if isinstance(value, str) else None)
+        assert play["at"] == (value if type(value) in (int, float) else None)
+        assert play["from"] == ({} if isinstance(value, dict) else None)
+        assert ("odd_flag" in play) == isinstance(value, bool)
+
+    @pytest.mark.parametrize("team_id", [7, ["Share-Test-Team"], {"id": "x"}, "_index", "a" * 300, "", None, True])
+    def test_a_game_that_names_no_usable_team_still_opens(self, client, seeded, odd_game, team_id):
+        odd_game(_odd_game(teamId=team_id))
+        share = _mint(game_id=ODD_GAME_ID)
+        _anon()
+        page = client.get(f"/api/share/{share['hash']}")
+        assert page.status_code == 200, page.text
+        assert page.json()["viewerStatsLevel"] is None
+
+    @pytest.mark.parametrize("level", [7, ["fun"], {"fun": True}, True, "x" * 500, None])
+    def test_an_odd_stats_level_on_the_team_is_no_level(self, client, seeded, level):
+        from storage import team_storage
+        team = team_storage.get_team(seeded["team_id"])
+        team_storage.update_team(seeded["team_id"], {**team, "viewerStatsLevel": level})
+        try:
+            share = _mint()
+            _anon()
+            page = client.get(f"/api/share/{share['hash']}")
+            assert page.status_code == 200, page.text
+            assert page.json()["viewerStatsLevel"] is None
+        finally:
+            team_storage.update_team(seeded["team_id"], team)
+
+    @pytest.mark.parametrize("field", ["team", "opponent", "scores", "gameStartTimestamp", "gameEndTimestamp"])
+    @pytest.mark.parametrize("value", ODD_VALUES, ids=repr)
+    def test_the_public_list_shows_an_odd_game_in_form(self, client, seeded, odd_game, listing_on, field, value):
+        odd_game(_odd_game(**{field: value}))
+        share = _mint(game_id=ODD_GAME_ID, listed=True)
+        _anon()
+        listing = client.get("/api/public/games")
+        assert listing.status_code == 200, listing.text
+        card = next(c for c in listing.json()["games"] if c["hash"] == share["hash"])
+        assert isinstance(card["team"], str) and len(card["team"]) <= 100
+        assert isinstance(card["opponent"], str) and len(card["opponent"]) <= 100
+        assert set(card["scores"]) == {"team", "opponent"}
+        assert all(type(n) is int and n >= 0 for n in card["scores"].values())
+        assert card["gameStartTimestamp"] is None or isinstance(card["gameStartTimestamp"], str)
+        assert isinstance(card["inProgress"], bool)
+        assert all(not isinstance(leaf, (dict, list)) for leaf in _all_leaves(card))
+
+    @pytest.mark.parametrize("name", sorted(NOT_A_GAME))
+    def test_the_public_list_passes_over_a_file_that_is_not_a_game(self, client, seeded, odd_game, listing_on, name):
+        odd_game(NOT_A_GAME[name])
+        _mint(game_id=ODD_GAME_ID, listed=True)
+        good = _mint(listed=True)
+        _anon()
+        listing = client.get("/api/public/games")
+        assert listing.status_code == 200, listing.text
+        assert [c["hash"] for c in listing.json()["games"]] == [good["hash"]]
+
+
+class TestOddStoredEvents:
+    @pytest.mark.parametrize("field", ["name", "phases", "status", "gameIds", "roster"])
+    @pytest.mark.parametrize("value", ODD_VALUES, ids=repr)
+    def test_an_event_with_an_odd_field_still_opens_in_form(self, client, seeded, field, value):
+        import json
+        from storage import event_storage
+        path = event_storage.EVENTS_DIR / f"{seeded['event_id']}.json"
+        before = path.read_text()
+        stored = json.loads(before)
+        stored[field] = value
+        try:
+            path.write_text(json.dumps(stored))
+            share = _mint_event(seeded["event_id"])
+            _anon()
+            page = client.get(f"/api/share/{share['hash']}")
+            assert page.status_code == 200, page.text
+            event = page.json()["event"]
+            assert set(event) <= {"name", "phases", "status"}
+            assert isinstance(event["name"], str) and len(event["name"]) <= 100
+            assert isinstance(event["phases"], list)
+            assert all(isinstance(p, str) and len(p) <= 40 for p in event["phases"])
+            assert event.get("status") is None or isinstance(event["status"], str)
+            assert isinstance(page.json()["games"], list)
+            assert client.get(f"/api/share/{share['hash']}/poll").status_code == 200
+        finally:
+            path.write_text(before)

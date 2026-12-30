@@ -70,6 +70,43 @@ class TestFileUtils:
         atomic_write_json(target, {"small": 1})
         assert json.loads(target.read_text()) == {"small": 1}
 
+    def test_atomic_write_json_is_compact(self, tmp_path):
+        """One line, no padding: what is stored is as long as its content."""
+        from storage.file_utils import atomic_write_json
+        target = tmp_path / "x.json"
+        document = {"team": "Team A", "points": [{"players": ["Alice-7f3a"]}]}
+        atomic_write_json(target, document)
+        text = target.read_text()
+        assert text == '{"team":"Team A","points":[{"players":["Alice-7f3a"]}]}'
+        assert json.loads(text) == document
+
+    def test_atomic_write_json_size_does_not_grow_with_nesting(self, tmp_path):
+        """The same leaves, nested deeper, cost only their brackets."""
+        from storage.file_utils import atomic_write_json
+        leaves = list(range(200))
+        nested = leaves
+        for _ in range(40):
+            nested = [nested]
+        flat_file, nested_file = tmp_path / "flat.json", tmp_path / "nested.json"
+        atomic_write_json(flat_file, leaves)
+        atomic_write_json(nested_file, nested)
+        assert nested_file.stat().st_size == flat_file.stat().st_size + 2 * 40
+        assert json.loads(nested_file.read_text()) == nested
+
+    def test_atomic_write_json_keeps_non_ascii_escaped(self, tmp_path):
+        """Names are still written in the escaped form the erasure search
+        looks for; only the layout changed."""
+        from storage.file_utils import atomic_write_json
+        target = tmp_path / "x.json"
+        atomic_write_json(target, {"name": "Zo\u00eb"})
+        assert target.read_bytes() == b'{"name":"Zo\\u00eb"}'
+
+    def test_atomic_write_json_indents_on_request(self, tmp_path):
+        from storage.file_utils import atomic_write_json
+        target = tmp_path / "x.json"
+        atomic_write_json(target, {"a": [1]}, indent=2)
+        assert target.read_text() == '{\n  "a": [\n    1\n  ]\n}'
+
     def test_entity_lock_same_key_same_lock(self):
         from storage.file_utils import entity_lock
         a = entity_lock("k1")
@@ -419,7 +456,6 @@ class TestProxyImageSSRF:
     @pytest.mark.parametrize("url", [
         "http://169.254.169.254/latest/meta-data/",
         "http://127.0.0.1:8000/api",
-        "http://localhost/x.png",
         "http://10.0.0.5/i.png",
         "http://[::1]/x.png",
     ])
@@ -428,6 +464,11 @@ class TestProxyImageSSRF:
         r = client.post("/api/proxy-image", json={"url": url})
         assert r.status_code == 400
         assert "not allowed" in r.json()["detail"].lower()
+
+    def test_a_name_of_this_machine_is_answered_like_one_that_does_not_exist(self, client, seeded):
+        _as(MOCK_COACH)
+        r = client.post("/api/proxy-image", json={"url": "http://localhost/x.png"})
+        assert (r.status_code, r.json()["detail"]) == (400, "No picture could be fetched from that address")
 
     def test_rejects_non_http_scheme(self, client, seeded):
         _as(MOCK_COACH)
