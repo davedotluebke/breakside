@@ -194,6 +194,9 @@ async function storeElsewhere(page: Page, teamId: string, players: { id: string 
 const makeStoredTeamNewer = (page: Page, teamId: string) => storeElsewhere(page, teamId, []);
 
 test.describe('a refresh of the teams', () => {
+  // The app may have asked for something just before a test ends.
+  test.afterEach(({ page }) => page.unrouteAll({ behavior: 'ignoreErrors' }));
+
   test('leaves a team alone while an upload of it is waiting', async ({ page }) => {
     const teamId = await teamWithAlice(page);
     await withoutThePlayersList(page);
