@@ -144,6 +144,8 @@ def isolated_data(tmp_path, monkeypatch):
     }
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "INDEX_FILE", tmp_path / "index.json")
+    # Versions of games are stored however full the machine's own disk is.
+    monkeypatch.setattr(config, "KEEP_FREE_DISK_BYTES", 0)
     for name, path in directories.items():
         path.mkdir(parents=True, exist_ok=True)
         monkeypatch.setattr(config, name, path)
@@ -177,6 +179,23 @@ def isolated_data(tmp_path, monkeypatch):
 
     from main import app
     app.dependency_overrides.clear()
+
+
+@pytest.fixture(autouse=True)
+def fresh_quotas():
+    """Every test starts with nothing counted against a day's or a minute's
+    allowance.
+
+    The counts are kept in memory for the life of the process (``quotas.py``),
+    and the whole suite is one process acting as the same few users and
+    teams: without this, a test would be refused because of what the tests
+    before it created.
+    """
+    import quotas
+
+    quotas.clear_all()
+    yield
+    quotas.clear_all()
 
 
 def act_as(user):

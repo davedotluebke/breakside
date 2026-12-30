@@ -124,8 +124,8 @@ ENABLE_GIT_VERSIONING = os.getenv("BREAKSIDE_ENABLE_GIT_VERSIONING", "false").lo
 # refuse a document. A value over its limit is cut, and a field the server
 # can do without is left out, because the app re-sends whole documents from
 # its offline queue and gives up on one that keeps being refused. Only the
-# nesting depth, the length of an ID and a roster over its size are refused
-# outright.
+# nesting depth, the length of an ID, and a roster, a player record or an
+# event record over its size are refused outright.
 
 def _int_setting(name: str, default: int, minimum: int = 0,
                  maximum: Optional[int] = None) -> int:
@@ -167,9 +167,14 @@ MAX_SYMBOL_CHARS = _int_setting("BREAKSIDE_MAX_SYMBOL_CHARS", 8, minimum=1)
 # A jersey number. The roster takes any text there once the coach confirms
 # it, so this leaves room for more than digits.
 MAX_JERSEY_CHARS = _int_setting("BREAKSIDE_MAX_JERSEY_CHARS", 20, minimum=1)
+# A whole player record. The app's are a few hundred bytes.
+MAX_PLAYER_BYTES = _int_setting("BREAKSIDE_MAX_PLAYER_BYTES", 16 * 1024, minimum=1024)
 # A team's icon is an image inlined in the team document. The app keeps
 # them under 256 KB of image, which is about 350,000 characters here.
 MAX_ICON_CHARS = _int_setting("BREAKSIDE_MAX_ICON_CHARS", 400_000, minimum=1)
+# A whole event record. The app's are a few thousand bytes; one with 500
+# roster players, 100 pickup players, 200 games and 50 phases is some 64,000.
+MAX_EVENT_BYTES = _int_setting("BREAKSIDE_MAX_EVENT_BYTES", 256 * 1024, minimum=1024)
 # An event's phases ("Pool play", "Bracket"): how many, and how long each.
 MAX_EVENT_PHASES = _int_setting("BREAKSIDE_MAX_EVENT_PHASES", 50, minimum=1)
 MAX_PHASE_CHARS = _int_setting("BREAKSIDE_MAX_PHASE_CHARS", 40, minimum=1)
@@ -187,6 +192,72 @@ IMAGE_FETCH_MAX_BYTES = _int_setting("BREAKSIDE_IMAGE_FETCH_MAX_BYTES", 5 * 1024
 IMAGE_MAX_PIXELS = _int_setting("BREAKSIDE_IMAGE_MAX_PIXELS", 16_000_000, minimum=1)
 IMAGE_FETCH_SECONDS = _int_setting("BREAKSIDE_IMAGE_FETCH_SECONDS", 15, minimum=1)
 IMAGE_FETCH_CONCURRENCY = _int_setting("BREAKSIDE_IMAGE_FETCH_CONCURRENCY", 2, minimum=1)
+
+# =============================================================================
+# How much an account or a team may make or use
+# =============================================================================
+# The rules are in quotas.py; ARCHITECTURE.md § How much an account or a team
+# may make or use has the table and says what each number was sized from.
+# Every number is one setting, and 0 switches that one limit off. They are
+# sized so that coaching never meets one: the app's offline queue gives up on
+# a write that a count keeps refusing, and holds everything back after one
+# that an allowance refuses. So a limit on a route the queue writes to
+# (a game, a team, a player, an event) has to be far above anything a coach, or
+# one account that serves a whole league, does. Nothing is counted on a server
+# that runs with authentication off: every request there is the same stand-in
+# user.
+#
+# Counts: how many may exist at once. One over is answered 403.
+#
+# Teams one account coaches; asked when it creates one.
+MAX_TEAMS_PER_USER = _int_setting("BREAKSIDE_MAX_TEAMS_PER_USER", 200, minimum=0)
+# Events (tournaments, leagues) of one team.
+MAX_EVENTS_PER_TEAM = _int_setting("BREAKSIDE_MAX_EVENTS_PER_TEAM", 200, minimum=0)
+# Games of one team, scrimmages included.
+MAX_GAMES_PER_TEAM = _int_setting("BREAKSIDE_MAX_GAMES_PER_TEAM", 5000, minimum=0)
+# Share links of one game, or of one event, that work at the same time
+# (revoked and expired ones do not count).
+MAX_SHARE_LINKS_PER_TARGET = _int_setting("BREAKSIDE_MAX_SHARE_LINKS_PER_TARGET", 20, minimum=0)
+# Invites of one team that can still be used.
+MAX_OPEN_INVITES_PER_TEAM = _int_setting("BREAKSIDE_MAX_OPEN_INVITES_PER_TEAM", 200, minimum=0)
+#
+# Allowances: how much one account may do in a day (a UTC day) or a minute.
+# Over it is answered 429 with Retry-After, the seconds until the day or
+# minute ends.
+#
+# Teams created in a day: a league set up in one sitting is some 60.
+NEW_TEAMS_PER_USER_PER_DAY = _int_setting("BREAKSIDE_NEW_TEAMS_PER_USER_PER_DAY", 100, minimum=0)
+# Games started in a day. A scrimmage is two.
+NEW_GAMES_PER_USER_PER_DAY = _int_setting("BREAKSIDE_NEW_GAMES_PER_USER_PER_DAY", 300, minimum=0)
+# Bytes by which an account's saves may make the stored games grow in a day.
+# Every sync stores a version of the whole game, and a game keeps its newest
+# 200, so what a game leaves behind is 200 times its size at the end: 11 MB
+# with every throw recorded, 35 MB for a long one with positions as well.
+GAME_BYTES_PER_USER_PER_DAY = _int_setting(
+    "BREAKSIDE_GAME_BYTES_PER_USER_PER_DAY", 4 * 1024 * 1024 * 1024, minimum=0)
+# Events created in a day.
+NEW_EVENTS_PER_USER_PER_DAY = _int_setting(
+    "BREAKSIDE_NEW_EVENTS_PER_USER_PER_DAY", 100, minimum=0)
+# Player records created in a day.
+NEW_PLAYERS_PER_USER_PER_DAY = _int_setting(
+    "BREAKSIDE_NEW_PLAYERS_PER_USER_PER_DAY", 2000, minimum=0)
+# Share links and invites created in a day, whatever became of them since.
+NEW_SHARE_LINKS_PER_USER_PER_DAY = _int_setting(
+    "BREAKSIDE_NEW_SHARE_LINKS_PER_USER_PER_DAY", 200, minimum=0)
+NEW_INVITES_PER_USER_PER_DAY = _int_setting(
+    "BREAKSIDE_NEW_INVITES_PER_USER_PER_DAY", 500, minimum=0)
+# Pictures fetched for a team icon.
+IMAGE_FETCHES_PER_USER_PER_MINUTE = _int_setting(
+    "BREAKSIDE_IMAGE_FETCHES_PER_USER_PER_MINUTE", 20, minimum=0)
+IMAGE_FETCHES_PER_USER_PER_DAY = _int_setting(
+    "BREAKSIDE_IMAGE_FETCHES_PER_USER_PER_DAY", 200, minimum=0)
+#
+# And one for the whole server: free space, in bytes, that versions of games
+# leave on the disk. With less than this free, a save stores the game but no
+# version of it, and logs that; the losing copy of a conflict is still backed
+# up, and no version can be restored. 0 switches it off.
+KEEP_FREE_DISK_BYTES = _int_setting(
+    "BREAKSIDE_KEEP_FREE_DISK_BYTES", 500 * 1024 * 1024, minimum=0)
 
 # =============================================================================
 # Feature flags

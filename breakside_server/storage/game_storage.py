@@ -191,6 +191,72 @@ def _adopt_newer_squad(final_data: dict, other: Optional[dict]) -> bool:
     return True
 
 
+def _size(path: Path) -> int:
+    """A file's size in bytes; 0 when there is none."""
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _unlink(path: Path) -> int:
+    """Delete a file and return the bytes that freed."""
+    size = _size(path)
+    path.unlink()
+    return size
+
+
+def room_for_versions() -> bool:
+    """Whether the disk has the free space that versions have to leave
+    (``config.KEEP_FREE_DISK_BYTES``).
+
+    A version of a game that is saved again in a moment is an extra; the game
+    itself is not, nor is the losing copy of a conflict, which is nowhere
+    else. The room that is left is for those.
+    """
+    keep = config.KEEP_FREE_DISK_BYTES
+    if keep <= 0:
+        return True
+    try:
+        return shutil.disk_usage(GAMES_DIR).free >= keep
+    except OSError:
+        return True                     # not known: writing it will tell
+
+
+class NoVersionKept(Exception):
+    """What a restore would replace is in no version of the game, and could
+    not be stored as one. Nothing was changed."""
+
+
+def _keep_replaced(versions_dir: Path, current_file: Path, existing: dict,
+                   room: bool) -> int:
+    """See to it that a version holds the stored game when a restore has
+    replaced it, and return the bytes that took.
+
+    The newest does, to the byte, unless the game was saved while no version
+    could be written, or was changed in place since (its phase, a squad, its
+    end). With ``room`` the restore writes a version of its own and older ones
+    are pruned after it, so only the newest counts. Without, it does neither,
+    and any version will do.
+
+    Raises:
+        NoVersionKept: None does, and none could be stored.
+    """
+    try:
+        stored = current_file.read_bytes()
+        versions = sorted(versions_dir.glob("*.json"), reverse=True)
+        for version in versions[:1] if room else versions:
+            if _size(version) == len(stored) and version.read_bytes() == stored:
+                return 0
+        if not room:
+            raise NoVersionKept("the disk is nearly full")
+        kept = versions_dir / f"{_unique_version_file(versions_dir)}.json"
+        atomic_write_json(kept, existing)
+        return _size(kept)
+    except OSError as failure:
+        raise NoVersionKept(str(failure)) from failure
+
+
 def _iso_ms(timestamp: float) -> str:
     """Epoch seconds → the ISO form the client writes (`Date.toISOString()`)."""
     stamp = datetime.fromtimestamp(timestamp, tz=timezone.utc)
@@ -251,7 +317,8 @@ def save_game_version(game_id: str, game_data: dict,
       - merge_pending_lines=False disables ALL merging: game_data is written
         verbatim as the new current state. Used by version restore, which must
         be a faithful rollback — a pendingNextLine newer than the snapshot
-        being restored must not survive the restore.
+        being restored must not survive the restore. What it replaces is
+        stored as a version first when no version holds it (_keep_replaced).
       - base_play, from an authoritative writer, is the play token its copy
         grew from (storage/game_conflict.py). When it is not the stored
         play's token and the play differs, the two copies diverged: the one
@@ -279,9 +346,11 @@ def save_game_version(game_id: str, game_data: dict,
         outcome: If given, filled in place with what the save did:
             ``play`` (the stored play token, set only when the writer's
             play was stored, so a client may adopt it as its base),
-            ``kept`` ('incoming' | 'server', set only on a divergence) and
+            ``kept`` ('incoming' | 'server', set only on a divergence),
             ``conflict`` (the conflict record, set only when play was lost
-            from the kept copy's point of view and backed up)
+            from the kept copy's point of view and backed up) and ``grew``
+            (the bytes the save added to the game's folder, less what its
+            pruning removed; never below 0)
 
     Returns:
         Path to the version file that was created. Best-effort: if the
@@ -292,6 +361,9 @@ def save_game_version(game_id: str, game_data: dict,
     Raises:
         tombstones.TeamClosed: The game's team has been erased, or is being
             deleted. Nothing is written, not even the game's directory.
+        NoVersionKept: With merge_pending_lines=False only: what would be
+            replaced is in no version and could not be stored as one.
+            Nothing is written.
     """
     game_dir = _safe_game_dir(game_id)
     versions_dir = game_dir / "versions"
@@ -327,11 +399,14 @@ def save_game_version(game_id: str, game_data: dict,
             # the real error.
             pass
 
+        # Asked once: what is kept, written and pruned follows from one answer.
+        room = room_for_versions()
+        grew = 0
         decision = None
         if existing is not None and merge_pending_lines and authoritative_game_data:
             decision = resolve_divergence(existing, game_data, base_play)
             if decision is not None:
-                _record_divergence(game_dir, game_id, existing, game_data, decision)
+                grew += _record_divergence(game_dir, game_id, existing, game_data, decision)
                 if decision["kept"] == "server":
                     # The stored copy recorded more recently: keep its play,
                     # exactly as for a writer that does not own the play.
@@ -359,12 +434,16 @@ def save_game_version(game_id: str, game_data: dict,
         else:
             # First write for this game (nothing to merge against), or a
             # merge_pending_lines=False restore (snapshot written verbatim).
+            if existing is not None:
+                grew += _keep_replaced(versions_dir, current_file, existing, room)
             final_data = game_data
 
-        path = _write_game_version(game_dir, versions_dir, current_file,
-                                   game_id, final_data)
+        path, written = _write_game_version(game_dir, versions_dir, current_file,
+                                            game_id, final_data, room)
+        grew += written
 
     if outcome is not None:
+        outcome["grew"] = max(0, grew)
         if authoritative_game_data:
             outcome["play"] = play_token(final_data)
         if decision is not None:
@@ -389,21 +468,24 @@ def _take_leftover_links(game_id: str) -> None:
 
 
 def _prune_conflict_backups(conflicts_dir: Path,
-                            keep: Optional[int] = None) -> None:
+                            keep: Optional[int] = None) -> int:
     """Delete all but the newest ``keep`` conflict backups (names start with
-    their timestamp, so name order is age order)."""
+    their timestamp, so name order is age order). Returns the bytes freed."""
     keep = MAX_CONFLICT_BACKUPS if keep is None else keep
     backups = sorted(p for p in conflicts_dir.glob("*.json") if p.is_file())
+    freed = 0
     for old in backups[:max(0, len(backups) - keep)]:
         try:
-            old.unlink()
+            freed += _unlink(old)
         except OSError:
             logger.warning("Could not prune conflict backup %s", old, exc_info=True)
+    return freed
 
 
 def _record_divergence(game_dir: Path, game_id: str, existing: dict,
-                       incoming: dict, decision: dict) -> None:
+                       incoming: dict, decision: dict) -> int:
     """Back up the losing copy of a conflict to ``conflicts/`` and log it.
+    Returns the bytes that added to the folder, less what was pruned from it.
 
     Called under _SAVE_LOCK. Sets ``decision["record"]`` (what the sync
     response reports) when there was something to back up. A divergence
@@ -415,16 +497,18 @@ def _record_divergence(game_dir: Path, game_id: str, existing: dict,
     if not decision["conflict"]:
         logger.info("Game %s: diverged copies, kept %s; the other held no play of its own",
                     game_id, kept)
-        return
+        return 0
     loser = existing if kept == "incoming" else incoming
     conflicts_dir = game_dir / "conflicts"
     backup_name = None
+    grew = 0
     try:
         conflicts_dir.mkdir(exist_ok=True)
         stem = _unique_version_file(conflicts_dir)
         backup_name = f"{stem}-{'server' if kept == 'incoming' else 'incoming'}.json"
         atomic_write_json(conflicts_dir / backup_name, loser)
-        _prune_conflict_backups(conflicts_dir)
+        grew = _size(conflicts_dir / backup_name)
+        grew -= _prune_conflict_backups(conflicts_dir)
     except OSError:
         logger.error("CONFLICT BACKUP FAILED for game %s in %s", game_id, conflicts_dir,
                      exc_info=True)
@@ -449,10 +533,11 @@ def _record_divergence(game_dir: Path, game_id: str, existing: dict,
     logger.warning("Game %s: CONFLICT between diverged copies; kept %s, %d play item(s) "
                    "only in the other, backed up as %s",
                    game_id, kept, decision["lostItems"], backup_name)
+    return grew
 
 
-def _prune_versions(versions_dir: Path, max_versions: int = MAX_VERSIONS) -> None:
-    """Bound the number of retained version files.
+def _prune_versions(versions_dir: Path, max_versions: int = MAX_VERSIONS) -> int:
+    """Bound the number of retained version files. Returns the bytes freed.
 
     Keeps the most recent ``max_versions`` files in full; for everything older,
     keeps only the last version of each calendar day (a daily snapshot) and
@@ -460,13 +545,13 @@ def _prune_versions(versions_dir: Path, max_versions: int = MAX_VERSIONS) -> Non
     the first 10 chars and lexical order matches chronological order.
     """
     if max_versions <= 0:
-        return
+        return 0
     try:
         files = sorted(versions_dir.glob("*.json"), key=lambda p: p.stem)
     except OSError:
-        return
+        return 0
     if len(files) <= max_versions:
-        return
+        return 0
 
     older = files[:-max_versions]  # everything except the most-recent N
     # Among the older files, keep the last one per day (its date prefix).
@@ -476,12 +561,14 @@ def _prune_versions(versions_dir: Path, max_versions: int = MAX_VERSIONS) -> Non
         keep_per_day[day] = f  # later file for the same day overwrites → last wins
     keep = set(keep_per_day.values())
 
+    freed = 0
     for f in older:
         if f not in keep:
             try:
-                f.unlink()
+                freed += _unlink(f)
             except OSError:
                 pass
+    return freed
 
 
 def _unique_version_file(versions_dir: Path) -> str:
@@ -502,9 +589,10 @@ def _unique_version_file(versions_dir: Path) -> str:
 
 
 def _write_game_version(game_dir: Path, versions_dir: Path, current_file: Path,
-                        game_id: str, game_data: dict) -> str:
+                        game_id: str, game_data: dict, room: bool) -> Tuple[str, int]:
     """Persist game_data as a new timestamped version + current.json.
 
+    Without ``room`` (room_for_versions) no version is written or pruned.
     The version backup is best-effort: a failed backup write (e.g. a
     root-owned ``versions/`` dir — the real 2026-07-03 staging incident) is
     logged loudly but does NOT fail the save. current.json — the state the
@@ -512,9 +600,10 @@ def _write_game_version(game_dir: Path, versions_dir: Path, current_file: Path,
     this particular sync is lost. A current.json failure still raises.
 
     Returns:
-        Path of the version file (as str). If the backup write failed, the
-        file at that path does not exist — the stem still serves as the
-        sync's timestamp label.
+        Path of the version file (as str), and the bytes the game's folder
+        grew by (below 0 when pruning removed more than was written). If the
+        backup write failed, the file at that path does not exist — the stem
+        still serves as the sync's timestamp label.
     """
     # Create timestamped, collision-free version
     timestamp = _unique_version_file(versions_dir)
@@ -522,29 +611,41 @@ def _write_game_version(game_dir: Path, versions_dir: Path, current_file: Path,
 
     # Write version file and current.json atomically (temp file + os.replace)
     # so a crash/concurrent read never sees a torn JSON file.
-    backup_ok = True
-    try:
-        atomic_write_json(version_file, game_data)
-    except OSError:
-        # Filesystem-level failure only (OSError): permissions/ownership,
-        # missing dir, disk full. Anything else (e.g. unserializable data)
-        # would fail the current.json write too and should surface there.
-        backup_ok = False
+    backup_ok = False
+    grew = -_size(current_file)
+    if not room:
         logger.error(
-            "VERSION BACKUP FAILED for game %s: could not write %s. "
-            "The sync continues (current.json is still updated) but NO "
-            "restore point was created for this sync. Check ownership/"
-            "permissions on %s — a root-owned dir breaks the service "
-            "user's writes; never run servers/scripts touching the data "
-            "dir as root.",
-            game_id, version_file, versions_dir, exc_info=True,
+            "VERSION BACKUP FAILED for game %s: the disk is nearly full. The "
+            "sync continues (current.json is still updated) but NO restore "
+            "point was created for this sync. Versions are stored again when "
+            "%d bytes are free (BREAKSIDE_KEEP_FREE_DISK_BYTES).",
+            game_id, config.KEEP_FREE_DISK_BYTES,
         )
+    else:
+        try:
+            atomic_write_json(version_file, game_data)
+            grew += _size(version_file)
+            backup_ok = True
+        except OSError:
+            # Filesystem-level failure only (OSError): permissions/ownership,
+            # missing dir, disk full. Anything else (e.g. unserializable data)
+            # would fail the current.json write too and should surface there.
+            logger.error(
+                "VERSION BACKUP FAILED for game %s: could not write %s. "
+                "The sync continues (current.json is still updated) but NO "
+                "restore point was created for this sync. Check ownership/"
+                "permissions on %s — a root-owned dir breaks the service "
+                "user's writes; never run servers/scripts touching the data "
+                "dir as root.",
+                game_id, version_file, versions_dir, exc_info=True,
+            )
     atomic_write_json(current_file, game_data)
+    grew += _size(current_file)
 
     # Prune old version backups to bound disk growth. Pointless (and
     # noisy) against a versions dir we just failed to write into.
     if backup_ok:
-        _prune_versions(versions_dir)
+        grew -= _prune_versions(versions_dir)
 
     # Optional: Git commit
     if ENABLE_GIT_VERSIONING:
@@ -591,7 +692,7 @@ def _write_game_version(game_dir: Path, versions_dir: Path, current_file: Path,
     # the index as this save left it, not have it written over afterwards.
     update_index_for_game(game_id, game_data)
 
-    return str(version_file)
+    return str(version_file), grew
 
 
 def get_game_current(game_id: str) -> dict:
@@ -723,7 +824,8 @@ def _stored_for_change(current_file: Path) -> dict:
 
 
 def update_squad_definition(game_id: str, updates: dict, *,
-                            guard: Optional[Callable[[dict, dict], None]] = None) -> dict:
+                            guard: Optional[Callable[[dict, dict], None]] = None,
+                            outcome: Optional[Dict[str, Any]] = None) -> dict:
     """
     Replace the squad definition of an intrasquad scrimmage half: any of
     rosterSnapshot (the squad), team / opponent (the squad names) and
@@ -743,6 +845,8 @@ def update_squad_definition(game_id: str, updates: dict, *,
             held, before anything is written: as for ``save_game_version``,
             the place to take out of ``updates`` whoever has been erased by
             now. It may change ``updates`` in place, or raise.
+        outcome: When given, ``grew`` is set in it: the bytes by which the
+            stored game grew.
 
     Returns:
         The stored squad definition: rosterSnapshot, team, opponent,
@@ -770,7 +874,10 @@ def update_squad_definition(game_id: str, updates: dict, *,
             updates = dict(updates, rosterSnapshot=snapshot)
 
         game_data.update(updates)
+        before = _size(current_file)
         atomic_write_json(current_file, game_data)
+        if outcome is not None:
+            outcome["grew"] = max(0, _size(current_file) - before)
         update_index_for_game(game_id, game_data)
 
     return {key: game_data.get(key) for key in ("rosterSnapshot",) + _SQUAD_NAME_KEYS}

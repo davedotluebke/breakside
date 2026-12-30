@@ -1560,6 +1560,7 @@ breakside_server/
 ├── json_response.py     # The API's JSON answer, written even when a stored document holds a value JSON cannot carry
 ├── image_errand.py      # The process each team-icon errand runs in (§ Team icon fetch)
 ├── image_fetch.py       # The errand itself: fetch a picture, make an icon (§ Team icon fetch)
+├── quotas.py            # Counts and daily allowances (§ How much an account or a team may make or use)
 ├── requirements.txt     # Python dependencies
 │
 ├── routers/             # API endpoints, one APIRouter per group
@@ -2338,7 +2339,8 @@ Every sync creates a timestamped version file:
 
 The version backup is **best-effort**: if step 1 fails (e.g. an unwritable /
 root-owned `versions/` dir — see the ops rule under Data Directory
-Structure), the failure is logged loudly (`VERSION BACKUP FAILED`) but the
+Structure — or a disk that is nearly full, § How much an account or a team may
+make or use), the failure is logged loudly (`VERSION BACKUP FAILED`) but the
 sync still succeeds — `current.json` is written and the client gets a normal
 200. Only the restore point for that sync is lost. A failure writing
 `current.json` itself still fails the sync (that would be real data loss),
@@ -2346,12 +2348,19 @@ and since the app now attaches CORS headers to unhandled 500s (exception
 handler in `main.py`), the browser sees a real 500 instead of an opaque
 network `TypeError` the sync layer would misread as "offline".
 
+A restore writes a version back as the current state, and it can be undone.
+When the newest version is not the game as it stands (it was saved while no
+version could be written, or was changed in place since: its phase, a squad,
+its end), that is stored as a version first. When it cannot be, and no older
+version holds it either, the restore is refused with a `503` and nothing
+changes.
+
 ### What the server takes from a client
 
 A game, team, player or event arrives as a whole JSON document, written by whatever copy of the app a coach has open, including one that has been off line for a week. The server stores most of it without reading it. Three rules decide what happens to the rest (`breakside_server/document_checks.py`, pure code: no storage, no web framework):
 
 1. **A wrong type where the server reads is refused.** The server reads a game's `points`, each point's `players` and `possessions`, each possession's `events`, the names in an event, the roster snapshot, `team`, `opponent` and `teamId`; a team's `name` and `teamSymbol`; a player's `name`, `nickname` and `number`; an event's `name` and `phases`. One of those in a form the app never writes (a number where a list belongs, an object where a name belongs) gets a `400` that names the field, and nothing is written. No copy of the app sends such a document, and before this rule one of them stored was a fault on every later read of that game.
-2. **Length, and a field the server does not need, never refuse a whole document.** The sync queue sends whole documents again, tries five times and then sets the change aside (§ Offline Support), so a refusal there loses a coach's work. Text that is too long is cut. An `eventId` that is not an ID, or that names another team's event, is left out (one that names an event the server has not seen yet is kept: an event made off line can arrive after its games). A `phase` or `scrimmageName` that is not text, a `gender` the app does not write, a team icon that is not an inline PNG, JPEG, GIF or WebP are left out. The write goes through, and the server logs what it did by field name and length, never by value. Three bounds are the exception and do refuse, because nothing can be cut to fit them: a document nested more than `MAX_JSON_DEPTH` deep, an ID longer than `MAX_ID_CHARS` (a game's ID is made from both teams' names, so two very long names can reach it), and a roster of more than 500 players.
+2. **Length, and a field the server does not need, never refuse a whole document.** (One exception: a player or an event record many times the size of any the app writes.) The sync queue sends whole documents again, tries five times and then sets the change aside (§ Offline Support), so a refusal there loses a coach's work. Text that is too long is cut. An `eventId` that is not an ID, or that names another team's event, is left out (one that names an event the server has not seen yet is kept: an event made off line can arrive after its games). A `phase` or `scrimmageName` that is not text, a `gender` the app does not write, a team icon that is not an inline PNG, JPEG, GIF or WebP are left out. The write goes through, and the server logs what it did by field name and length, never by value. Three bounds are the exception and do refuse, because nothing can be cut to fit them: a document nested more than `MAX_JSON_DEPTH` deep, an ID longer than `MAX_ID_CHARS` (a game's ID is made from both teams' names, so two very long names can reach it), and a roster of more than 500 players.
 3. **A value that has no form in an answer is replaced** (`settle`). A key with the name of something every JavaScript object inherits (`__proto__`, `constructor` and the like) is removed at every level. Half of a character pair becomes U+FFFD: text cut by a count of UTF-16 units, as the app cuts some of its labels (`.slice(0, 20)`), can end in the first half of an emoji, and that half has no form in UTF-8. A number that is not finite becomes null, which is what a browser writes for one.
 
 An edit that arrives without a name keeps the name the record has; a new record without one is refused.
@@ -2367,6 +2376,8 @@ The limits are settings in `config.py`, each read from the environment (`BREAKSI
 | `MAX_NAME_CHARS` | 100 | A team, opponent, player, event or display name |
 | `MAX_SYMBOL_CHARS` | 8 | A team's symbol (the app writes 4) |
 | `MAX_JERSEY_CHARS` | 20 | A jersey number written as text (the roster takes any text there once the coach confirms it) |
+| `MAX_PLAYER_BYTES` | 16,384 | A whole player record (the app's are a few hundred bytes) |
+| `MAX_EVENT_BYTES` | 262,144 | A whole event record (the app's are a few thousand bytes) |
 | `MAX_ICON_CHARS` | 400,000 | A team's inline icon (the app keeps its own under 256 KB) |
 | `MAX_EVENT_PHASES`, `MAX_PHASE_CHARS` | 50, 40 | An event's phases, and the length of one |
 | `MAX_GAME_PLAYER_IDS` | 500 | The player IDs of one game that go into the index (as many as a roster may hold) |
@@ -2396,6 +2407,46 @@ A browser cannot read a picture from another site, so for a team icon the server
 - **What it says.** An inline PNG or one of a few fixed sentences (the constants at the top of `image_fetch.py`), which the server checks before it passes them on and the coach sees as they are. Nothing the far side sent, and nothing of the address, goes into an answer or into the log; the log gets the kind of fault. A fault of the program's own (a library it cannot find, say) is a `503` and an error in the log, not a verdict on the picture.
 
 The request names the app (`User-Agent` with `APP_ORIGIN`); some sites refuse a program that does not say who it is. Tests: `test_image_fetch.py` (what it fetches and decodes, with a stand-in for the network) and `test_image_errand.py` (the real program against a small server on the same machine).
+
+### How much an account or a team may make or use
+
+Anyone can sign up, so what one account can make the server store or do has an upper end (`breakside_server/quotas.py`). There are two kinds of limit, answered differently on purpose:
+
+- **A count** is how many of something may exist at once. Waiting does not help, so the answer is `403` with a sentence that names the limit ("This team has as many events as a team can have; delete one it no longer needs (the limit is 200)").
+- **An allowance** is how much one account may do in a UTC day, or in a minute of the clock. Waiting does help, so the answer is `429` with `Retry-After` in whole seconds, the time until that day or minute is over. `Retry-After` is among the headers a page may read (`expose_headers` in `main.py`). Each account has its own, so nobody can use up what the others on their team need.
+
+| Setting | Default | What it limits | The most that seems honestly possible |
+|---|---|---|---|
+| `MAX_TEAMS_PER_USER` | 200 | Teams one account coaches, asked when it creates one | 60: one account that holds a whole league |
+| `NEW_TEAMS_PER_USER_PER_DAY` | 100 | Teams created in a day | 60: that league, set up in one sitting |
+| `MAX_GAMES_PER_TEAM` | 5,000 | Games of one team, scrimmages included | some 250 a year |
+| `NEW_GAMES_PER_USER_PER_DAY` | 300 | Games started in a day | 100: a clinic of 50 scrimmages, which are two games each |
+| `GAME_BYTES_PER_USER_PER_DAY` | 4 GiB | Bytes by which an account's saves make the stored games grow in a day | 1.7 GiB: 50 long games in Field mode, all recorded under one account |
+| `MAX_EVENTS_PER_TEAM` | 200 | Events of one team | 20 a year |
+| `NEW_EVENTS_PER_USER_PER_DAY` | 100 | Events created in a day | 60: one for each team of that league |
+| `NEW_PLAYERS_PER_USER_PER_DAY` | 2,000 | Player records created in a day | 1,500: every roster of that league, typed in |
+| `MAX_SHARE_LINKS_PER_TARGET` | 20 | Share links of one game, or of one event, that work at the same time | 5 |
+| `NEW_SHARE_LINKS_PER_USER_PER_DAY` | 200 | Share links created in a day, revoked or not | 50 |
+| `MAX_OPEN_INVITES_PER_TEAM` | 200 | Invites of one team that can still be used | 30 |
+| `NEW_INVITES_PER_USER_PER_DAY` | 500 | Invites created in a day, revoked or not | 120: two for each team of that league |
+| `IMAGE_FETCHES_PER_USER_PER_MINUTE`, `..._PER_DAY` | 20, 200 | Pictures fetched for a team icon | 10, 60 |
+| `KEEP_FREE_DISK_BYTES` | 500 MiB | Free space that versions of games leave on the disk (below) | |
+
+Each is one setting in `config.py`, read from the environment (`BREAKSIDE_` and the name); `0` switches that one limit off. A roster has its own (`MAX_ROSTER_ENTRIES` in `routers/teams.py`), and so has the list of games of an event (`MAX_EVENT_GAMES`). How many records there may be says little unless one has a size: a player and an event have one of their own (`MAX_PLAYER_BYTES`, `MAX_EVENT_BYTES`), and a game and a team are bounded by the size of a request, which the reverse proxy in front of the server has to limit. 1 MB is ample: a game of 60 long points with every position recorded is under 400 KB.
+
+**The numbers are far above what coaching does, and that is the rule for changing them.** What the sync queue does with a refusal costs a coach either way (§ Offline Support). A change that a count refuses (`403`) is sent again, five times, and then set aside, so the server never gets it. One that an allowance refuses (`429`) keeps its place and waits, and every change behind it waits too, if need be until midnight UTC; copies of the app from before 2.34.2 set that one aside as well. So on a route the queue writes to (a game, a team, a player, an event) no limit may be one that coaching can reach: those limits are a brake on a client that has run away, and nothing else. The last column is what each was sized from: not what most accounts do, but the most that one could come to.
+
+**Only something new is counted.** Writing a team, player or game that exists goes through at any count. A game is new when the server holds no copy of it; that is asked at the write itself, with the lock held (`save_game_version`'s `guard`), after the caller has been found allowed to record for the team, so that a request without the right uses up nothing. Where a rule has both a count and an allowance, the count is asked first, for the same reason. A refusal stores nothing. What was created and deleted again stays counted for its day.
+
+**Game data is counted by what stays on the disk.** Every sync and every restore stores a version of the whole game, but a game keeps only its newest 200 versions and one a day of the older ones, so in a long game a save soon replaces about as much as it adds. What counts against the writer's day is the bytes the game's folder grew by, versions and conflict backups included and pruned ones taken off, and never less than 0 (`save_game_version` reports it as `grew`). A game leaves about 200 times its final size behind: 3 MB with scores only, 11 MB with every throw, 35 MB for a long one in Field mode, where the same saves write 170 MB in all. It is added after the write and asked before the next one, so the write that passes the limit is still stored and the one after it is refused. A squad edit rewrites the game in place and stores no version; what it adds is counted too, but it is never refused. A game's phase and its end add a few bytes and are not counted.
+
+**Versions stop before the disk is full.** A version of a game that is saved again in a moment is an extra; the game itself is not. With less than `KEEP_FREE_DISK_BYTES` free, a save stores the game, leaves its version out and logs an error (`VERSION BACKUP FAILED`), so that games, teams and players can still be saved. The losing copy of a conflict is still backed up, because it is nowhere else, and a restore does not replace a game that has no version (§ Automatic Versioning). This holds for the server as a whole, however many accounts there are. It buys time, no more: whoever runs the server has to watch the disk.
+
+**Kept in memory.** There is one server process, and a restart starts every allowance again. A day's worth can pass shortly before midnight UTC and another shortly after it. The counts are made from what is stored, each time. Nothing is counted on a server that runs with authentication off (a development or test server), where every request comes from the same stand-in user.
+
+How fast requests may arrive, and how large one may be, is a matter for the reverse proxy in front of the server.
+
+Tests: `test_quotas.py` (the two kinds of limit), `test_quota_routes.py` (each rule where it is asked, what is counted, the room on the disk).
 
 ### Offline Support
 

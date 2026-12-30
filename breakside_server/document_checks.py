@@ -15,7 +15,9 @@ do without.** The app's offline queue re-sends whole documents, tries a few
 times and then sets the change aside, so refusing a game over one long name
 would lose the game. A value over its limit is cut to it; an optional field
 in a form that cannot be used is left out. Each such repair is reported as a
-note for the log, naming the field and the lengths and never the value.
+note for the log, naming the field and the lengths and never the value. The
+one exception is a player or an event record many times the size of any the
+app writes.
 
 **A value that has no form in an answer is replaced.** Text that was cut in
 the middle of an emoji arrives with half of a character pair at its end, and
@@ -26,6 +28,7 @@ The limits are settings (``config.MAX_...``). Nothing in this module touches
 storage or the web framework, so the same code can be run over documents
 that are already stored to see what it would make of them.
 """
+import json
 import math
 import re
 from typing import Any, List, Optional
@@ -463,7 +466,10 @@ def check_player(player: Any, stored: Optional[dict] = None) -> List[str]:
 
     The name follows ``_name_field``. ``nickname`` is text or null. ``number``
     is null, a number, or text cut to the limit. A ``gender`` that is not one
-    of the values the app writes is left out.
+    of the values the app writes is left out. A record that is still larger
+    than ``config.MAX_PLAYER_BYTES`` after that is refused: how many records
+    an account may add (quotas.py) says little about how much it may store
+    unless a record has a size.
     """
     if not isinstance(player, dict):
         raise Refused("A player must be an object")
@@ -481,6 +487,9 @@ def check_player(player: Any, stored: Optional[dict] = None) -> List[str]:
     if "gender" in player and player["gender"] not in PLAYER_GENDERS:
         del player["gender"]
         notes.append("gender was not a known value and was left out")
+
+    if len(json.dumps(player)) > config.MAX_PLAYER_BYTES:
+        raise Refused(f"A player record holds at most {config.MAX_PLAYER_BYTES} bytes")
     return notes
 
 
@@ -490,7 +499,8 @@ def check_event(event: Any, stored: Optional[dict] = None) -> List[str]:
 
     The name follows ``_name_field``. ``phases`` is a list of text or null:
     each phase follows ``clean_phase``, empty ones and repeats are left out,
-    and a list over the limit keeps its first entries.
+    and a list over the limit keeps its first entries. A record still larger
+    than ``config.MAX_EVENT_BYTES`` after that is refused, as a player's is.
     """
     if not isinstance(event, dict):
         raise Refused("An event must be an object")
@@ -510,4 +520,7 @@ def check_event(event: Any, stored: Optional[dict] = None) -> List[str]:
         if len(kept) < len([p for p in cleaned if p]):
             notes.append("a phase listed more than once is kept once")
         event["phases"] = kept
+
+    if len(json.dumps(event)) > config.MAX_EVENT_BYTES:
+        raise Refused(f"An event record holds at most {config.MAX_EVENT_BYTES} bytes")
     return notes

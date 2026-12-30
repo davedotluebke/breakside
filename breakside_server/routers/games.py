@@ -29,11 +29,13 @@ from ._shared import (
     get_json_body,
     get_optional_user,
     get_recent_activity,
+    get_team_games,
     get_user_teams,
     import_server_module,
     is_admin,
     list_all_games,
     list_game_versions,
+    NoVersionKept,
     play_token,
     recheck_game_recorder,
     remove_game_from_event,
@@ -57,6 +59,9 @@ document_checks = import_server_module("document_checks")
 # The answer that carries a stored game: written even if the game holds a
 # value JSON cannot carry (json_response.py).
 SafeJSONResponse = import_server_module("json_response").SafeJSONResponse
+
+# How much an account or a team may make or use (quotas.py).
+quotas = import_server_module("quotas")
 
 router = APIRouter()
 
@@ -103,6 +108,10 @@ async def sync_game(
     # it. Current clients strip it; this is for any that don't.
     game_data.pop("basePlay", None)
 
+    # What this account has stored today: asked before the write, counted
+    # after it.
+    quotas.may_write_game(user.get("id"))
+
     # Determine whether this writer owns the game's play data. The Active
     # Coach owns points/scores/events; a Line Coach (or any other coach)
     # syncing while someone else holds the Active Coach role may only
@@ -147,6 +156,13 @@ async def sync_game(
         # deleted since the dependency looked, and their membership with it.
         recheck_game_recorder(user, stored_team_id or team_id)
 
+        # A game that is not stored yet counts against how many its team may
+        # have and how many this account may start in a day. Asked here, with
+        # the lock held, so that two first syncs cannot both pass on the same
+        # count.
+        if existing is None:
+            quotas.may_start_game(user.get("id"), lambda: len(get_team_games(team_id)))
+
         # Erasure guard. This body is a whole game document from a client
         # that may not have synced since a player was erased — its event log
         # and roster snapshot would otherwise reinstate the name, and since
@@ -175,6 +191,8 @@ async def sync_game(
         )
     except TeamClosed as closed:
         raise team_closed_error(closed)
+
+    quotas.wrote_game(user.get("id"), outcome.pop("grew", 0))
 
     if repairs:
         logger.warning("Game %s was stored with repairs: %s", game_id, "; ".join(repairs))
@@ -492,10 +510,13 @@ async def patch_scrimmage_squad(
     def at_the_write(incoming: Dict[str, Any], stored_now: Dict[str, Any]) -> None:
         scrub_erased_from_game(incoming, stored_now.get("teamId"))
 
+    outcome: Dict[str, Any] = {}
     try:
-        stored = update_squad_definition(game_id, updates, guard=at_the_write)
+        stored = update_squad_definition(game_id, updates, guard=at_the_write, outcome=outcome)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"Game {game_id} not found")
+    # Counted like a save, and never refused: it stores no version.
+    quotas.wrote_game(user.get("id"), outcome.get("grew", 0))
     return {"status": "updated", "game_id": game_id, **stored}
 
 
@@ -617,14 +638,18 @@ async def restore_version(game_id: str, timestamp: str, user: dict = Depends(req
 
     This is a FAITHFUL rollback: the restored snapshot becomes the new
     current state verbatim — no pendingNextLine re-merge against the state
-    being rolled back (merge_pending_lines=False). The restore itself is
-    versioned, so nothing is lost and a restore can be undone.
+    being rolled back (merge_pending_lines=False). A restore can be undone:
+    when no version holds the state it replaces, that is stored as one first,
+    and when it cannot be, the answer is 503 and nothing changes.
 
     Requires: Coach access to the game's team.
     """
     validate_id(timestamp, "timestamp")
     if not game_exists(game_id):
         raise HTTPException(status_code=404, detail=f"Game {game_id} not found")
+
+    # A restore stores a version like a sync does, and counts like one.
+    quotas.may_write_game(user.get("id"))
 
     try:
         game_data = get_game_version(game_id, timestamp)
@@ -640,10 +665,20 @@ async def restore_version(game_id: str, timestamp: str, user: dict = Depends(req
                 status_code=400,
                 detail="This version does not have the shape of a game and cannot be restored",
             )
+        outcome: Dict[str, Any] = {}
         await run_in_threadpool(
             save_game_version, game_id, game_data,
             merge_pending_lines=False,
+            outcome=outcome,
         )
+        quotas.wrote_game(user.get("id"), outcome.get("grew", 0))
         return {"status": "restored", "game_id": game_id, "timestamp": timestamp}
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"Version {timestamp} not found")
+    except NoVersionKept as failure:
+        logger.error("No version of game %s was restored: the game as it stands could "
+                     "not be stored as a version first (%s)", game_id, failure)
+        raise HTTPException(
+            status_code=503,
+            detail="The game as it stands could not be kept as a version, so nothing was restored",
+        )

@@ -21,6 +21,9 @@ router = APIRouter()
 # Sending for a picture and making an icon of it (image_errand.py).
 image_errand = import_server_module("image_errand")
 
+# How much an account or a team may make or use (quotas.py).
+quotas = import_server_module("quotas")
+
 
 @router.get("/api")
 async def api_info():
@@ -79,11 +82,13 @@ async def proxy_image(body: dict = Body(...), user: dict = Depends(get_current_u
     address that is not allowed or gave no usable picture, 504 when it took
     too long, 503 (with Retry-After) when the server is busy fetching others
     or the caller's last one is still under way, 503 when the server cannot
-    process pictures.
+    process pictures. 429 (with Retry-After) when the caller has had its
+    pictures for this minute or this day (quotas.py).
     """
     url = body.get("url") if isinstance(body, dict) else None
     if not url:
         raise HTTPException(status_code=400, detail="Missing 'url' in request body")
+    quotas.may_fetch_picture(user.get("id"))
     try:
         data_url = await image_errand.icon_from(url, user["id"])
     except image_errand.Refused as refused:

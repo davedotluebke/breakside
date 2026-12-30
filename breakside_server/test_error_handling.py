@@ -18,6 +18,7 @@ root-caused during the 2026-07-03 staging incident:
 
 Run: python3 -m pytest breakside_server/test_error_handling.py -v
 """
+import errno
 import json
 import os
 import stat
@@ -304,6 +305,47 @@ class TestBackupFailureDegrades:
         assert r.json()["status"] == "synced"
         game = client.get(f"/api/games/{game_id}").json()
         assert game["score"] == 2
+
+    def test_a_restore_is_refused_when_what_it_replaces_cannot_be_kept(
+            self, client, seeded, caplog):
+        # The last sync got no version, so a restore would lose it.
+        _as(MOCK_COACH)
+        game_id = "ErrH-Restore-0001"
+        url = f"/api/games/{game_id}"
+        first = client.post(f"{url}/sync", json=_game_body(seeded, score=1)).json()["version"]
+        versions_dir = seeded["data_dir"] / "games" / game_id / "versions"
+        _make_unwritable(versions_dir)
+        try:
+            assert client.post(f"{url}/sync", json=_game_body(seeded, score=2)).status_code == 200
+            refused = client.post(f"{url}/restore/{first}")
+        finally:
+            _make_writable(versions_dir)
+        assert refused.status_code == 503
+        assert "nothing was restored" in refused.json()["detail"]
+        assert "No version of game" in caplog.text
+        assert client.get(url).json()["score"] == 2
+
+        assert client.post(f"{url}/restore/{first}").status_code == 200
+        assert client.get(url).json()["score"] == 1
+        scores = [json.loads(v.read_text())["score"] for v in sorted(versions_dir.glob("*.json"))]
+        assert scores == [1, 2, 1]
+
+    def test_a_full_disk_is_logged_as_what_it_is(self, seeded, monkeypatch, caplog):
+        # Not as the free space that versions leave, which is a setting.
+        from storage import game_storage
+        write = game_storage.atomic_write_json
+
+        def full(path, data, **how):
+            if path.parent.name == "versions":
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            write(path, data, **how)
+
+        monkeypatch.setattr(game_storage, "atomic_write_json", full)
+        game_storage.save_game_version(
+            "ErrH-Full-0001", {"team": "T", "opponent": "O", "teamId": seeded["team_id"]})
+        assert "VERSION BACKUP FAILED" in caplog.text
+        assert os.strerror(errno.ENOSPC) in caplog.text
+        assert "KEEP_FREE_DISK_BYTES" not in caplog.text
 
     def test_healthy_sync_still_writes_backups(self, client, seeded):
         # Guard against the degrade path accidentally becoming "never back up".
