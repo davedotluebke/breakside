@@ -5,7 +5,8 @@ Authorization runs through the shared require_* dependencies (which
 centralize admin bypass + the AUTH_REQUIRED short-circuit), like the rest
 of the API — no inline ``if auth_required():`` checks here.
 """
-from typing import Any, Dict
+import logging
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 
@@ -13,6 +14,7 @@ from ._shared import (
     event_exists,
     get_event,
     get_json_body,
+    import_server_module,
     list_team_events,
     require_body_team_coach,
     require_event_team_access,
@@ -25,6 +27,29 @@ from ._shared import (
     validate_id,
 )
 from ._shared import delete_event as delete_event_storage
+
+logger = logging.getLogger(__name__)
+
+# The shape of an event document (document_checks.py).
+document_checks = import_server_module("document_checks")
+
+# How much an account or a team may make or use (quotas.py).
+quotas = import_server_module("quotas")
+
+
+def _checked_event(event_data: Dict[str, Any], stored: Optional[dict] = None) -> list:
+    """Settle the shape of an inbound event, in place, or refuse the request
+    (``document_checks.check_event``). Returns the notes of what was cut or
+    left out."""
+    try:
+        return document_checks.check_event(event_data, stored=stored)
+    except document_checks.Refused as refused:
+        raise HTTPException(status_code=400, detail=refused.detail)
+
+
+def _log_repairs(event_id: str, repairs: list) -> None:
+    if repairs:
+        logger.warning("Event %s was stored with repairs: %s", event_id, "; ".join(repairs))
 
 router = APIRouter()
 
@@ -43,11 +68,16 @@ async def create_event(
     # for auth-disabled dev servers so events never land without a team.
     if not event_data.get('teamId'):
         raise HTTPException(status_code=400, detail="teamId is required")
+    validate_id(event_data['teamId'], "teamId")
 
+    repairs = _checked_event(event_data)
+    quotas.may_create_event(
+        user.get("id"), lambda: len(list_team_events(event_data['teamId'])))
     event_data['gameIds'] = []
     # A device that has not caught up with an erasure still lists the player.
     strip_erased_from_event(event_data, event_data['teamId'])
     event_id = save_event(event_data)
+    _log_repairs(event_id, repairs)
     return {"status": "created", "event_id": event_id, "event": get_event(event_id)}
 
 
@@ -78,13 +108,16 @@ async def update_event_endpoint(
     if not event_exists(event_id):
         raise HTTPException(status_code=404, detail=f"Event {event_id} not found")
 
+    existing = get_event(event_id)
+    repairs = _checked_event(event_data, stored=existing)
     # Preserve teamId from existing — an update can't move the event to
     # another team (authorization above checked the stored team).
-    event_data['teamId'] = get_event(event_id).get('teamId')
+    event_data['teamId'] = existing.get('teamId')
     # The body is the whole event as the device last saw it. A player erased
     # since then is taken out; the rest of the edit is kept.
     strip_erased_from_event(event_data, event_data['teamId'])
     update_event(event_id, event_data)
+    _log_repairs(event_id, repairs)
     return {"status": "updated", "event": get_event(event_id)}
 
 

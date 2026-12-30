@@ -42,13 +42,16 @@ def clear_state():
     decide ping cadence — leaving them behind lets one test's coaches make the
     next test's game look multi-coach.
     """
+    from storage import controller_storage
     with _lock:
         _controller_states.clear()
         _connected_coaches.clear()
+        controller_storage._recent_releases.clear()
     yield
     with _lock:
         _controller_states.clear()
         _connected_coaches.clear()
+        controller_storage._recent_releases.clear()
 
 
 # =============================================================================
@@ -703,6 +706,118 @@ def test_handoff_window_defaults_fast_for_an_unknown_holder():
     window = (expires - requested).total_seconds()
 
     assert window == pytest.approx(HANDOFF_EXPIRY_SECONDS, abs=1)
+
+
+# =============================================================================
+# The tables do not keep a game nobody returns to
+# =============================================================================
+
+def _age_everything(seconds):
+    """Make every entry in the three tables look ``seconds`` older, and let
+    the next ping or status read sweep."""
+    from storage import controller_storage
+    with _lock:
+        for coaches in _connected_coaches.values():
+            for info in coaches.values():
+                info["lastPing"] -= timedelta(seconds=seconds)
+                info["instances"] = {i: t - timedelta(seconds=seconds) for i, t in info["instances"].items()}
+        for state in _controller_states.values():
+            for role in ("activeCoach", "lineCoach"):
+                if state.get(role):
+                    then = datetime.fromisoformat(state[role]["lastPing"]) - timedelta(seconds=seconds)
+                    state[role]["lastPing"] = then.isoformat()
+        for key in list(controller_storage._recent_releases):
+            controller_storage._recent_releases[key] -= timedelta(seconds=seconds)
+        controller_storage._last_sweep = None
+
+
+def test_games_nobody_returns_to_are_forgotten():
+    from storage import controller_storage
+    for n in range(50):
+        game = f"game-{n}"
+        claim_role(game, "activeCoach", "user-alice", "Alice")
+        record_coach_ping(game, "user-alice", "Alice", "tab-1")
+        release_role(game, "activeCoach", "user-alice")
+    assert len(_connected_coaches) == 50 and len(_controller_states) == 50
+    assert len(controller_storage._recent_releases) == 50
+
+    _age_everything(STALE_TIMEOUT_SECONDS + 1)
+    record_coach_ping("game-now", "user-bob", "Bob", "tab-9")
+
+    assert list(_connected_coaches) == ["game-now"]
+    assert _controller_states == {}
+    assert controller_storage._recent_releases == {}
+
+
+def test_a_status_read_sweeps_too():
+    for n in range(20):
+        record_coach_ping(f"game-{n}", "user-alice", "Alice")
+        get_controller_state(f"game-{n}")
+    _age_everything(STALE_TIMEOUT_SECONDS + 1)
+    get_controller_state("game-now")
+    assert _connected_coaches == {}
+    assert list(_controller_states) == ["game-now"]
+
+
+def test_the_sweep_keeps_what_is_live():
+    from storage.controller_storage import get_connected_coaches
+    claim_role("game-old", "activeCoach", "user-alice", "Alice")
+    record_coach_ping("game-old", "user-alice", "Alice")
+    _age_everything(STALE_TIMEOUT_SECONDS + 1)
+
+    claim_role("game-live", "activeCoach", "user-bob", "Bob")
+    record_coach_ping("game-live", "user-bob", "Bob")
+    record_coach_ping("game-live", "user-eve", "Eve")
+    _age_everything(STALE_TIMEOUT_SECONDS - 30)        # still inside the timeout
+    record_coach_ping("game-other", "user-dana", "Dana")
+
+    assert "game-old" not in _connected_coaches and "game-old" not in _controller_states
+    assert sorted(c["displayName"] for c in get_connected_coaches("game-live")) == ["Bob", "Eve"]
+    assert get_controller_state("game-live")["activeCoach"]["userId"] == "user-bob"
+
+
+def test_a_game_with_a_handoff_under_way_is_kept_and_the_handoff_runs_its_course():
+    claim_role("game-1", "activeCoach", "user-alice", "Alice")
+    assert request_handoff("game-1", "activeCoach", "user-bob", "Bob")["success"]
+    with _lock:
+        handoff = _controller_states["game-1"]["pendingHandoff"]
+        handoff["expiresAt"] = (datetime.now() - timedelta(seconds=1)).isoformat()
+    _age_everything(0)
+    record_coach_ping("game-other", "user-dana", "Dana")
+
+    # The sweep did what the next read of that game would have done.
+    assert get_controller_state("game-1")["activeCoach"]["userId"] == "user-bob"
+    assert get_controller_state("game-1")["pendingHandoff"] is None
+
+
+def test_the_sweep_runs_at_most_once_an_interval():
+    from storage import controller_storage
+    record_coach_ping("game-old", "user-alice", "Alice")
+    _age_everything(STALE_TIMEOUT_SECONDS + 1)
+    with _lock:
+        controller_storage._last_sweep = datetime.now()      # one has just run
+    record_coach_ping("game-now", "user-bob", "Bob")
+    assert "game-old" in _connected_coaches
+
+    with _lock:
+        controller_storage._last_sweep = datetime.now() - timedelta(
+            seconds=controller_storage.SWEEP_INTERVAL_SECONDS + 1)
+    record_coach_ping("game-now", "user-bob", "Bob")
+    assert "game-old" not in _connected_coaches
+
+
+def test_the_sweep_changes_no_answer():
+    """A returning coach, after everything about them was forgotten, is
+    answered as on a first visit: which is what a coach past the timeout was
+    answered before, too."""
+    first = record_coach_ping("game-1", "user-alice", "Alice", "tab-1")
+    _age_everything(STALE_TIMEOUT_SECONDS + 1)
+    record_coach_ping("game-other", "user-dana", "Dana")
+    assert "game-1" not in _connected_coaches
+    again = record_coach_ping("game-1", "user-alice", "Alice", "tab-1")
+    assert again == first == {
+        "pingIntervalMs": PING_INTERVAL_SOLO_MS, "duplicateInstance": False, "otherInstances": []}
+    assert get_coach_ping_interval("game-1", "user-nobody") == PING_INTERVAL_MULTI_MS
 
 
 # =============================================================================

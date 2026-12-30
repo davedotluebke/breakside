@@ -4,6 +4,7 @@ Game endpoints: sync, retrieval, listing, metadata, deletion, and versions.
 Note: All API routes use /api/ prefix to avoid conflicts with PWA static file
 serving.
 """
+import copy
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,10 +13,10 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
 
 from ._shared import (
     add_game_to_event,
+    config,
     delete_game,
     end_game,
     event_exists,
@@ -28,10 +29,13 @@ from ._shared import (
     get_json_body,
     get_optional_user,
     get_recent_activity,
+    get_team_games,
     get_user_teams,
+    import_server_module,
     is_admin,
     list_all_games,
     list_game_versions,
+    NoVersionKept,
     play_token,
     recheck_game_recorder,
     remove_game_from_event,
@@ -48,6 +52,16 @@ from ._shared import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The shape of a game document (document_checks.py): what is refused, and
+# what is cut or left out so that the rest of a sync is kept.
+document_checks = import_server_module("document_checks")
+# The answer that carries a stored game: written even if the game holds a
+# value JSON cannot carry (json_response.py).
+SafeJSONResponse = import_server_module("json_response").SafeJSONResponse
+
+# How much an account or a team may make or use (quotas.py).
+quotas = import_server_module("quotas")
 
 router = APIRouter()
 
@@ -81,10 +95,22 @@ async def sync_game(
     if "team" not in game_data or "opponent" not in game_data:
         raise HTTPException(status_code=400, detail="Invalid game data: missing team or opponent")
 
+    # The document's shape, before anything reads it. A wrong type where the
+    # server reads is a 400. Anything else that is off is repaired in place
+    # and noted, so that a sync is never lost over a long name.
+    try:
+        repairs = document_checks.check_game(game_data)
+    except document_checks.Refused as refused:
+        raise HTTPException(status_code=400, detail=refused.detail)
+
     # A device's base belongs in the X-Base-Play header, never in the stored
     # game: a copy pulled later would carry a token that no longer describes
     # it. Current clients strip it; this is for any that don't.
     game_data.pop("basePlay", None)
+
+    # What this account has stored today: asked before the write, counted
+    # after it.
+    quotas.may_write_game(user.get("id"))
 
     # Determine whether this writer owns the game's play data. The Active
     # Coach owns points/scores/events; a Line Coach (or any other coach)
@@ -117,9 +143,25 @@ async def sync_game(
         stored["first"] = existing is None
         stored["event"] = existing.get("eventId") if isinstance(existing, dict) else None
 
+        # A game may name an event of its own team, or one that is not
+        # stored (yet: an event made off line can arrive after its games).
+        # One that is stored and belongs to another team is left out.
+        named = incoming.get("eventId")
+        if isinstance(named, str) and named and _is_event_of_another_team(named, team_id):
+            incoming.pop("eventId", None)
+            stored["refused_event"] = True
+            repairs.append("eventId named an event of another team and was left out")
+
         # May this caller still record for the team? It can have been
         # deleted since the dependency looked, and their membership with it.
         recheck_game_recorder(user, stored_team_id or team_id)
+
+        # A game that is not stored yet counts against how many its team may
+        # have and how many this account may start in a day. Asked here, with
+        # the lock held, so that two first syncs cannot both pass on the same
+        # count.
+        if existing is None:
+            quotas.may_start_game(user.get("id"), lambda: len(get_team_games(team_id)))
 
         # Erasure guard. This body is a whole game document from a client
         # that may not have synced since a player was erased — its event log
@@ -150,6 +192,11 @@ async def sync_game(
     except TeamClosed as closed:
         raise team_closed_error(closed)
 
+    quotas.wrote_game(user.get("id"), outcome.pop("grew", 0))
+
+    if repairs:
+        logger.warning("Game %s was stored with repairs: %s", game_id, "; ".join(repairs))
+
     # Keep the events' lists of games in step with the game as it is stored
     # now. After the save, so that a game that was refused is on no list.
     #
@@ -162,6 +209,9 @@ async def sync_game(
     event_id = game_data.get('eventId') if body_stored else stored.get("event")
     previous_event = stored.get("event")
     listing: Dict[str, Any] = {}
+    if body_stored and stored.get("refused_event"):
+        # The body named an event it may not join: say so, as before.
+        listing = {"eventListed": False}
     if isinstance(event_id, str) and event_id:
         try:
             listing = _list_in_event(game_id, event_id, stored.get("team"))
@@ -193,6 +243,21 @@ async def sync_game(
         **outcome,
         **listing,
     }
+
+
+def _is_event_of_another_team(event_id: str, team_id: Any) -> bool:
+    """Whether ``event_id`` names a stored event of a team other than
+    ``team_id``. An event that is not stored, or that names no team, is
+    nobody's, and so not another team's; and a game without a team has no
+    other team to speak of. Such a game keeps naming its event; whether it
+    gets onto the event's list is ``_list_in_event``'s question."""
+    try:
+        if not (isinstance(team_id, str) and team_id) or not event_exists(event_id):
+            return False
+        owner = get_event(event_id).get("teamId")
+        return isinstance(owner, str) and bool(owner) and owner != team_id
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def _list_in_event(game_id: str, event_id: str, team_id: Any) -> Dict[str, Any]:
@@ -256,7 +321,7 @@ async def get_game(game_id: str, user: dict = Depends(require_game_team_access))
     # sends back as X-Base-Play (see sync_game). A header for the same reason
     # as the stamp: the body is the game, and the client syncs it back.
     headers["X-Game-Play"] = play_token(game_data)
-    return JSONResponse(content=jsonable_encoder(game_data), headers=headers)
+    return SafeJSONResponse(content=jsonable_encoder(game_data), headers=headers)
 
 
 @router.get("/api/games/{game_id}/poll")
@@ -307,21 +372,22 @@ async def list_games_endpoint(user: Optional[dict] = Depends(get_optional_user))
     if not user:
         return {"games": [], "count": 0}
 
-    all_games = list_all_games()
+    # Whose games: every team's for an administrator, otherwise the caller's
+    # teams', and nothing is read at all for someone who is on no team. Off
+    # the event loop: the first listing after a restart reads every game.
+    if is_admin(user["id"]):
+        games = await run_in_threadpool(list_all_games)
+    else:
+        accessible_teams = set(get_user_teams(user["id"]))
+        if not accessible_teams:
+            return {"games": [], "count": 0}
+        games = await run_in_threadpool(list_all_games, accessible_teams)
 
     # Enrich games with activity info from controller state
-    for game in all_games:
+    for game in games:
         _enrich_game_with_activity(game)
 
-    # Admin sees all
-    if is_admin(user["id"]):
-        return {"games": all_games, "count": len(all_games)}
-
-    # Filter to accessible teams
-    accessible_teams = set(get_user_teams(user["id"]))
-    filtered = [g for g in all_games if g.get("teamId") in accessible_teams]
-
-    return {"games": filtered, "count": len(filtered)}
+    return {"games": games, "count": len(games)}
 
 
 @router.patch("/api/games/{game_id}/phase")
@@ -341,6 +407,9 @@ async def patch_game_phase(
     phase = body.get("phase")
     if phase is not None and not isinstance(phase, str):
         raise HTTPException(status_code=400, detail="phase must be a string or null")
+    if phase is not None:
+        # The same form a sync and the event itself give a label.
+        phase = document_checks.clean_phase(phase)
     try:
         updated = update_game_metadata(game_id, {"phase": phase})
     except FileNotFoundError:
@@ -350,6 +419,12 @@ async def patch_game_phase(
 
 # The squad-definition fields of a scrimmage half, and how each is validated.
 _SQUAD_NAME_FIELDS = ("team", "opponent")
+
+
+def _squad_text(value: str) -> str:
+    """A squad's name or a scrimmage's label: one line, no longer than a
+    name may be."""
+    return document_checks.clean_line(value)[:config.MAX_NAME_CHARS].rstrip()
 
 
 def _validate_roster_snapshot(snapshot) -> dict:
@@ -403,19 +478,29 @@ async def patch_scrimmage_squad(
     if not stored_game.get("scrimmageId"):
         raise HTTPException(status_code=400, detail="Not a scrimmage game")
 
+    # What this route stores goes into the game document, so it meets the
+    # rules a sync meets: the nesting limit, and what ``settle`` repairs.
+    try:
+        document_checks.check_depth(body)
+    except document_checks.Refused as refused:
+        raise HTTPException(status_code=400, detail=refused.detail)
+    document_checks.settle(body)
+
     updates: Dict[str, Any] = {}
     if "rosterSnapshot" in body:
         updates["rosterSnapshot"] = _validate_roster_snapshot(body["rosterSnapshot"])
     for key in _SQUAD_NAME_FIELDS:
         if key in body:
-            if not isinstance(body[key], str) or not body[key].strip():
+            name = body[key]
+            name = _squad_text(name) if isinstance(name, str) else ""
+            if not name:
                 raise HTTPException(status_code=400, detail=f"{key} must be a non-empty string")
-            updates[key] = body[key].strip()
+            updates[key] = name
     if "scrimmageName" in body:
         label = body["scrimmageName"]
         if label is not None and not isinstance(label, str):
             raise HTTPException(status_code=400, detail="scrimmageName must be a string or null")
-        updates["scrimmageName"] = (label or "").strip() or None
+        updates["scrimmageName"] = _squad_text(label or "") or None
     if not updates:
         raise HTTPException(status_code=400, detail="Nothing to update")
 
@@ -425,10 +510,13 @@ async def patch_scrimmage_squad(
     def at_the_write(incoming: Dict[str, Any], stored_now: Dict[str, Any]) -> None:
         scrub_erased_from_game(incoming, stored_now.get("teamId"))
 
+    outcome: Dict[str, Any] = {}
     try:
-        stored = update_squad_definition(game_id, updates, guard=at_the_write)
+        stored = update_squad_definition(game_id, updates, guard=at_the_write, outcome=outcome)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"Game {game_id} not found")
+    # Counted like a save, and never refused: it stores no version.
+    quotas.wrote_game(user.get("id"), outcome.get("grew", 0))
     return {"status": "updated", "game_id": game_id, **stored}
 
 
@@ -550,8 +638,9 @@ async def restore_version(game_id: str, timestamp: str, user: dict = Depends(req
 
     This is a FAITHFUL rollback: the restored snapshot becomes the new
     current state verbatim — no pendingNextLine re-merge against the state
-    being rolled back (merge_pending_lines=False). The restore itself is
-    versioned, so nothing is lost and a restore can be undone.
+    being rolled back (merge_pending_lines=False). A restore can be undone:
+    when no version holds the state it replaces, that is stored as one first,
+    and when it cannot be, the answer is 503 and nothing changes.
 
     Requires: Coach access to the game's team.
     """
@@ -559,12 +648,37 @@ async def restore_version(game_id: str, timestamp: str, user: dict = Depends(req
     if not game_exists(game_id):
         raise HTTPException(status_code=404, detail=f"Game {game_id} not found")
 
+    # A restore stores a version like a sync does, and counts like one.
+    quotas.may_write_game(user.get("id"))
+
     try:
         game_data = get_game_version(game_id, timestamp)
+        # A version is written back as it is, so it is only asked whether it
+        # has the shape of a game; the repairs a sync would get are not made.
+        # The nesting is asked first: a copy of a document nested too deeply
+        # cannot even be made.
+        try:
+            document_checks.check_depth(game_data, "This version")
+            document_checks.check_game(copy.deepcopy(game_data))
+        except document_checks.Refused:
+            raise HTTPException(
+                status_code=400,
+                detail="This version does not have the shape of a game and cannot be restored",
+            )
+        outcome: Dict[str, Any] = {}
         await run_in_threadpool(
             save_game_version, game_id, game_data,
             merge_pending_lines=False,
+            outcome=outcome,
         )
+        quotas.wrote_game(user.get("id"), outcome.get("grew", 0))
         return {"status": "restored", "game_id": game_id, "timestamp": timestamp}
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"Version {timestamp} not found")
+    except NoVersionKept as failure:
+        logger.error("No version of game %s was restored: the game as it stands could "
+                     "not be stored as a version first (%s)", game_id, failure)
+        raise HTTPException(
+            status_code=503,
+            detail="The game as it stands could not be kept as a version, so nothing was restored",
+        )

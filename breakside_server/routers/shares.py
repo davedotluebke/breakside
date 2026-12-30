@@ -18,7 +18,7 @@ import hashlib
 import logging
 from collections import OrderedDict
 from datetime import datetime, timezone
-from typing import Any, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
@@ -39,6 +39,7 @@ from ._shared import (
     get_share_by_hash,
     get_team,
     get_user_team_role,
+    import_server_module,
     is_admin,
     is_share_valid,
     list_all_shares,
@@ -55,6 +56,12 @@ from ._shared import (
 router = APIRouter()
 
 logger = logging.getLogger(__name__)
+
+# How much an account or a team may make or use (quotas.py).
+quotas = import_server_module("quotas")
+
+# What a share link may show, and in which form (public_view.py).
+public_view = import_server_module("public_view")
 
 
 def share_url(hash: str) -> str:
@@ -113,6 +120,9 @@ async def create_game_share(
 
     if not team_id:
         raise HTTPException(status_code=400, detail="Game has no teamId")
+
+    quotas.may_create_share_link(user.get("id"), lambda: sum(
+        1 for share in list_game_shares(game_id) if is_share_valid(share)))
 
     share = create_share_link(
         game_id=game_id,
@@ -185,6 +195,9 @@ async def create_event_share(
     if not team_id:
         raise HTTPException(status_code=400, detail="Event has no teamId")
 
+    quotas.may_create_share_link(user.get("id"), lambda: sum(
+        1 for share in list_event_shares(event_id) if is_share_valid(share)))
+
     share = create_event_share_link(
         event_id=event_id,
         team_id=team_id,
@@ -242,146 +255,15 @@ async def revoke_share_endpoint(
 # Public game projection
 # =============================================================================
 #
-# GET /api/share/{hash} is unauthenticated: anyone holding a forwarded link
-# gets this payload. It used to return the stored game document verbatim,
-# which published a great deal more than the viewer renders — per-player
-# gender markers (``rosterSnapshot[].gender``, and ``pullerGender`` on every
-# pull event), jersey numbers, the free-text event ``description`` that the
-# app auto-fills as "Sub: <names> in for <names>", ``calledByName``, the whole
-# roster including players who never took the field, and ``pendingNextLine``
-# (the line a coach has queued but not yet called, plus their display name).
-# Ultimate rosters routinely include minors, so this is personal data about
-# identifiable people who are not users of the app and never agreed to it.
-#
-# These are ALLOWLISTS on purpose, not denylists. ``pendingNextLine`` became
-# public simply by being added to the game model later — nobody decided to
-# publish it. A field that is not named below cannot leak no matter what gets
-# added upstream, and ``test_shares.py`` pins the exact key set so a future
-# addition fails a test instead of quietly shipping.
-#
-# ``/api/public/games`` already builds an explicit card this way; this brings
-# the full-game endpoint in line with it.
+# GET /api/share/{hash} takes no sign-in: anyone holding a forwarded link gets
+# this payload. What it may hold, field by field and form by form, is decided
+# in public_view.py (pure code, so the rules can be tested and tried on their
+# own); the names below are that module's, kept under the names this file
+# always used.
 
-_PUBLIC_GAME_FIELDS = (
-    "team", "opponent", "scores", "gameStartTimestamp", "gameEndTimestamp",
-)
-# Game info (store/gameInfo.js): game-to score, caps, scheduled start, field.
-# A coach fills these in *for* spectators, and none names a person. Each is
-# published only when set and of the expected type, so a blank one is absent
-# and a malformed one cannot carry anything else out.
-_PUBLIC_GAME_INFO_INT_FIELDS = ("gameTo", "softCapMinutes", "hardCapMinutes")
-_PUBLIC_GAME_INFO_STR_FIELDS = {"scheduledStart": 40, "fieldName": 40}
-# The point clock's stop reason ("timeout" / "injury" / "manual", else null):
-# what lets the viewer's badge say Timeout or Injury and clear it when play
-# restarts. Always emitted, null included, so the viewer can tell "running"
-# from "this backend does not publish it".
-_PUBLIC_CLOCK_STOP_REASONS = ("timeout", "injury", "manual")
-# startingPosition / the timestamps / startedAt feed the viewer's replay
-# (docs/replay-viewer-plan.md): who pulled, when each play happened, how
-# long a point took. None of it names a person.
-_PUBLIC_POINT_FIELDS = (
-    "players", "winner", "totalPointTime", "startingPosition",
-    "startTimestamp", "endTimestamp",
-)
-_PUBLIC_POSSESSION_FIELDS = ("offensive", "set", "startedAt")
-_PUBLIC_ROSTER_FIELDS = ("id", "name", "nickname")
-
-# Named event fields. The *Id variants stay because the viewer falls back to
-# them when the display name is absent, and they cost nothing in privacy
-# terms: an id is ``{sanitized-name}-{hash}``, so it carries the same name the
-# adjacent ``thrower``/``receiver``/``defender``/``puller`` field already does.
-# Boolean ``*_flag`` keys are carried through separately (see below) — they are
-# what the play-by-play is made of. ``from``/``to`` (field positions),
-# ``at`` (epoch ms) and ``hang`` (pull hang time) are what the viewer's
-# replay animates — a spot on the pitch and a clock, not personal data.
-# Everything else is dropped, which is what removes ``description``,
-# ``calledBy``/``calledByName`` and ``pullerGender``.
-_PUBLIC_EVENT_FIELDS = (
-    "type", "quality",
-    "thrower", "receiver", "defender", "puller",
-    "throwerId", "receiverId", "defenderId", "pullerId",
-    "from", "to", "at", "hang",
-)
-
-
-def _public_event(event: dict) -> dict:
-    out = {k: event[k] for k in _PUBLIC_EVENT_FIELDS if k in event}
-    # Every play-by-play qualifier is a boolean flag; requiring the bool type
-    # keeps this from becoming a hole if a future "<something>_flag" arrives
-    # holding a string or an object.
-    out.update({
-        k: v for k, v in event.items()
-        if k.endswith("_flag") and isinstance(v, bool)
-    })
-    return out
-
-
-def _public_possession(possession: dict) -> dict:
-    out = {k: possession[k] for k in _PUBLIC_POSSESSION_FIELDS if k in possession}
-    out["events"] = [_public_event(e) for e in (possession.get("events") or [])]
-    return out
-
-
-def _public_point(point: dict) -> dict:
-    out = {k: point[k] for k in _PUBLIC_POINT_FIELDS if k in point}
-    reason = point.get("clockStopped")
-    out["clockStopped"] = reason if reason in _PUBLIC_CLOCK_STOP_REASONS else None
-    out["possessions"] = [
-        _public_possession(p) for p in (point.get("possessions") or [])
-    ]
-    return out
-
-
-def _referenced_player_keys(points: list) -> set:
-    """Every player id or name the play-by-play actually mentions.
-
-    Used to keep bench players who never appeared in this game out of a public
-    payload entirely. Points reference players by id in current games and by
-    name in older ones, so both spellings are collected.
-    """
-    seen = set()
-    for point in points or []:
-        for p in point.get("players") or []:
-            if p:
-                seen.add(p)
-        for possession in point.get("possessions") or []:
-            for event in possession.get("events") or []:
-                for field in ("thrower", "receiver", "defender", "puller",
-                              "throwerId", "receiverId", "defenderId", "pullerId"):
-                    value = event.get(field)
-                    if value:
-                        seen.add(value)
-    return seen
-
-
-def _public_game_view(game: dict) -> dict:
-    """Project a stored game down to what an anonymous share visitor may see."""
-    points = game.get("points") or []
-
-    view = {k: game[k] for k in _PUBLIC_GAME_FIELDS if k in game}
-    for k in _PUBLIC_GAME_INFO_INT_FIELDS:
-        v = game.get(k)
-        if isinstance(v, int) and not isinstance(v, bool) and 0 < v < 1000:
-            view[k] = v
-    for k, max_len in _PUBLIC_GAME_INFO_STR_FIELDS.items():
-        v = game.get(k)
-        if isinstance(v, str) and v.strip():
-            view[k] = v.strip()[:max_len]
-    view["points"] = [_public_point(p) for p in points]
-
-    # Only emit rosterSnapshot when the stored game has one, so a legacy game
-    # without it still reads as legacy to the viewer.
-    if isinstance(game.get("rosterSnapshot"), dict):
-        referenced = _referenced_player_keys(points)
-        view["rosterSnapshot"] = {
-            "players": [
-                {k: p[k] for k in _PUBLIC_ROSTER_FIELDS if k in p}
-                for p in (game["rosterSnapshot"].get("players") or [])
-                if referenced & {p.get("id"), p.get("name"), p.get("nickname")}
-            ]
-        }
-
-    return view
+_public_event = public_view.public_event
+_public_game_view = public_view.public_game_view
+_public_tournament_view = public_view.public_tournament_view
 
 
 # Stats levels a team may hold its viewers to (Team Settings → Viewer Stats).
@@ -393,13 +275,14 @@ _RESTRICTABLE_STATS_LEVELS = ("fun",)
 
 def _viewer_stats_level(team_id):
     """The team's viewer stats restriction, or None (no team, no setting)."""
-    if not team_id:
+    if not isinstance(team_id, str) or not team_id:
         return None
     try:
-        level = get_team(team_id).get("viewerStatsLevel")
-    except FileNotFoundError:
+        team = get_team(team_id)
+    except (OSError, ValueError):
         return None
-    return level if level in _RESTRICTABLE_STATS_LEVELS else None
+    level = team.get("viewerStatsLevel") if isinstance(team, dict) else None
+    return level if isinstance(level, str) and level in _RESTRICTABLE_STATS_LEVELS else None
 
 
 # =============================================================================
@@ -413,17 +296,6 @@ def _viewer_stats_level(team_id):
 # an id is "{date}_{team}_vs_{opponent}_{hash}", nothing the card doesn't
 # already say. Per-player data comes only through the per-game endpoint,
 # which applies the same allowlist as a game share.
-
-# "Tournament" to keep clear of _PUBLIC_EVENT_FIELDS above, which is the
-# allowlist for play-by-play events.
-_PUBLIC_TOURNAMENT_FIELDS = ("name", "phases", "status")
-
-
-def _public_tournament_view(event: dict) -> dict:
-    view = {k: event[k] for k in _PUBLIC_TOURNAMENT_FIELDS if k in event}
-    view.setdefault("phases", [])
-    return view
-
 
 # Which games an event share shows: the ones on the event's list that are
 # stored and that belong to the event's team. The list is kept by the server
@@ -459,31 +331,20 @@ _CARD_CACHE_MAX = 2048
 _card_cache: "OrderedDict[str, Tuple[int, Optional[str], Optional[dict]]]" = OrderedDict()
 
 
-def _text(value: Any, otherwise: Optional[str] = None) -> Optional[str]:
-    return value if isinstance(value, str) else otherwise
-
-
-def _count(value: Any) -> int:
-    """A score as stored, if it is a whole number (and not ``True``)."""
-    return value if type(value) is int else 0
-
-
 def _card_of(game_id: str, game: dict, stamp: int) -> dict:
     """The public card of a stored game. A stored game is whatever a client
-    sent, so every field is taken only in the shape a card has."""
-    scores = game.get("scores")
-    scores = scores if isinstance(scores, dict) else {}
+    sent, so every field is taken only in the form a card has
+    (public_view.py). The two times are text or nothing: the cards are put
+    in order by them."""
+    text = public_view.text
     return {
         "id": game_id,
-        "phase": _text(game.get("phase")),
-        "team": _text(game.get("team"), "Unknown"),
-        "opponent": _text(game.get("opponent"), "Unknown"),
-        "scores": {
-            "team": _count(scores.get("team")),
-            "opponent": _count(scores.get("opponent")),
-        },
-        "gameStartTimestamp": _text(game.get("gameStartTimestamp")),
-        "gameEndTimestamp": _text(game.get("gameEndTimestamp")),
+        "phase": text(game.get("phase"), config.MAX_PHASE_CHARS),
+        "team": text(game.get("team"), config.MAX_NAME_CHARS, "Unknown"),
+        "opponent": text(game.get("opponent"), config.MAX_NAME_CHARS, "Unknown"),
+        "scores": public_view.public_scores(game.get("scores")),
+        "gameStartTimestamp": text(game.get("gameStartTimestamp"), public_view.TIME_CHARS),
+        "gameEndTimestamp": text(game.get("gameEndTimestamp"), public_view.TIME_CHARS),
         # Per-game change stamp (= that game's poll version), so a guest
         # refetches only the games that moved when the event stamp does.
         "version": str(stamp),
@@ -668,7 +529,14 @@ async def get_game_by_share(hash: str):
     if not game_exists(share["gameId"]):
         raise HTTPException(status_code=404, detail="Game not found")
 
-    return _public_game_payload(share, share["gameId"], get_game_current(share["gameId"]))
+    try:
+        game = get_game_current(share["gameId"])
+    except (OSError, ValueError):
+        game = None
+    if not isinstance(game, dict):
+        # A stored file that does not read as a game has nothing to show.
+        raise HTTPException(status_code=404, detail="Game not found")
+    return _public_game_payload(share, share["gameId"], game)
 
 
 @router.get("/api/share/{hash}/poll")
@@ -755,20 +623,19 @@ async def list_public_games(limit: int = Query(default=20, ge=1, le=100)):
 
         try:
             game = get_game_current(game_id)
-        except (FileNotFoundError, ValueError):
+        except (OSError, ValueError):
             continue
+        if not isinstance(game, dict):
+            continue  # a stored file that is not a game has no card
 
-        scores = game.get("scores") or {}
         cards[game_id] = {
             "hash": share["hash"],
             "url": share_url(share["hash"]),
-            "team": game.get("team", "Unknown"),
-            "opponent": game.get("opponent", "Unknown"),
-            "scores": {
-                "team": scores.get("team", 0),
-                "opponent": scores.get("opponent", 0),
-            },
-            "gameStartTimestamp": game.get("gameStartTimestamp"),
+            "team": public_view.text(game.get("team"), config.MAX_NAME_CHARS, "Unknown"),
+            "opponent": public_view.text(game.get("opponent"), config.MAX_NAME_CHARS, "Unknown"),
+            "scores": public_view.public_scores(game.get("scores")),
+            "gameStartTimestamp": public_view.text(
+                game.get("gameStartTimestamp"), public_view.TIME_CHARS),
             "inProgress": not game.get("gameEndTimestamp"),
             "updatedAt": datetime.fromtimestamp(
                 mtime_ns / 1e9, tz=timezone.utc

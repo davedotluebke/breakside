@@ -29,6 +29,7 @@ from ._shared import (
     get_team,
     get_team_players,
     get_user_teams,
+    import_server_module,
     is_admin,
     is_player_erased,
     link_player_to_team,
@@ -46,7 +47,34 @@ from ._shared import delete_player as delete_player_storage
 
 logger = logging.getLogger(__name__)
 
+# The shape of a player document (document_checks.py).
+document_checks = import_server_module("document_checks")
+
+# How much an account or a team may make or use (quotas.py).
+quotas = import_server_module("quotas")
+
 router = APIRouter()
+
+
+def _checked_player(player_data: Dict[str, Any], stored: Optional[dict] = None) -> list:
+    """Settle the shape of an inbound player, in place, or refuse the request
+    (``document_checks.check_player``). Returns the notes of what was cut or
+    left out."""
+    try:
+        return document_checks.check_player(player_data, stored=stored)
+    except document_checks.Refused as refused:
+        raise HTTPException(status_code=400, detail=refused.detail)
+
+
+def _log_repairs(player_id: str, repairs: list) -> None:
+    if repairs:
+        logger.warning("Player %s was stored with repairs: %s", player_id, "; ".join(repairs))
+
+
+def _name_order(record: Dict[str, Any]) -> str:
+    """Sort key: a record's name in lower case, empty when it has none."""
+    name = record.get("name")
+    return name.lower() if isinstance(name, str) else ""
 
 
 @router.post("/api/players")
@@ -104,6 +132,7 @@ async def create_player(
 
     is_update = bool(provided_id and player_exists(provided_id))
     existing = get_player(provided_id) if is_update else None
+    repairs = _checked_player(player_data, stored=existing)
 
     # Authorize: overwriting an existing player requires edit access to it;
     # creating a brand-new player requires being a coach of the claimed team
@@ -124,10 +153,12 @@ async def create_player(
         # createdBy is server-owned (player_storage keeps the stored value on
         # every update): it is what grants access to a teamless record.
         update_player(provided_id, player_data)
+        _log_repairs(provided_id, repairs)
         if claimed_team_id:
             link_player_to_team(provided_id, claimed_team_id)
         return {"status": "updated", "player_id": provided_id, "player": get_player(provided_id)}
 
+    quotas.may_add_player(user["id"])
     player_data["createdBy"] = user["id"]
     # The team the record is created for keeps its entry whoever creates it
     # (the check above let only its coach, or an administrator, name it).
@@ -137,6 +168,7 @@ async def create_player(
         # read through a roster entry its creator never agreed to.
         release_roster_entries(user, provided_id, for_team)
     player_id = save_player(player_data, provided_id)
+    _log_repairs(player_id, repairs)
     if not provided_id:
         release_roster_entries(user, player_id, for_team)
     if claimed_team_id:
@@ -164,13 +196,13 @@ async def list_players_endpoint(user: Optional[dict] = Depends(get_optional_user
     for team_id in get_user_teams(user["id"]):
         try:
             for player in get_team_players(team_id):
-                pid = player.get("id")
-                if pid:
+                pid = player.get("id") if isinstance(player, dict) else None
+                if isinstance(pid, str) and pid:
                     seen[pid] = player
         except FileNotFoundError:
             continue
 
-    players = sorted(seen.values(), key=lambda p: p.get("name", "").lower())
+    players = sorted(seen.values(), key=_name_order)
     return {"players": players, "count": len(players)}
 
 
@@ -201,7 +233,9 @@ async def update_player_endpoint(
     if not player_exists(player_id):
         raise HTTPException(status_code=404, detail=f"Player {player_id} not found")
 
+    repairs = _checked_player(player_data, stored=get_player(player_id))
     update_player(player_id, player_data)
+    _log_repairs(player_id, repairs)
     return {"status": "updated", "player_id": player_id, "player": get_player(player_id)}
 
 

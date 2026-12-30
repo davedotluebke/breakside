@@ -454,13 +454,32 @@ class TestSyncEndpoint:
         assert res["conflict"]["otherNewestAt"].startswith("2025-12-22T10:42")   # P1's end, not 1e300
         assert _stored(seeded)["points"] == phone["points"]
 
-    def test_a_malformed_body_from_a_stale_base_is_not_a_500(self, client, seeded):
+    def test_odd_readings_from_a_stale_base_are_not_a_500(self, client, seeded):
+        """Values of the wrong kind inside a point, in a body whose lists and
+        objects are where they belong, are compared without an error."""
         _as(COACH)
         base = play_token(_stored(seeded))
         _sync(client, seeded, game(P1, SERVER_P2), base=base)
         crafted = game(P1, {"startTimestamp": {"x": 1}, "winner": ["team"], "endTimestamp": [1],
-                            "possessions": [{"events": [{"at": "soon"}, 7]}, "junk"]})
+                            "possessions": [{"events": [{"at": "soon"}]}]})
         _sync(client, seeded, crafted, base=base)   # asserts a 200
+
+    @pytest.mark.parametrize("possessions", [
+        [{"events": [{"at": "soon"}, 7]}],
+        [{"events": [{"at": "soon"}]}, "junk"],
+    ], ids=["an event that is a number", "a possession that is text"])
+    def test_a_malformed_body_from_a_stale_base_is_refused(self, client, seeded, possessions):
+        """A body whose possessions or events are not objects is turned away
+        before it is compared with anything, and the stored game stays."""
+        _as(COACH)
+        base = play_token(_stored(seeded))
+        _sync(client, seeded, game(P1, SERVER_P2), base=base)
+        before = _stored(seeded)
+        crafted = {**game(P1, {"possessions": possessions}),
+                   "id": GAME_ID, "teamId": seeded["team_id"]}
+        r = client.post(f"/api/games/{GAME_ID}/sync", json=crafted, headers={"X-Base-Play": base})
+        assert r.status_code == 400, r.text
+        assert _stored(seeded) == before
 
     def test_the_conflict_report_tolerates_any_reading(self, seeded):
         """Belt and braces: the report's date conversion can never raise,

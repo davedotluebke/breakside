@@ -19,7 +19,6 @@ from ._shared import (
     former_player_ids,
     get_current_user,
     game_exists,
-    get_game_current,
     get_optional_user,
     get_team,
     get_team_coaches,
@@ -28,11 +27,14 @@ from ._shared import (
     get_team_players,
     get_user,
     get_user_team_membership,
+    get_user_memberships,
     get_user_team_role,
     get_user_teams,
+    import_server_module,
     is_admin,
     is_team_erased,
     is_valid_id,
+    list_all_games,
     list_teams,
     may_claim_team_id,
     player_exists,
@@ -53,6 +55,12 @@ from ._shared import (
     write_gate,
 )
 from .games import _enrich_game_with_activity
+
+# The shape of a team document (document_checks.py).
+document_checks = import_server_module("document_checks")
+
+# How much an account or a team may make or use (quotas.py).
+quotas = import_server_module("quotas")
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +165,34 @@ async def remove_team_member(
 # =============================================================================
 # Team endpoints
 # =============================================================================
+
+def _name_order(record: Dict[str, Any]) -> str:
+    """Sort key: a record's name in lower case, empty when it has none."""
+    name = record.get("name")
+    return name.lower() if isinstance(name, str) else ""
+
+
+def _checked_team(team_data: Dict[str, Any], team_id: Any) -> list:
+    """Settle the shape of an inbound team document, in place, or refuse the
+    request (``document_checks.check_team``). ``team_id`` is the team it is
+    written to, if there is one already. Returns the notes of what was cut
+    or left out, for ``_log_repairs`` once the team is written."""
+    stored = None
+    if isinstance(team_id, str) and team_id and team_exists(team_id):
+        try:
+            stored = get_team(team_id)
+        except (OSError, ValueError):
+            stored = None
+    try:
+        return document_checks.check_team(team_data, stored=stored)
+    except document_checks.Refused as refused:
+        raise HTTPException(status_code=400, detail=refused.detail)
+
+
+def _log_repairs(team_id: str, repairs: list) -> None:
+    if repairs:
+        logger.warning("Team %s was stored with repairs: %s", team_id, "; ".join(repairs))
+
 
 def _checked_roster(team_data: Dict[str, Any]) -> None:
     """Make the roster of an inbound team document a list of player IDs, in
@@ -272,12 +308,14 @@ async def create_team(
     """
     if "name" not in team_data:
         raise HTTPException(status_code=400, detail="Team name is required")
-    _checked_roster(team_data)
 
     # Check if client provided an ID (offline creation)
     provided_id = team_data.get('id')
     if provided_id:
         validate_id(provided_id, "team id")
+
+    repairs = _checked_team(team_data, provided_id)
+    _checked_roster(team_data)
 
     # Erasure guards, both for the same reason: the offline sync queue re-POSTs
     # whole entities, so a stale device would otherwise undo an erasure here.
@@ -326,11 +364,16 @@ async def create_team(
                 admitted = _admit_roster(user, provided_id, team_data)
                 update_team(provided_id, team_data)
                 _roster_written(provided_id, team_data, admitted)
+                _log_repairs(provided_id, repairs)
                 return _team_answer("updated", provided_id, admitted)
 
-            # Create new team
+            # Create new team: one more for this account to coach.
+            quotas.may_create_team(user["id"], lambda: sum(
+                1 for membership in get_user_memberships(user["id"])
+                if membership.get("role") == "coach"))
             admitted = _admit_roster(user, None, team_data)
             team_id = save_team(team_data, provided_id)
+            _log_repairs(team_id, repairs)
 
             # Make the creator a Coach
             try:
@@ -359,17 +402,24 @@ async def list_teams_endpoint(user: Optional[dict] = Depends(get_optional_user))
     if not user:
         return {"teams": [], "count": 0}
 
-    all_teams = list_teams()
-
     # Admin sees all
     if is_admin(user["id"]):
+        all_teams = list_teams()
         return {"teams": all_teams, "count": len(all_teams)}
 
-    # Filter to accessible teams
-    accessible_team_ids = set(get_user_teams(user["id"]))
-    filtered = [t for t in all_teams if t.get("id") in accessible_team_ids]
+    # Everyone else: the teams they belong to, and only those files are
+    # opened (none at all for someone who is on no team).
+    teams = []
+    for team_id in dict.fromkeys(get_user_teams(user["id"])):
+        try:
+            team = get_team(team_id)
+        except (OSError, ValueError):
+            continue  # a membership of a team that is gone, or a file that does not read
+        if isinstance(team, dict):
+            teams.append(team)
+    teams.sort(key=_name_order)
 
-    return {"teams": filtered, "count": len(filtered)}
+    return {"teams": teams, "count": len(teams)}
 
 
 @router.get("/api/teams/{team_id}")
@@ -399,6 +449,7 @@ async def update_team_endpoint(
     if not team_exists(team_id):
         raise HTTPException(status_code=404, detail=f"Team {team_id} not found")
 
+    repairs = _checked_team(team_data, team_id)
     _checked_roster(team_data)
     strip_erased_from_team(team_data, team_id)
     try:
@@ -409,6 +460,7 @@ async def update_team_endpoint(
             admitted = _admit_roster(user, team_id, team_data)
             update_team(team_id, team_data)
             _roster_written(team_id, team_data, admitted)
+            _log_repairs(team_id, repairs)
             return _team_answer("updated", team_id, admitted)
     except TeamClosed as closed:
         raise team_closed_error(closed)
@@ -499,28 +551,24 @@ async def get_team_active_game(team_id: str, user: dict = Depends(require_team_a
     if not team_exists(team_id):
         raise HTTPException(status_code=404, detail=f"Team {team_id} not found")
 
-    game_ids = get_team_games(team_id)
     six_hours_ago = datetime.now().timestamp() - (6 * 60 * 60)
 
+    # From the same lines the list of games is made of: each field is in the
+    # form the list has for it whatever the stored game looks like, and a
+    # game is read again only after it changed.
     active_games = []
-    for game_id in game_ids:
-        try:
-            game_data = get_game_current(game_id)
-        except FileNotFoundError:
-            continue
-
+    for line in await run_in_threadpool(list_all_games, [team_id]):
         # Must have at least one point
-        points = game_data.get("points", [])
-        if len(points) == 0:
+        if line["points_count"] == 0:
             continue
 
         # Must not have ended
-        if game_data.get("gameEndTimestamp"):
+        if line["game_end_timestamp"]:
             continue
 
         # Must have started within 6 hours
-        start_ts = game_data.get("gameStartTimestamp")
-        if not start_ts:
+        start_ts = line["game_start_timestamp"]
+        if not isinstance(start_ts, str) or not start_ts:
             continue
         try:
             start_epoch = datetime.fromisoformat(start_ts).timestamp()
@@ -530,13 +578,13 @@ async def get_team_active_game(team_id: str, user: dict = Depends(require_team_a
             continue
 
         summary = {
-            "game_id": game_id,
-            "team": game_data.get("team", "Unknown"),
-            "teamId": game_data.get("teamId"),
-            "opponent": game_data.get("opponent", "Unknown"),
+            "game_id": line["game_id"],
+            "team": line["team"],
+            "teamId": line["teamId"],
+            "opponent": line["opponent"],
             "game_start_timestamp": start_ts,
-            "scores": game_data.get("scores", {}),
-            "points_count": len(points),
+            "scores": line["scores"],
+            "points_count": line["points_count"],
         }
         _enrich_game_with_activity(summary)
         active_games.append(summary)
@@ -545,7 +593,7 @@ async def get_team_active_game(team_id: str, user: dict = Depends(require_team_a
         raise HTTPException(status_code=404, detail=f"No active game found for team {team_id}")
 
     # Return the most recently started game
-    active_games.sort(key=lambda g: g.get("game_start_timestamp", ""), reverse=True)
+    active_games.sort(key=lambda g: g["game_start_timestamp"], reverse=True)
     return active_games[0]
 
 

@@ -14,10 +14,14 @@
  * the server lists under its ids: the Teams screen, on line and from what
  * the device kept, the team sync, and an event's share page.
  *
- * The teams and games are put on the test backend directly: the app's own
- * forms make their ids from a name and a random suffix.
+ * The app's own forms make their ids from a name and a random suffix, and
+ * the server takes no id of this kind at any of its doors
+ * (breakside_server/validation.py). So the teams and games are put on the
+ * test backend under ordinary ids, and renamed on the way to the page and
+ * back (`renameInFlight`): the page gets what a server that did hand out
+ * such ids would send, in the server's real shapes.
  */
-import { test, expect, Page, APIRequestContext } from '@playwright/test';
+import { test, expect, Page, Route, APIRequestContext } from '@playwright/test';
 import { TEST_PARAMS, BACKEND_URL } from '../helpers/constants';
 import { coachHeaders } from '../helpers/controllerApi';
 
@@ -47,25 +51,50 @@ const GAMES = [
   { id: 'valueOf', teamId: 'valueOf', opponent: 'Rival Five' },
 ];
 
+// What the test backend stores each of them under: the id the page sees, by
+// kind, to an ordinary id. A name can stand for a team, a game and an event
+// at once ("valueOf" does), so there is a table for each kind.
+type Kind = 'team' | 'game' | 'event';
+const STORED: Record<Kind, Map<string, string>> = {
+  team: new Map(TEAMS.map((team, n) => [team.id, `built-in-names-team-${n + 1}`])),
+  game: new Map([['__proto__', 'built-in-names-game-4'], ['valueOf', 'built-in-names-game-5']]),
+  event: new Map([['constructor', 'built-in-names-event-1'], ['valueOf', 'built-in-names-event-2'],
+    ['__proto__', 'built-in-names-event-3']]),
+};
+// And back: each stored id is one string, whatever its kind.
+const SHOWN = new Map<string, string>(
+  (Object.values(STORED) as Map<string, string>[]).flatMap(table => [...table].map(([shown, stored]) => [stored, shown])),
+);
+
+const stored = (kind: Kind, id: string) => STORED[kind].get(id) ?? id;
+
 test.describe.configure({ timeout: 60_000 });
 
 async function seed(request: APIRequestContext) {
   const headers = coachHeaders(COACH);
   for (const team of TEAMS) {
-    const resp = await request.post(`${BACKEND_URL}/api/teams`, {
+    // The server's own answer to such an id, so that this file says why the
+    // renaming is there.
+    const refused = await request.post(`${BACKEND_URL}/api/teams`, {
       headers,
       data: { id: team.id, name: team.name, playerIds: [], lines: [] },
+    });
+    expect(refused.status(), `team ${team.id} under its own name`).toBe(400);
+
+    const resp = await request.post(`${BACKEND_URL}/api/teams`, {
+      headers,
+      data: { id: stored('team', team.id), name: team.name, playerIds: [], lines: [] },
     });
     expect(resp.status(), `team ${team.id}`).toBe(200);
   }
   for (const game of GAMES) {
-    const resp = await request.post(`${BACKEND_URL}/api/games/${game.id}/sync`, {
+    const resp = await request.post(`${BACKEND_URL}/api/games/${stored('game', game.id)}/sync`, {
       headers,
       data: {
         team: TEAMS.find(t => t.id === game.teamId)!.name,
-        teamId: game.teamId,
+        teamId: stored('team', game.teamId),
         opponent: game.opponent,
-        eventId: game.eventId ?? null,
+        eventId: game.eventId ? stored('event', game.eventId) : null,
         gameStartTimestamp: '2026-11-07T15:00:00.000Z',
         gameEndTimestamp: '2026-11-07T16:30:00.000Z',
         scores: { team: 15, opponent: 12 },
@@ -74,6 +103,59 @@ async function seed(request: APIRequestContext) {
     });
     expect(resp.status(), `game ${game.id}`).toBe(200);
   }
+}
+
+/** Every stored id in a JSON answer, as a value or as a key, by the name the page is to see. */
+function toPage(value: unknown): unknown {
+  if (typeof value === 'string') return SHOWN.get(value) ?? value;
+  if (Array.isArray(value)) return value.map(toPage);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, inner]) => [SHOWN.get(key) ?? key, toPage(inner)]));
+  }
+  return value;
+}
+
+/** The page's request as the test backend knows it: ids in the path, and in a JSON body's id fields. */
+function toServer(url: string, body: string | null): { url: string; body: string | null } {
+  const parsed = new URL(url);
+  const kinds: Record<string, Kind> = { teams: 'team', games: 'game', events: 'event' };
+  const parts = parsed.pathname.split('/');            // '', 'api', 'teams', '<id>', ...
+  const kind = kinds[parts[2]];
+  if (kind && parts[3]) parts[3] = encodeURIComponent(stored(kind, decodeURIComponent(parts[3])));
+  parsed.pathname = parts.join('/');
+  let sent = body;
+  if (body) {
+    try {
+      const document = JSON.parse(body);
+      if (document && typeof document === 'object' && !Array.isArray(document)) {
+        if (kind && typeof document.id === 'string') document.id = stored(kind, document.id);
+        if (typeof document.teamId === 'string') document.teamId = stored('team', document.teamId);
+        if (typeof document.eventId === 'string') document.eventId = stored('event', document.eventId);
+        sent = JSON.stringify(document);
+      }
+    } catch {
+      // Not JSON: sent as it is.
+    }
+  }
+  return { url: parsed.toString(), body: sent };
+}
+
+/** Ask the test backend what the page asked, and give back its answer with the ids renamed. */
+async function askRenamed(route: Route) {
+  const request = route.request();
+  const { url, body } = toServer(request.url(), request.postData());
+  const response = await route.fetch({ url, ...(body === null ? {} : { postData: body }) });
+  const type = response.headers()['content-type'] ?? '';
+  if (!type.includes('application/json')) return { response, json: undefined as unknown };
+  return { response, json: toPage(await response.json()) };
+}
+
+/** From here on, the page talks to the test backend through the renaming. */
+async function renameInFlight(page: Page) {
+  await page.route(`${BACKEND_URL}/api/**`, async (route) => {
+    const { response, json } = await askRenamed(route);
+    await route.fulfill(json === undefined ? { response } : { response, json });
+  });
 }
 
 function card(page: Page, teamName: string) {
@@ -124,6 +206,7 @@ async function expectTeamsAndGames(page: Page) {
 test.describe('ids spelled like built-in names', () => {
   test('the Teams screen lists each team and its games', async ({ page, request }) => {
     await seed(request);
+    await renameInFlight(page);
 
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(String(error)));
@@ -137,8 +220,8 @@ test.describe('ids spelled like built-in names', () => {
     // goes through all of them whatever one of them holds: here, a team whose
     // icon is not an address at all.
     await page.route(`${BACKEND_URL}/api/auth/teams`, async (route) => {
-      const response = await route.fetch();
-      const body = await response.json();
+      const { response, json } = await askRenamed(route);
+      const body = json as any;
       body.teams.find((entry: any) => entry.team.id === 'constructor').team.iconUrl = { not: 'an address' };
       await route.fulfill({ response, json: body });
     });

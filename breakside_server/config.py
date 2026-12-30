@@ -113,6 +113,153 @@ APP_ORIGIN = _configured_app_origin(os.getenv("BREAKSIDE_APP_ORIGIN"))
 ENABLE_GIT_VERSIONING = os.getenv("BREAKSIDE_ENABLE_GIT_VERSIONING", "false").lower() == "true"
 
 # =============================================================================
+# Limits on what a client may send
+# =============================================================================
+# Every number below is one setting: change the default here, or set the
+# environment variable for one server. They are read where they are used
+# (``config.MAX_...``), so a test can change one for its own duration. A
+# value that is not a whole number in range stops the server from starting.
+#
+# The rule they follow (document_checks.py): length is never a reason to
+# refuse a document. A value over its limit is cut, and a field the server
+# can do without is left out, because the app re-sends whole documents from
+# its offline queue and gives up on one that keeps being refused. Only the
+# nesting depth, the length of an ID, and a roster, a player record or an
+# event record over its size are refused outright.
+
+def _int_setting(name: str, default: int, minimum: int = 0,
+                 maximum: Optional[int] = None) -> int:
+    """A whole-number setting, read from the environment variable ``name``.
+
+    Unset or blank is the default. Anything else has to be a whole number in
+    range: a limit that was mistyped refuses the start instead of quietly
+    becoming some other limit. The message names the variable and the range,
+    and never repeats the value it was given.
+    """
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    wanted = (f"a whole number of at least {minimum}" if maximum is None
+              else f"a whole number from {minimum} to {maximum}")
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise RuntimeError(f"{name} must be {wanted}") from None
+    if value < minimum or (maximum is not None and value > maximum):
+        raise RuntimeError(f"{name} must be {wanted}")
+    return value
+
+
+# How deeply a JSON document a client sends may be nested. A game as the app
+# writes it is 8 levels deep (game > points > point > possessions >
+# possession > events > event > a position).
+MAX_JSON_DEPTH = _int_setting("BREAKSIDE_MAX_JSON_DEPTH", 32, minimum=1)
+# Characters in an ID (game, team, player, event). An ID becomes a file or
+# directory name, which a filesystem holds to 255 bytes; the app's own IDs
+# are a name cut to 20 characters plus a suffix, and a game's ID is its date,
+# both team names and a timestamp.
+MAX_ID_CHARS = _int_setting("BREAKSIDE_MAX_ID_CHARS", 200, minimum=1)
+# Characters in a name: a team, an opponent, a player, a nickname, an event,
+# a signed-in user's display name. Longer ones are cut to this.
+MAX_NAME_CHARS = _int_setting("BREAKSIDE_MAX_NAME_CHARS", 100, minimum=1)
+# A team's symbol (the app makes them 4 characters).
+MAX_SYMBOL_CHARS = _int_setting("BREAKSIDE_MAX_SYMBOL_CHARS", 8, minimum=1)
+# A jersey number. The roster takes any text there once the coach confirms
+# it, so this leaves room for more than digits.
+MAX_JERSEY_CHARS = _int_setting("BREAKSIDE_MAX_JERSEY_CHARS", 20, minimum=1)
+# A whole player record. The app's are a few hundred bytes.
+MAX_PLAYER_BYTES = _int_setting("BREAKSIDE_MAX_PLAYER_BYTES", 16 * 1024, minimum=1024)
+# A team's icon is an image inlined in the team document. The app keeps
+# them under 256 KB of image, which is about 350,000 characters here.
+MAX_ICON_CHARS = _int_setting("BREAKSIDE_MAX_ICON_CHARS", 400_000, minimum=1)
+# A whole event record. The app's are a few thousand bytes; one with 500
+# roster players, 100 pickup players, 200 games and 50 phases is some 64,000.
+MAX_EVENT_BYTES = _int_setting("BREAKSIDE_MAX_EVENT_BYTES", 256 * 1024, minimum=1024)
+# An event's phases ("Pool play", "Bracket"): how many, and how long each.
+MAX_EVENT_PHASES = _int_setting("BREAKSIDE_MAX_EVENT_PHASES", 50, minimum=1)
+MAX_PHASE_CHARS = _int_setting("BREAKSIDE_MAX_PHASE_CHARS", 40, minimum=1)
+# Player IDs one game may put into the index of who played where: as many as
+# a roster may hold. The rest of a longer list is left out of the index (the
+# game itself is stored whole).
+MAX_GAME_PLAYER_IDS = _int_setting("BREAKSIDE_MAX_GAME_PLAYER_IDS", 500, minimum=1)
+
+# The team-icon fetcher (POST /api/proxy-image): the most it downloads, the
+# most pixels it decodes, how long one errand may take from start to end,
+# decoding included, and how many run at once (one more is told to try again
+# in a moment; an account has one at a time). Each runs in a process of its
+# own (image_errand.py), whose bound on memory follows from the pixels.
+IMAGE_FETCH_MAX_BYTES = _int_setting("BREAKSIDE_IMAGE_FETCH_MAX_BYTES", 5 * 1024 * 1024, minimum=1)
+IMAGE_MAX_PIXELS = _int_setting("BREAKSIDE_IMAGE_MAX_PIXELS", 16_000_000, minimum=1)
+IMAGE_FETCH_SECONDS = _int_setting("BREAKSIDE_IMAGE_FETCH_SECONDS", 15, minimum=1)
+IMAGE_FETCH_CONCURRENCY = _int_setting("BREAKSIDE_IMAGE_FETCH_CONCURRENCY", 2, minimum=1)
+
+# =============================================================================
+# How much an account or a team may make or use
+# =============================================================================
+# The rules are in quotas.py; ARCHITECTURE.md § How much an account or a team
+# may make or use has the table and says what each number was sized from.
+# Every number is one setting, and 0 switches that one limit off. They are
+# sized so that coaching never meets one: the app's offline queue gives up on
+# a write that a count keeps refusing, and holds everything back after one
+# that an allowance refuses. So a limit on a route the queue writes to
+# (a game, a team, a player, an event) has to be far above anything a coach, or
+# one account that serves a whole league, does. Nothing is counted on a server
+# that runs with authentication off: every request there is the same stand-in
+# user.
+#
+# Counts: how many may exist at once. One over is answered 403.
+#
+# Teams one account coaches; asked when it creates one.
+MAX_TEAMS_PER_USER = _int_setting("BREAKSIDE_MAX_TEAMS_PER_USER", 200, minimum=0)
+# Events (tournaments, leagues) of one team.
+MAX_EVENTS_PER_TEAM = _int_setting("BREAKSIDE_MAX_EVENTS_PER_TEAM", 200, minimum=0)
+# Games of one team, scrimmages included.
+MAX_GAMES_PER_TEAM = _int_setting("BREAKSIDE_MAX_GAMES_PER_TEAM", 5000, minimum=0)
+# Share links of one game, or of one event, that work at the same time
+# (revoked and expired ones do not count).
+MAX_SHARE_LINKS_PER_TARGET = _int_setting("BREAKSIDE_MAX_SHARE_LINKS_PER_TARGET", 20, minimum=0)
+# Invites of one team that can still be used.
+MAX_OPEN_INVITES_PER_TEAM = _int_setting("BREAKSIDE_MAX_OPEN_INVITES_PER_TEAM", 200, minimum=0)
+#
+# Allowances: how much one account may do in a day (a UTC day) or a minute.
+# Over it is answered 429 with Retry-After, the seconds until the day or
+# minute ends.
+#
+# Teams created in a day: a league set up in one sitting is some 60.
+NEW_TEAMS_PER_USER_PER_DAY = _int_setting("BREAKSIDE_NEW_TEAMS_PER_USER_PER_DAY", 100, minimum=0)
+# Games started in a day. A scrimmage is two.
+NEW_GAMES_PER_USER_PER_DAY = _int_setting("BREAKSIDE_NEW_GAMES_PER_USER_PER_DAY", 300, minimum=0)
+# Bytes by which an account's saves may make the stored games grow in a day.
+# Every sync stores a version of the whole game, and a game keeps its newest
+# 200, so what a game leaves behind is 200 times its size at the end: 11 MB
+# with every throw recorded, 35 MB for a long one with positions as well.
+GAME_BYTES_PER_USER_PER_DAY = _int_setting(
+    "BREAKSIDE_GAME_BYTES_PER_USER_PER_DAY", 4 * 1024 * 1024 * 1024, minimum=0)
+# Events created in a day.
+NEW_EVENTS_PER_USER_PER_DAY = _int_setting(
+    "BREAKSIDE_NEW_EVENTS_PER_USER_PER_DAY", 100, minimum=0)
+# Player records created in a day.
+NEW_PLAYERS_PER_USER_PER_DAY = _int_setting(
+    "BREAKSIDE_NEW_PLAYERS_PER_USER_PER_DAY", 2000, minimum=0)
+# Share links and invites created in a day, whatever became of them since.
+NEW_SHARE_LINKS_PER_USER_PER_DAY = _int_setting(
+    "BREAKSIDE_NEW_SHARE_LINKS_PER_USER_PER_DAY", 200, minimum=0)
+NEW_INVITES_PER_USER_PER_DAY = _int_setting(
+    "BREAKSIDE_NEW_INVITES_PER_USER_PER_DAY", 500, minimum=0)
+# Pictures fetched for a team icon.
+IMAGE_FETCHES_PER_USER_PER_MINUTE = _int_setting(
+    "BREAKSIDE_IMAGE_FETCHES_PER_USER_PER_MINUTE", 20, minimum=0)
+IMAGE_FETCHES_PER_USER_PER_DAY = _int_setting(
+    "BREAKSIDE_IMAGE_FETCHES_PER_USER_PER_DAY", 200, minimum=0)
+#
+# And one for the whole server: free space, in bytes, that versions of games
+# leave on the disk. With less than this free, a save stores the game but no
+# version of it, and logs that; the losing copy of a conflict is still backed
+# up, and no version can be restored. 0 switches it off.
+KEEP_FREE_DISK_BYTES = _int_setting(
+    "BREAKSIDE_KEEP_FREE_DISK_BYTES", 500 * 1024 * 1024, minimum=0)
+
+# =============================================================================
 # Feature flags
 # =============================================================================
 def auth_required() -> bool:
@@ -152,29 +299,6 @@ def public_listing_enabled() -> bool:
     test. Read at call time, like ``auth_required()``.
     """
     return os.getenv("BREAKSIDE_PUBLIC_LISTING", "false").lower() == "true"
-
-
-def _int_setting(name: str, default: int, minimum: int = 0,
-                 maximum: Optional[int] = None) -> int:
-    """A whole-number setting, read from the environment variable ``name``.
-
-    Unset or blank is the default. Anything else has to be a whole number in
-    range: a limit that was mistyped refuses the start instead of quietly
-    becoming some other limit. The message names the variable and the range,
-    and never repeats the value it was given.
-    """
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    wanted = (f"a whole number of at least {minimum}" if maximum is None
-              else f"a whole number from {minimum} to {maximum}")
-    try:
-        value = int(raw.strip())
-    except ValueError:
-        raise RuntimeError(f"{name} must be {wanted}") from None
-    if value < minimum or (maximum is not None and value > maximum):
-        raise RuntimeError(f"{name} must be {wanted}")
-    return value
 
 
 # =============================================================================

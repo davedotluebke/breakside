@@ -69,12 +69,43 @@ jobs:
 
       - name: Sync PWA files to S3 (except service worker and version.json)
         run: |
+          # Both shared lists are looked for before anything is uploaded,
+          # and a missing one stops the deploy here, by name: there must be
+          # no sync without the exclude list, which would publish the whole
+          # checkout.
+          for list in deploy-excludes.txt deploy-revalidate.txt; do
+            [[ -f "scripts/$list" ]] || { echo "::error::scripts/$list is missing; nothing was deployed"; exit 1; }
+          done
           EXCLUDES=()
           while IFS= read -r pattern; do
             [[ -z "$pattern" || "$pattern" == \#* ]] && continue
             EXCLUDES+=(--exclude "$pattern")
           done < scripts/deploy-excludes.txt
+          # The files a browser must ask about before it uses its copy
+          REVALIDATE=()
+          while IFS= read -r pattern; do
+            [[ -z "$pattern" || "$pattern" == \#* ]] && continue
+            REVALIDATE+=(--include "$pattern")
+          done < scripts/deploy-revalidate.txt
           aws s3 sync . s3://breakside.pro/ "${EXCLUDES[@]}" --delete
+          # Send the files of scripts/deploy-revalidate.txt again (every page,
+          # script and stylesheet), with a header that makes a browser ask the
+          # server before it uses the copy it holds. Told nothing, a browser
+          # keeps a file by its own rule of thumb, for hours or days, and shows
+          # the old one after a deploy. One sync cannot do this: it puts one
+          # set of headers on whatever it uploads. The filters are read in
+          # order and the last match wins: everything out, the listed files
+          # back in, then the shared exclude list, so nothing is sent that the
+          # sync above does not deploy. This must come after the sync, which
+          # replaces a file together with its headers. A failure here does not
+          # fail the deploy: the files are up already, without the header.
+          # Keep this the same as in scripts/deploy-staging.sh.
+          if [[ ${#REVALIDATE[@]} -gt 0 ]]; then
+            aws s3 cp . s3://breakside.pro/ --recursive \
+              --exclude "*" "${REVALIDATE[@]}" "${EXCLUDES[@]}" \
+              --cache-control "no-cache" \
+              || echo "::warning::could not set Cache-Control on the pages, scripts and stylesheets; they are deployed without it"
+          fi
 
       - name: Upload stamped version.json with no-cache headers
         run: |

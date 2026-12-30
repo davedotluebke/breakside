@@ -17,6 +17,7 @@ from ._shared import (
     get_team,
     get_user,
     get_user_team_role,
+    import_server_module,
     is_admin,
     is_invite_valid,
     list_team_invites,
@@ -26,6 +27,9 @@ from ._shared import (
     validate_id,
 )
 from ._shared import revoke_invite as revoke_invite_storage
+
+# How much an account or a team may make or use (quotas.py).
+quotas = import_server_module("quotas")
 
 router = APIRouter()
 
@@ -52,6 +56,9 @@ async def create_team_invite(
     """
     if not team_exists(team_id):
         raise HTTPException(status_code=404, detail=f"Team {team_id} not found")
+
+    quotas.may_create_invite(user.get("id"), lambda: sum(
+        1 for invite in list_team_invites(team_id) if is_invite_valid(invite)))
 
     # Defaults follow what the role can do (see invite_storage.create_invite).
     default_expiry = 7 if role in GAME_RECORDER_ROLES else 30

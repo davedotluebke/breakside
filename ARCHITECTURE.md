@@ -1563,6 +1563,12 @@ breakside_server/
 ├── narration.py         # AI narration router (token + finalize endpoints)
 ├── mail/                # Team mailing lists: addresses, policy, rewrite, transport, relay, inbound poller
 ├── validation.py        # ID validation
+├── document_checks.py   # The shape of a game, team, player or event a client sends (§ What the server takes from a client)
+├── public_view.py       # What a share link shows, field by field and form by form (§ Share Links)
+├── json_response.py     # The API's JSON answer, written even when a stored document holds a value JSON cannot carry
+├── image_errand.py      # The process each team-icon errand runs in (§ Team icon fetch)
+├── image_fetch.py       # The errand itself: fetch a picture, make an icon (§ Team icon fetch)
+├── quotas.py            # Counts and daily allowances (§ How much an account or a team may make or use)
 ├── requirements.txt     # Python dependencies
 │
 ├── routers/             # API endpoints, one APIRouter per group
@@ -1673,7 +1679,7 @@ below).
 #### Games
 - `POST /api/games/{game_id}/sync` - Sync complete game state
 - `GET /api/games/{game_id}` - Get current game state
-- `GET /api/games` - List all games (list metadata includes each game's `phase`)
+- `GET /api/games` - List the games of the caller's teams (list metadata includes each game's `phase`)
 - `PATCH /api/games/{game_id}/phase` - Update only a game's `phase` label (retroactive event-phase labeling). Metadata-only write — does **not** create a version backup like a full sync does
 - `DELETE /api/games/{game_id}` - Delete a game, with its version backups and its share links, and take it off its event's list (§ Share Links, "How long a link lasts")
 
@@ -1818,6 +1824,8 @@ function generateShortId(name) {
 - On sync, if ID exists with different data, append 2 more chars
 - Example: `Alice-7f3a` collides → try `Alice-7f3a2b`
 - Extremely rare with 4-char hash (1 in 1.6M chance per name)
+
+**What the server takes as an ID** (`breakside_server/validation.py` `is_valid_id`, the one rule for every kind): text of 1 to 200 characters (`MAX_ID_CHARS`), letters, digits, `_` and `-` only, not starting with `_` (the server keeps its own files under such names), and not the name of something every JavaScript object inherits (`__proto__`, `constructor`, `toString` and the like), since IDs are used as object keys in the app. Anything else in a path or a body is a `400`; in a stored list it is passed over. A game's ID is made of its date, both team names and a time stamp, so the limit allows the two names about 170 characters together.
 
 ### point.players entries: names OR ids (data eras)
 
@@ -2339,13 +2347,114 @@ Every sync creates a timestamped version file:
 
 The version backup is **best-effort**: if step 1 fails (e.g. an unwritable /
 root-owned `versions/` dir — see the ops rule under Data Directory
-Structure), the failure is logged loudly (`VERSION BACKUP FAILED`) but the
+Structure — or a disk that is nearly full, § How much an account or a team may
+make or use), the failure is logged loudly (`VERSION BACKUP FAILED`) but the
 sync still succeeds — `current.json` is written and the client gets a normal
 200. Only the restore point for that sync is lost. A failure writing
 `current.json` itself still fails the sync (that would be real data loss),
 and since the app now attaches CORS headers to unhandled 500s (exception
 handler in `main.py`), the browser sees a real 500 instead of an opaque
 network `TypeError` the sync layer would misread as "offline".
+
+A restore writes a version back as the current state, and it can be undone.
+When the newest version is not the game as it stands (it was saved while no
+version could be written, or was changed in place since: its phase, a squad,
+its end), that is stored as a version first. When it cannot be, and no older
+version holds it either, the restore is refused with a `503` and nothing
+changes.
+
+### What the server takes from a client
+
+A game, team, player or event arrives as a whole JSON document, written by whatever copy of the app a coach has open, including one that has been off line for a week. The server stores most of it without reading it. Three rules decide what happens to the rest (`breakside_server/document_checks.py`, pure code: no storage, no web framework):
+
+1. **A wrong type where the server reads is refused.** The server reads a game's `points`, each point's `players` and `possessions`, each possession's `events`, the names in an event, the roster snapshot, `team`, `opponent` and `teamId`; a team's `name` and `teamSymbol`; a player's `name`, `nickname` and `number`; an event's `name` and `phases`. One of those in a form the app never writes (a number where a list belongs, an object where a name belongs) gets a `400` that names the field, and nothing is written. No copy of the app sends such a document, and before this rule one of them stored was a fault on every later read of that game.
+2. **Length, and a field the server does not need, never refuse a whole document.** (One exception: a player or an event record many times the size of any the app writes.) The sync queue sends whole documents again, tries five times and then sets the change aside (§ Offline Support), so a refusal there loses a coach's work. Text that is too long is cut. An `eventId` that is not an ID, or that names another team's event, is left out (one that names an event the server has not seen yet is kept: an event made off line can arrive after its games). A `phase` or `scrimmageName` that is not text, a `gender` the app does not write, a team icon that is not an inline PNG, JPEG, GIF or WebP are left out. The write goes through, and the server logs what it did by field name and length, never by value. Three bounds are the exception and do refuse, because nothing can be cut to fit them: a document nested more than `MAX_JSON_DEPTH` deep, an ID longer than `MAX_ID_CHARS` (a game's ID is made from both teams' names, so two very long names can reach it), and a roster of more than 500 players.
+3. **A value that has no form in an answer is replaced** (`settle`). A key with the name of something every JavaScript object inherits (`__proto__`, `constructor` and the like) is removed at every level. Half of a character pair becomes U+FFFD: text cut by a count of UTF-16 units, as the app cuts some of its labels (`.slice(0, 20)`), can end in the first half of an emoji, and that half has no form in UTF-8. A number that is not finite becomes null, which is what a browser writes for one.
+
+An edit that arrives without a name keeps the name the record has; a new record without one is refused.
+
+**One line of text** (`clean_line`) is what a name, a nickname, a symbol, a jersey number and a phase label are stored as: a run of control characters or line breaks becomes one space, so that a name pasted from a spreadsheet cell keeps its words apart; marks that turn the direction of the text are taken out; then the text is cut to its limit and loses the white space at its ends. Doing it twice gives what doing it once gave, which matters for a **phase label**: an event lists its phases and each of its games names one, and they are compared as text, so the label goes through the same function (`clean_phase`) at the event, at a game's sync and at `PATCH /api/games/{id}/phase`.
+
+The limits are settings in `config.py`, each read from the environment (`BREAKSIDE_` and the name) with the default below. They are far above anything the app produces: the point of them is that there is a limit.
+
+| Setting | Default | What it bounds |
+|---|---|---|
+| `MAX_JSON_DEPTH` | 32 | Levels of nesting in a document (a game from the app has 8) |
+| `MAX_ID_CHARS` | 200 | The length of an ID |
+| `MAX_NAME_CHARS` | 100 | A team, opponent, player, event or display name |
+| `MAX_SYMBOL_CHARS` | 8 | A team's symbol (the app writes 4) |
+| `MAX_JERSEY_CHARS` | 20 | A jersey number written as text (the roster takes any text there once the coach confirms it) |
+| `MAX_PLAYER_BYTES` | 16,384 | A whole player record (the app's are a few hundred bytes) |
+| `MAX_EVENT_BYTES` | 262,144 | A whole event record (the app's are a few thousand bytes) |
+| `MAX_ICON_CHARS` | 400,000 | A team's inline icon (the app keeps its own under 256 KB) |
+| `MAX_EVENT_PHASES`, `MAX_PHASE_CHARS` | 50, 40 | An event's phases, and the length of one |
+| `MAX_GAME_PLAYER_IDS` | 500 | The player IDs of one game that go into the index (as many as a roster may hold) |
+
+Where the rules run: a game at `POST /api/games/{id}/sync`; a team, player or event at its create and update routes. The game check runs after the caller is known to be allowed to write, and before anything reads the body. The routes that change one part of a stored game give that part the same form: `PATCH .../phase` the label, `PATCH .../scrimmage` the squad names, the nesting limit and `settle`, `PATCH .../end` a time that reads as one. A version restore asks only whether the version has the shape of a game (rule 1 and the nesting limit) and writes it back as it is, repairs not made, because a restore is meant to be exact.
+
+A setting given a value that is not a whole number in its range stops the server from starting, with a message that names the setting and not the value: a mistyped limit should not quietly become some other limit.
+
+**Display names** are one line of text of at most `MAX_NAME_CHARS`, without control characters, wherever they come from. A profile edit in another form is a `400`. The name the sign-in service passes along is cleaned and never refused, with the part of the email address before the `@` as the fallback. A stored one is read through the same rule (`storage/user_storage.py` `display_name_for`).
+
+**Readers do not assume what writers check.** A file written before a rule existed, or by hand, can hold anything. The list of games (`storage/game_storage.py` `list_all_games`) is made from one line per game, each field taken only in the form and up to the length the list has for it, and a file that is not a game is passed over. A line is remembered and read again only after its game's file changed, whoever asks, so the list costs a `stat` per stored game instead of a parse; the team's active-game route reads the same lines. A read that failed is not remembered: the line from before stands and the next listing tries again. Someone who is on no team gets an empty list of games or teams without a file being looked at, and the list of teams opens only the caller's own teams' files. A game's play token (§ Diverged game copies) and the list of erased names have a value for half of a character pair too. What a route returns is written by `json_response.py` `SafeJSONResponse`, the app's default: a number that is not finite is written as null and half of a character pair escaped. So is FastAPI's own 422, which quotes a request in the wrong form. (The detail of an `HTTPException` and the narration routes' own 422 are written the plain way.) The lists of teams, players and events pass over a file that is not a record and sort without assuming a text name. The index (§ Server-Side Index) takes only what could be an ID, and a file that is not an index is rebuilt.
+
+**Stored compactly.** Every JSON file the server writes has no indentation and no spaces between items (`storage/file_utils.py` `atomic_write_json`). Indented, a deeply nested document took several times the space on disk that it took on the wire, in every version backup. Files written before this are indented and read the same; nothing rewrites them, each becomes compact when it is next written. Read a file with `python3 -m json.tool` or `jq`.
+
+Tests: `test_document_checks.py` (the rules), `test_input_checks.py` (the routes, the lists, the index), `test_public_view.py` and `test_shares.py` (what a share link shows: § Share Links).
+
+### Team icon fetch (`POST /api/proxy-image`)
+
+A browser cannot read a picture from another site, so for a team icon the server fetches it, makes it at most 256 pixels a side and returns it inline as a PNG. That is the server going to an address of someone else's choosing and decoding what comes back. How fast the far side talks, and how long a decoder works on a file, are not the server's to decide, so **each errand is a process of its own**: `image_errand.py` starts `image_fetch.py` as a program, hands it the address and the limits, reads its answer and sees that it has ended. Starting one takes a fraction of a second, and icons are fetched rarely.
+
+- **Its time.** `IMAGE_FETCH_SECONDS` (15) from start to end, decoding included. The program asks the system to end it then (an alarm, which holds whatever it is busy with, and also when the server has gone away meanwhile), and the server ends it a second later if it is still there. The coach gets a `504`; not a `408`, which some browsers answer by sending the request again.
+- **What it is given.** The address and the limits. It starts with an empty environment, no open file or connection of the server's, and imports none of its code; only the libraries installed with the server's own interpreter are there for it (a virtual environment is fine, a `PYTHONPATH` is not looked at). It runs at a lower priority than the server, may not write a file, and has a bound on memory that follows from `IMAGE_MAX_PIXELS`.
+- **Where it goes.** `http` or `https` on that scheme's own port; a host that is a name or an IPv4 address written as four decimal numbers; no user name in the address. The name is resolved once, every address it resolves to must be public, and the connection is made to that very address, with the name sent for the far side to pick the site and, on `https`, checked against its certificate. A name that leads somewhere not public is answered like a name that does not exist. A redirect is not followed; the coach is asked for the address of the picture itself.
+- **How much it takes.** The picture is read in pieces and reading stops at `IMAGE_FETCH_MAX_BYTES` (5 MB); a size announced as larger is refused unread.
+- **What it decodes.** PNG, JPEG, GIF and WebP only. A picture of more than `IMAGE_MAX_PIXELS` (16 million) is refused from its header, before it is decoded. The icon is made from the decoded pixels alone: a colour profile, notes or a preview the file carries stay behind (so a picture in a wide-gamut profile comes out slightly less saturated). A grey picture of 16 bits a pixel is scaled to 8. Without the image library the answer is a `503`, never the fetched bytes.
+- **How many.** One errand at a time for an account, `IMAGE_FETCH_CONCURRENCY` (2) for the server; one more gets a `503` with `Retry-After`. An errand counts until its process has ended, whether or not the browser is still waiting.
+- **What it says.** An inline PNG or one of a few fixed sentences (the constants at the top of `image_fetch.py`), which the server checks before it passes them on and the coach sees as they are. Nothing the far side sent, and nothing of the address, goes into an answer or into the log; the log gets the kind of fault. A fault of the program's own (a library it cannot find, say) is a `503` and an error in the log, not a verdict on the picture.
+
+The request names the app (`User-Agent` with `APP_ORIGIN`); some sites refuse a program that does not say who it is. Tests: `test_image_fetch.py` (what it fetches and decodes, with a stand-in for the network) and `test_image_errand.py` (the real program against a small server on the same machine).
+
+### How much an account or a team may make or use
+
+Anyone can sign up, so what one account can make the server store or do has an upper end (`breakside_server/quotas.py`). There are two kinds of limit, answered differently on purpose:
+
+- **A count** is how many of something may exist at once. Waiting does not help, so the answer is `403` with a sentence that names the limit ("This team has as many events as a team can have; delete one it no longer needs (the limit is 200)").
+- **An allowance** is how much one account may do in a UTC day, or in a minute of the clock. Waiting does help, so the answer is `429` with `Retry-After` in whole seconds, the time until that day or minute is over. `Retry-After` is among the headers a page may read (`expose_headers` in `main.py`). Each account has its own, so nobody can use up what the others on their team need.
+
+| Setting | Default | What it limits | The most that seems honestly possible |
+|---|---|---|---|
+| `MAX_TEAMS_PER_USER` | 200 | Teams one account coaches, asked when it creates one | 60: one account that holds a whole league |
+| `NEW_TEAMS_PER_USER_PER_DAY` | 100 | Teams created in a day | 60: that league, set up in one sitting |
+| `MAX_GAMES_PER_TEAM` | 5,000 | Games of one team, scrimmages included | some 250 a year |
+| `NEW_GAMES_PER_USER_PER_DAY` | 300 | Games started in a day | 100: a clinic of 50 scrimmages, which are two games each |
+| `GAME_BYTES_PER_USER_PER_DAY` | 4 GiB | Bytes by which an account's saves make the stored games grow in a day | 1.7 GiB: 50 long games in Field mode, all recorded under one account |
+| `MAX_EVENTS_PER_TEAM` | 200 | Events of one team | 20 a year |
+| `NEW_EVENTS_PER_USER_PER_DAY` | 100 | Events created in a day | 60: one for each team of that league |
+| `NEW_PLAYERS_PER_USER_PER_DAY` | 2,000 | Player records created in a day | 1,500: every roster of that league, typed in |
+| `MAX_SHARE_LINKS_PER_TARGET` | 20 | Share links of one game, or of one event, that work at the same time | 5 |
+| `NEW_SHARE_LINKS_PER_USER_PER_DAY` | 200 | Share links created in a day, revoked or not | 50 |
+| `MAX_OPEN_INVITES_PER_TEAM` | 200 | Invites of one team that can still be used | 30 |
+| `NEW_INVITES_PER_USER_PER_DAY` | 500 | Invites created in a day, revoked or not | 120: two for each team of that league |
+| `IMAGE_FETCHES_PER_USER_PER_MINUTE`, `..._PER_DAY` | 20, 200 | Pictures fetched for a team icon | 10, 60 |
+| `KEEP_FREE_DISK_BYTES` | 500 MiB | Free space that versions of games leave on the disk (below) | |
+
+Each is one setting in `config.py`, read from the environment (`BREAKSIDE_` and the name); `0` switches that one limit off. A roster has its own (`MAX_ROSTER_ENTRIES` in `routers/teams.py`), and so has the list of games of an event (`MAX_EVENT_GAMES`). How many records there may be says little unless one has a size: a player and an event have one of their own (`MAX_PLAYER_BYTES`, `MAX_EVENT_BYTES`), and a game and a team are bounded by the size of a request, which the reverse proxy in front of the server has to limit. 1 MB is ample: a game of 60 long points with every position recorded is under 400 KB.
+
+**The numbers are far above what coaching does, and that is the rule for changing them.** What the sync queue does with a refusal costs a coach either way (§ Offline Support). A change that a count refuses (`403`) is sent again, five times, and then set aside, so the server never gets it. One that an allowance refuses (`429`) keeps its place and waits, and every change behind it waits too, if need be until midnight UTC; copies of the app from before 2.34.2 set that one aside as well. So on a route the queue writes to (a game, a team, a player, an event) no limit may be one that coaching can reach: those limits are a brake on a client that has run away, and nothing else. The last column is what each was sized from: not what most accounts do, but the most that one could come to.
+
+**Only something new is counted.** Writing a team, player or game that exists goes through at any count. A game is new when the server holds no copy of it; that is asked at the write itself, with the lock held (`save_game_version`'s `guard`), after the caller has been found allowed to record for the team, so that a request without the right uses up nothing. Where a rule has both a count and an allowance, the count is asked first, for the same reason. A refusal stores nothing. What was created and deleted again stays counted for its day.
+
+**Game data is counted by what stays on the disk.** Every sync and every restore stores a version of the whole game, but a game keeps only its newest 200 versions and one a day of the older ones, so in a long game a save soon replaces about as much as it adds. What counts against the writer's day is the bytes the game's folder grew by, versions and conflict backups included and pruned ones taken off, and never less than 0 (`save_game_version` reports it as `grew`). A game leaves about 200 times its final size behind: 3 MB with scores only, 11 MB with every throw, 35 MB for a long one in Field mode, where the same saves write 170 MB in all. It is added after the write and asked before the next one, so the write that passes the limit is still stored and the one after it is refused. A squad edit rewrites the game in place and stores no version; what it adds is counted too, but it is never refused. A game's phase and its end add a few bytes and are not counted.
+
+**Versions stop before the disk is full.** A version of a game that is saved again in a moment is an extra; the game itself is not. With less than `KEEP_FREE_DISK_BYTES` free, a save stores the game, leaves its version out and logs an error (`VERSION BACKUP FAILED`), so that games, teams and players can still be saved. The losing copy of a conflict is still backed up, because it is nowhere else, and a restore does not replace a game that has no version (§ Automatic Versioning). This holds for the server as a whole, however many accounts there are. It buys time, no more: whoever runs the server has to watch the disk.
+
+**Kept in memory.** There is one server process, and a restart starts every allowance again. A day's worth can pass shortly before midnight UTC and another shortly after it. The counts are made from what is stored, each time. Nothing is counted on a server that runs with authentication off (a development or test server), where every request comes from the same stand-in user.
+
+How fast requests may arrive, and how large one may be, is a matter for the reverse proxy in front of the server.
+
+Tests: `test_quotas.py` (the two kinds of limit), `test_quota_routes.py` (each rule where it is asked, what is counted, the room on the disk).
 
 ### Offline Support
 
@@ -3316,6 +3425,7 @@ The server separately tracks all coaches actively polling each game, regardless 
 - The ping response includes `connectedCoaches` so clients know how many coaches are present
 - The GET `/controller` endpoint does NOT return `connectedCoaches` (only POST `/ping` does)
 - Note: Viewers do not call the ping endpoint, so they do not appear in connected coaches
+- The in-memory tables (connected coaches, role state, recent releases) are swept for every game at most once a minute, on the way through a ping or a status read (`_sweep_locked`), so a game nobody returns to does not stay in memory until the next restart. The sweep removes only what already counts for nothing: a coach past the stale timeout, a game with no role held and no handoff pending, a release past its cooldown
 
 **Client-Side Role Button Visibility:**
 
@@ -3554,14 +3664,29 @@ dark default, unless a preference is stored on that origin (a coach
 opening a link on their own phone) — the pre-paint boot (`boot.js`) and
 `startShareGuest()` make the same call.
 
-**What the public payload carries** (`routers/shares.py` `_PUBLIC_*_FIELDS`,
-pinned by `test_shares.py::TestPublicGameProjection`): names/ids of the
+**What the public payload carries** (`breakside_server/public_view.py`
+`PUBLIC_*_FIELDS`, pinned by `test_shares.py::TestPublicGameProjection`):
+names/ids of the
 players who appeared, the flags and `quality` of every event, and — since
 the viewer's field replay (2026-09-05, § Replay viewer) — each event's
 `from`/`to` field positions, `at` timestamp and pull `hang`, possession
 `startedAt`, and the point's `startingPosition` / `startTimestamp` /
 `endTimestamp`. Still stripped: `description`, `calledBy`/`calledByName`,
 `pullerGender`, roster gender/number/position, and every coaching field.
+
+**And in which form.** A stored game is whatever a client sent, so the same
+module also fixes the form of each field it lets through: a score is a whole
+number (0 otherwise), a name or an ID is text of limited length, a time is a
+number or a short text, a field position is its numbers and nothing else, a
+flag is a boolean. A value in another form is shown as `null`, and a point,
+possession, play or roster entry that is not an object is left out, so a
+game in a form nobody foresaw gives a page with holes in it, not an error
+and not a value the viewer has no place for. A stored file that is not a
+game at all opens as "not found". The cards of an event's games and of the
+public list take the same forms. The module is pure, so it can be run over
+stored games to see what a change to it would alter before the change ships;
+`test_public_view.py` pins that a game in a regular form comes out as it
+always did.
 
 **Event share links (2026-10).** One link for a whole event: its games and
 its stats. Same URL shape and the same funnel as a game link — the share
@@ -3578,9 +3703,9 @@ What the public endpoints answer, for an event hash:
 
 | Endpoint | Payload |
 |----------|---------|
-| `GET /api/share/{hash}` | `event` (allowlist `_PUBLIC_TOURNAMENT_FIELDS`: name, phases, status — never the roster, defaults or ids), `games` (one card per listed game that is stored and belongs to the event's team: id, phase, both team names, score, start/end timestamps, that game's change stamp as `version`, `updatedAt`; chronological), `version`, `viewerStatsLevel`, `shareInfo`. A card takes each field only in the shape a card has (a stored game is whatever a client sent: a score that is not a whole number reads 0, a name that is not text reads "Unknown"), and a game no card can be made of is left out, so one odd game does not take the link down for the rest |
+| `GET /api/share/{hash}` | `event` (allowlist `PUBLIC_TOURNAMENT_FIELDS` in `public_view.py`: name, phases, status — never the roster, defaults or ids), `games` (one card per listed game that is stored and belongs to the event's team: id, phase, both team names, score, start/end timestamps, that game's change stamp as `version`, `updatedAt`; chronological), `version`, `viewerStatsLevel`, `shareInfo`. A card takes each field only in the shape a card has (a stored game is whatever a client sent: a score that is not a whole number reads 0, a name that is not text reads "Unknown"), and a game no card can be made of is left out, so one odd game does not take the link down for the rest |
 | `GET /api/share/{hash}/poll` | `version` only: a hash over the event file's mtime and the (id, stamp) of every game the link shows (`_event_games`, the same list the full view is made from), so it moves when the event is renamed, one of its games changes, or a game joins or leaves the event, and does not move for a game on the list that is not shown. One `stat` per listed game; a game is opened only if it changed since it was last looked at, to learn whose it is (the card is remembered with its stamp) |
-| `GET /api/share/{hash}/games/{game_id}` (+ `/poll`) | exactly what a game share serves — `_public_game_view`, same allowlist — but only for a game the event lists **now** and that belongs to the event's team (`_shared_event_game_or_raise`): a game added later is reachable without a new link; a game removed from the event, one that is not stored and one of another team are the same 404 through it; and a single-game hash answers 404 here. A card carries the game's id because it is the fetch key; the id is `{date}_{team}_vs_{opponent}_{hash}`, nothing the card doesn't already say |
+| `GET /api/share/{hash}/games/{game_id}` (+ `/poll`) | exactly what a game share serves — `public_game_view`, same allowlist — but only for a game the event lists **now** and that belongs to the event's team (`_shared_event_game_or_raise`): a game added later is reachable without a new link; a game removed from the event, one that is not stored and one of another team are the same 404 through it; and a single-game hash answers 404 here. A card carries the game's id because it is the fetch key; the id is `{date}_{team}_vs_{opponent}_{hash}`, nothing the card doesn't already say |
 
 The guest (`teams/shareGuest.js`) sees `event` in the payload and lands on
 `#shareEventScreen` (`teams/shareEventScreen.js`): the record, the games by
@@ -3767,8 +3892,8 @@ which a password-reset link does not work (§ Sign-in mail links).
 1. Triggers on push to `main` branch
 2. Stamps the deploy-time build number into the checkout (`increment-version.py stamp` — see *Version stamping* below); nothing is committed or pushed back
 3. Syncs PWA files to S3 (`breakside.pro`) using the shared exclude list `scripts/deploy-excludes.txt`
-4. Uploads the stamped `version.json` and `service-worker.js` with no-cache headers
-5. Syncs viewer to S3
+4. Sends the files of `scripts/deploy-revalidate.txt` a second time, with `Cache-Control: no-cache` (*Browser caching* below)
+5. Uploads the stamped `version.json` and `service-worker.js` with no-cache headers
 6. Invalidates the CloudFront cache
 
 **Version stamping** — Build numbers are **never committed**. The committed `version.json` carries the placeholder `build: "dev"` (and `service-worker.js` the cacheName `'build-dev'`); the committed semver `version` string is bumped manually via `python3 increment-version.py major|minor|patch`. At deploy time, both the production workflow and `deploy-staging.sh` run `increment-version.py stamp`, which:
@@ -3780,14 +3905,22 @@ The client (`main.js` `checkForAppUpdate`) compares builds and deploy stamps by 
 
 **S3 exclude list** — `scripts/deploy-excludes.txt` is the single source of truth for what the PWA syncs exclude, shared by production CI and the staging script (backend, data, scripts, tests, docs, dot-directories, gitignored local secrets). Note `aws s3 sync --delete` never deletes bucket objects matching an exclude, so files published before a pattern was added must be removed once with `aws s3 rm`.
 
+**Browser caching** — The bucket sends no `Cache-Control` unless a deploy sets one, and a browser told nothing keeps a file by its own rule of thumb (commonly a tenth of the time since the file was last uploaded: hours when deploys are days apart, days when they are weeks apart). After a deploy such a browser can show an old page, or a new page with an old script. Three things stand against that:
+
+- `version.json` and `service-worker.js` are uploaded with `no-cache, no-store, must-revalidate`.
+- Where the app's service worker is in control, it fetches every file of the site with `cache: 'reload'`, past the browser's cache (`reloadRequest()` in `service-worker.js`). That covers the app once it has been opened, and the other pages of the site in the same browser.
+- Every page, script and stylesheet is sent with `Cache-Control: no-cache`: the browser may keep its copy and must ask before it uses it, so an unchanged file costs one short answer. This is for a browser in which no worker is in control: a first visit, an invite link or a link from a sign-in mail opened in a browser that has never had the app, a private window, another app's built-in browser. Pages, scripts and stylesheets are what must fit together, so all of them are listed and not the pages alone: a page that is asked about while its scripts are not would come up new with old scripts after a deploy. Under a worker the header changes nothing, since `cache: 'reload'` fetches each file whole whatever the header says. The list is `scripts/deploy-revalidate.txt`, shared by both deploys. Each sends the listed files a second time after the sync (`aws s3 cp --recursive`, with the exclude list applied after the list, so nothing is sent that the sync does not publish), because one `sync` puts the same headers on everything it uploads, and skips a file it takes to be unchanged, which would then stay without. The second upload has to follow the sync, which replaces a file together with its headers. If it fails, the deploy carries on with a warning: the files are up, without the header.
+
+`tests/unit/deployRevalidate.test.mjs` fails when a published page, script or stylesheet is not covered by the list, when a page loads something from this site that is not, and when the two deploys differ in how they send it. Pictures, fonts and video are left to the browser's rule of thumb: an old copy of one of those breaks nothing. Both deploys look for the two shared lists before they upload anything and stop if one is missing. A change to either list alone deploys nothing (`scripts/` is among the paths a push may touch without a deploy), so it takes effect with the next deploy.
+
 **Staging** — Manual deploy via `./scripts/deploy-staging.sh "<short version description>"`:
 
 Always pass a short version description (e.g. `"test audio narration v2"`) so testers can visually verify which build they're running. The deploy:
 
 1. Stamps build number + `deployStamp` + `deployLabel` into temp copies of `version.json`/`service-worker.js` (working tree untouched)
 2. Syncs the working directory to `staging.breakside.pro` (same shared exclude list as prod)
-3. Uploads the stamped `version.json` and service worker with no-cache headers
-4. Syncs viewer to S3
+3. Sends the files of `scripts/deploy-revalidate.txt` a second time, with `Cache-Control: no-cache`
+4. Uploads the stamped `version.json` and service worker with no-cache headers
 5. Invalidates the CloudFront cache
 
 Staging has a purple header (vs production orange) via the `staging` class that `/boot.js` sets on `<html>` (css: `html.staging`). The deploy stamp lets the PWA detect redeploys without a commit — tap Online/About to check for updates. The label appears in the version toast as `[label]`, making it the easiest way to confirm "am I actually on the build I just deployed?"

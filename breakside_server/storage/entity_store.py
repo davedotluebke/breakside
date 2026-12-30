@@ -151,13 +151,28 @@ class JsonEntityStore:
         for entity_file in directory.glob("*.json"):
             try:
                 with open(entity_file, 'r') as f:
-                    entities.append(json.load(f))
-            except (json.JSONDecodeError, KeyError):
+                    entity = json.load(f)
+            except (ValueError, OSError, RecursionError):
                 # Skip invalid files
                 continue
+            # A file that holds something other than a record (a list, a
+            # number) is passed over like one that does not parse: one such
+            # file must not take the whole list down.
+            if isinstance(entity, dict):
+                entities.append(entity)
 
-        entities.sort(key=self._sort_key, reverse=self._sort_reverse)
+        entities.sort(key=self._order, reverse=self._sort_reverse)
         return entities
+
+    def _order(self, entity: dict) -> str:
+        """The store's sort key for one record, as text. A record whose
+        sorted-by field is missing or not text sorts as if it were empty,
+        instead of stopping the sort for every other record."""
+        try:
+            key = self._sort_key(entity)
+        except (AttributeError, TypeError, KeyError):
+            return ""
+        return key if isinstance(key, str) else ""
 
     def update(self, entity_id: str, data: dict) -> str:
         """

@@ -10,6 +10,8 @@ Tests for the F1 backend-closeout fixes (June 2026 code review report § 7, arch
 
 Run: cd breakside_server && python -m pytest test_backend_closeout.py -v
 """
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -250,6 +252,26 @@ class TestFaithfulRestore:
 
         game = client.get(f"/api/games/{gid}").json()
         assert game["pendingNextLine"]["oLine"] == ["alice"]
+
+    def test_a_restore_keeps_a_change_that_was_made_in_place(self, client, seeded):
+        """A phase is written into the stored game and makes no version. A
+        restore replaces that game, so it is stored as a version first; one
+        that has a version already is not stored twice."""
+        _as(MOCK_COACH_A)
+        gid = "Closeout-Restore-0003"
+        versions = seeded["data_dir"] / "games" / gid / "versions"
+
+        def phases():
+            return [json.loads(v.read_text()).get("phase") for v in sorted(versions.glob("*.json"))]
+
+        first = client.post(f"/api/games/{gid}/sync", json=_game_body(seeded["team_a"])).json()["version"]
+        assert client.patch(f"/api/games/{gid}/phase", json={"phase": "Pool A"}).status_code == 200
+        assert phases() == [None]
+        assert client.post(f"/api/games/{gid}/restore/{first}").status_code == 200
+        assert phases() == [None, "Pool A", None]
+        assert client.get(f"/api/games/{gid}").json().get("phase") is None
+        assert client.post(f"/api/games/{gid}/restore/{first}").status_code == 200
+        assert phases() == [None, "Pool A", None, None]
 
     def test_restore_requires_coach(self, client, seeded):
         _as(MOCK_COACH_A)

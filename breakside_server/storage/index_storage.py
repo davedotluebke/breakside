@@ -3,13 +3,22 @@ Index storage for efficient cross-entity queries.
 Maintains mappings between players, teams, and games.
 The index is stored in a single file and can be rebuilt on demand.
 """
+import importlib
 import json
+import logging
 from pathlib import Path
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from ._config import config
 from .file_utils import atomic_write_json, entity_lock
+
+try:  # Both import modes, as for config (see _config.py).
+    is_valid_id = importlib.import_module("validation").is_valid_id
+except (ImportError, AttributeError):
+    is_valid_id = importlib.import_module("breakside_server.validation").is_valid_id
+
+logger = logging.getLogger(__name__)
 
 INDEX_FILE = config.INDEX_FILE
 GAMES_DIR = config.GAMES_DIR
@@ -20,15 +29,24 @@ PLAYERS_DIR = config.PLAYERS_DIR
 _INDEX_LOCK_KEY = "entity-index"
 
 
+_INDEX_MAPS = ("playerGames", "teamGames", "gameRoster", "playerTeams")
+
+
 def _load_index() -> dict:
-    """Load the index from disk, or return empty structure if not exists."""
+    """Load the index from disk, or return empty structure if not exists.
+
+    A file that does not hold an index (not an object, or one of its four
+    maps is not a map) counts as no file: the next reader rebuilds it."""
     if INDEX_FILE.exists():
         try:
             with open(INDEX_FILE, 'r') as f:
-                return json.load(f)
-        except (json.JSONDecodeError, IOError):
+                index = json.load(f)
+            if isinstance(index, dict) and all(
+                    isinstance(index.get(name), dict) for name in _INDEX_MAPS):
+                return index
+        except (ValueError, OSError, RecursionError):
             pass
-    
+
     return {
         "lastRebuilt": None,
         "playerGames": {},    # playerId -> [gameId, ...]
@@ -43,6 +61,10 @@ def _save_index(index: dict) -> None:
     atomic_write_json(INDEX_FILE, index)
 
 
+def _as_list(value: Any) -> list:
+    return value if isinstance(value, list) else []
+
+
 def _game_player_ids(game_data: dict) -> Set[str]:
     """The player IDs a game document lists, as the index understands them.
 
@@ -52,30 +74,50 @@ def _game_player_ids(game_data: dict) -> Set[str]:
     an ID always has a hyphen before its suffix), so a hyphenated display name
     is listed here as if it were an ID. Nothing looks a player up by it, but
     it does mean a name can sit in the index file; see ``reindex_games``.
-    """
-    player_ids = set()
 
-    # `or {}` — clients may send an explicit null for legacy games
-    roster_snapshot = game_data.get('rosterSnapshot') or {}
-    for player in roster_snapshot.get('players') or []:
-        if 'id' in player:
-            player_ids.add(player['id'])
+    A stored game is whatever a client once sent. Only what could be an ID
+    is taken (``is_valid_id``), a part of the document that is not in the
+    form it should have names nobody, and at most
+    ``config.MAX_GAME_PLAYER_IDS`` are kept: the snapshot's first, then the
+    points' in the order they come.
+    """
+    if not isinstance(game_data, dict):
+        return set()
+    found: Dict[str, None] = {}  # insertion-ordered, so that a cut is repeatable
+
+    snapshot = game_data.get('rosterSnapshot')
+    for player in _as_list(snapshot.get('players')) if isinstance(snapshot, dict) else []:
+        if isinstance(player, dict) and is_valid_id(player.get('id')):
+            found[player['id']] = None
 
     # From points (fallback for legacy or additional tracking)
-    for point in game_data.get('points') or []:
+    for point in _as_list(game_data.get('points')):
+        if not isinstance(point, dict):
+            continue
         # point.players might be IDs or names
-        for player_ref in point.get('players') or []:
-            if isinstance(player_ref, str) and '-' in player_ref:
+        for player_ref in _as_list(point.get('players')):
+            if isinstance(player_ref, str) and '-' in player_ref and is_valid_id(player_ref):
                 # Looks like an ID (has hash suffix)
-                player_ids.add(player_ref)
+                found[player_ref] = None
 
-        for possession in point.get('possessions') or []:
-            for event in possession.get('events') or []:
+        for possession in _as_list(point.get('possessions')):
+            if not isinstance(possession, dict):
+                continue
+            for event in _as_list(possession.get('events')):
+                if not isinstance(event, dict):
+                    continue
                 for key in ['throwerId', 'receiverId', 'defenderId', 'pullerId']:
-                    if key in event and event[key]:
-                        player_ids.add(event[key])
+                    if is_valid_id(event.get(key)):
+                        found[event[key]] = None
 
-    return player_ids
+    limit = config.MAX_GAME_PLAYER_IDS
+    if len(found) > limit:
+        logger.warning(
+            "A game lists %d player IDs; the index keeps the first %d",
+            len(found), limit,
+        )
+        return set(list(found)[:limit])
+    return set(found)
 
 
 def rebuild_index() -> dict:
@@ -125,12 +167,16 @@ def rebuild_index() -> dict:
             try:
                 with open(current_file, 'r') as f:
                     game_data = json.load(f)
-                
+                if not isinstance(game_data, dict):
+                    # Not a game: one such file is no reason to leave every
+                    # other game out of the index.
+                    continue
+
                 game_id = game_dir.name
                 team_id = game_data.get('teamId')
-                
+
                 # Add to teamGames
-                if team_id:
+                if is_valid_id(team_id):
                     if team_id not in index["teamGames"]:
                         index["teamGames"][team_id] = []
                     if game_id not in index["teamGames"][team_id]:
@@ -148,8 +194,8 @@ def rebuild_index() -> dict:
                         index["playerGames"][player_id] = []
                     if game_id not in index["playerGames"][player_id]:
                         index["playerGames"][player_id].append(game_id)
-                
-            except (json.JSONDecodeError, KeyError):
+
+            except (ValueError, KeyError, OSError, RecursionError):
                 continue
     
     _save_index(index)
@@ -257,10 +303,10 @@ def update_index_for_game(game_id: str, game_data: dict) -> None:
             rebuild_index()
             return
 
-        team_id = game_data.get('teamId')
+        team_id = game_data.get('teamId') if isinstance(game_data, dict) else None
 
         # Update teamGames
-        if team_id:
+        if is_valid_id(team_id):
             if team_id not in index["teamGames"]:
                 index["teamGames"][team_id] = []
             if game_id not in index["teamGames"][team_id]:
