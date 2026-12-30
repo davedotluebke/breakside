@@ -13,6 +13,7 @@ import {
   selectAllPlayers, startPoint, weScoreSkip,
   theyScore, completePullDialog, expectScore,
 } from '../helpers/app';
+import { waitForGameOnServer } from '../helpers/controllerApi';
 
 const SYNC_QUEUE_KEY = 'breakside_sync_queue';
 
@@ -46,11 +47,9 @@ test.describe('offline and reconnection', () => {
     const gameId = await getGameId(page);
     expect(gameId).toBeTruthy();
 
-    // Verify game exists on server (was synced while online)
-    const initialResp = await request.get(`${BACKEND_URL}/api/games/${gameId}`, {
-      headers: { 'X-Test-User-Id': 'test-user' },
-    });
-    expect(initialResp.ok()).toBeTruthy();
+    // The game's first upload lands while on line, a moment after the screen
+    // is there.
+    await waitForGameOnServer(request, gameId, 'test-user');
 
     // ── 2. Go offline ──
     await page.context().setOffline(true);
