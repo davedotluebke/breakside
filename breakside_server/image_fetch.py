@@ -273,8 +273,8 @@ def make_icon(data: bytes, max_pixels: int) -> str:
             # as one colour that counts as clear.
             clear = icon.mode in ("RGBA", "LA", "PA") or (icon is picture and "transparency" in picture.info)
             mode = "RGBA" if clear else "RGB"
-            # The full-size picture is held once, or twice while its colours
-            # are converted, and only until the small one is made.
+            # The full-size picture is held once, or a few times over while
+            # its colours are converted, and only until the small one is made.
             icon = icon if icon.mode == mode else icon.convert(mode)
             width, height = icon.size
             if width > ICON_SIDE or height > ICON_SIDE:

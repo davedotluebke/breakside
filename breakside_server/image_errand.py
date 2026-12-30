@@ -71,7 +71,7 @@ def _limits() -> dict:
 
 def _hear(pipe, until: float) -> bytes:
     """What comes out of ``pipe`` until it is closed, no longer than
-    ``until`` and no more than one byte past what an answer may be."""
+    ``until``. It stops reading once that is more than an answer may be."""
     said = bytearray()
     with selectors.DefaultSelector() as ready:
         ready.register(pipe, selectors.EVENT_READ)
@@ -88,8 +88,9 @@ def _hear(pipe, until: float) -> bytes:
 
 
 def _end(process: subprocess.Popen) -> None:
-    """The program is gone after this, with anything it started. (It was
-    started as a group of its own, which keeps its number until ``wait``.)"""
+    """The program is gone after this, and so is what it started, unless that
+    left its group. (The group is its own and keeps its number until
+    ``wait``.)"""
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
