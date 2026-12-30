@@ -29,6 +29,7 @@ from fastapi.testclient import TestClient
 
 import narration
 import narration_common
+import narration_limits
 from narration import MODEL_FAILED, SPEECH_FAILED
 
 from conftest import NARRATION_COACH, act_as
@@ -401,7 +402,12 @@ class TestTheModelRoutes:
         assert ANTHROPIC_KEY not in caplog.text
 
     def test_the_sentences_are_fixed_text(self):
-        """Nothing is filled into them."""
-        for sentence in (MODEL_FAILED, SPEECH_FAILED):
-            assert "%" not in sentence and "{" not in sentence
+        """Nothing is filled into them, and the app takes each for a sentence
+        it can show: 300 characters at most, on one line, with none of the
+        brackets of JSON or markup (narration/refusalWords.js)."""
+        for sentence in (MODEL_FAILED, SPEECH_FAILED, narration_limits.PROMPT_TOO_LARGE,
+                         narration_limits.TOO_FAST, narration_limits.DAY_REACHED,
+                         narration_limits.CLOSED_FOR_THE_DAY, narration_limits.TURNED_OFF):
+            assert not set("%{}<>") & set(sentence)
+            assert sentence.isprintable() and len(sentence) <= 300
             assert sentence == sentence.strip() and sentence.endswith(".")

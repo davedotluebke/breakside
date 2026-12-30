@@ -288,8 +288,9 @@ async def work_out(derive, *args):
 MINUTE = 60
 DAY = 24 * 60 * 60
 
-# Fixed text for the refusals. The app shows the token route's answer to the
-# coach as it comes, so these are sentences a coach can act on. The day that
+# Fixed text for the refusals. The app shows the sentence to the coach, so
+# these are sentences a coach can act on, and inside what the app takes for a
+# sentence: 300 characters at most, no brackets of JSON or markup. The day that
 # is counted is a UTC day, which ends in the afternoon or the evening for a
 # coach in the Americas: the two daily sentences say when, and do not say
 # "today".
