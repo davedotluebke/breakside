@@ -14,7 +14,9 @@ import { toIdTable } from '../utils/idTable.js';
 
 // Both tables are looked up with a word from a server reply, so they are
 // tables without a prototype (utils/idTable.js): a word they do not hold has
-// no entry, and is itself what the screen shows, as text.
+// no entry, and is itself what the screen shows, as text. A label is also a
+// cell of the activity log, a narrow one on a phone: a few words, and for a
+// held message the rest goes into the advice below.
 const REASON_LABELS = toIdTable({
     // Held for a coach.
     'unknown-sender': 'Sender not in the directory',
@@ -25,14 +27,14 @@ const REASON_LABELS = toIdTable({
     'auth-fail': 'Possible spoof (both sender checks failed)',
     'list-disabled': 'List is turned off',
     'unknown-alias': 'No player has this address',
-    'no-working-address': 'Every address on this list has failed, or has reported the team\'s mail as unwanted',
+    'no-working-address': 'Delivery to everyone on this list is stopped',
     'too-many-recipients': 'Too many recipients',
     'team-hourly-limit': 'The team\'s sending limit for one hour was reached',
     'team-daily-limit': 'The team\'s sending limit for one day was reached',
     'server-daily-limit': 'Breakside\'s sending limit for one day was reached',
-    'sender-hourly-limit': 'The limit of messages for one sender in an hour was reached',
+    'sender-hourly-limit': 'This sender\'s limit for one hour was reached',
     // Not kept.
-    'held-mail-full': 'Discarded: there was no room for more held messages',
+    'held-mail-full': 'Discarded: no room for more held messages',
     'no-recipients': 'Nobody is on this list',
     'unknown-list': 'There is no such list',
     'headers-too-long': 'The technical lines at its top are too long to pass on',
@@ -54,7 +56,8 @@ const REASON_LABELS = toIdTable({
 // A message can wait for days, so none of these says "later" or "tomorrow".
 const HELD_ADVICE = toIdTable({
     'unverified-sender': 'If you are sure that it is from the person it names, deliver it.',
-    'no-working-address': 'When one works again, clear its mark, then deliver the message.',
+    'no-working-address': 'Every address has failed, or has reported the team\'s mail as unwanted. '
+        + 'When one works again, clear its mark, then deliver the message.',
     'team-hourly-limit': 'The message can be delivered once an hour has passed.',
     'team-daily-limit': 'The message can be delivered once a day has passed.',
     'server-daily-limit': 'The message can be delivered once a day has passed.',

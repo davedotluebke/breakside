@@ -112,8 +112,9 @@ test.describe('held messages', () => {
       },
       {
         held: { reason: 'no-working-address', senderCheck: 'pass' },
-        why: 'Every address on this list has failed, or has reported the team\'s mail as unwanted',
-        advice: 'When one works again, clear its mark, then deliver the message.',
+        why: 'Delivery to everyone on this list is stopped',
+        advice: 'Every address has failed, or has reported the team\'s mail as unwanted. '
+          + 'When one works again, clear its mark, then deliver the message.',
       },
       { held: { reason: '<b>new</b>', senderCheck: 'pass' }, why: '<b>new</b>' },
     ];
@@ -227,8 +228,8 @@ test('the activity log says in words why a message did not go out', async ({ pag
   await receive(request, `${slug}@${DOMAIN}`, 'Practice');
   const rows = [
     { action: 'quarantined', reason: 'unverified-sender', words: 'Could not confirm who sent it (it may still be genuine)' },
-    { action: 'quarantined', reason: 'sender-hourly-limit', words: 'The limit of messages for one sender in an hour was reached' },
-    { action: 'dropped', reason: 'held-mail-full', words: 'Discarded: there was no room for more held messages' },
+    { action: 'quarantined', reason: 'sender-hourly-limit', words: 'This sender\'s limit for one hour was reached' },
+    { action: 'dropped', reason: 'held-mail-full', words: 'Discarded: no room for more held messages' },
     { action: 'dropped', reason: 'no-recipients', words: 'Nobody is on this list' },
     { action: 'dropped', reason: 'headers-too-long', words: 'The technical lines at its top are too long to pass on' },
     { action: 'dropped', reason: 'spam', words: 'The mail service marked it as spam' },
@@ -247,6 +248,33 @@ test('the activity log says in words why a message did not go out', async ({ pag
   // The server's own row for the held message comes first.
   await expect(what).toHaveText(['Sender not in the directory', ...rows.map(row => row.words)]);
   await expect(page.locator('.mail-log i')).toHaveCount(0);
+});
+
+test('a long reason wraps in its own column of the activity log, and leaves the others their width', async ({ page, request }) => {
+  const slug = await teamWithLists(page);
+  await receive(request, `${slug}@${DOMAIN}`, 'Practice on Thursday');
+  let reason = 'Nobody is on this list';
+  await page.route(/\/mail\/log\?/, async (route) => {
+    const response = await route.fetch();
+    const { entries } = await response.json();
+    const failed = { ...entries[0], id: 'l1', action: 'failed', reason };
+    return route.fulfill({ response, json: { entries: [...entries, failed], count: entries.length + 1 } });
+  });
+  /** How wide each column but the last is. */
+  const columns = async () => {
+    await openEmailLists(page);
+    await expect(page.locator('.mail-log tr td:last-child').last()).toHaveText(reason);
+    return page.locator('.mail-log tr').first().locator('td:not(:last-child)')
+      .evaluateAll(cells => cells.map(cell => cell.getBoundingClientRect().width));
+  };
+  for (const width of [375, 1200]) {
+    await page.setViewportSize({ width, height: 812 });
+    reason = 'Nobody is on this list';
+    const beside = await columns();
+    reason = 'The provider did not take the message, and gave a reason that goes on for a good while. '.repeat(2).trim();
+    const squeezed = (await columns()).map((now, i) => now / beside[i]);
+    expect(Math.min(...squeezed), `at ${width}: ${squeezed.map(s => s.toFixed(2)).join(' ')}`).toBeGreaterThan(0.8);
+  }
 });
 
 test('an address typed into the search box is asked about in a request\'s body, and is in no URL', async ({ page }) => {

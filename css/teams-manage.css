@@ -2449,6 +2449,13 @@
     overflow-wrap: anywhere;
 }
 
+/* What became of a message can be a whole sentence. It wraps in its own
+   column; without a limit, one long reason takes the width from every
+   other column of the log. */
+.mail-log tr:not(.mail-log-detail) td:last-child {
+    max-width: 18em;
+}
+
 #mailLogList {
     overflow-x: auto;
 }

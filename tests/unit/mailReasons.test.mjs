@@ -96,8 +96,9 @@ test('a held message says why, and what a coach can do about it where that is op
             'The technical lines at its top are not written the way mail programs write them. '
             + 'Unless you expect it, ask the person it names before you deliver it.'],
         [{ reason: 'no-working-address' },
-            'Every address on this list has failed, or has reported the team\'s mail as unwanted',
-            'When one works again, clear its mark, then deliver the message.'],
+            'Delivery to everyone on this list is stopped',
+            'Every address has failed, or has reported the team\'s mail as unwanted. '
+            + 'When one works again, clear its mark, then deliver the message.'],
         [{ reason: 'team-hourly-limit' },
             'The team\'s sending limit for one hour was reached',
             'The message can be delivered once an hour has passed.'],
@@ -108,7 +109,7 @@ test('a held message says why, and what a coach can do about it where that is op
             'Breakside\'s sending limit for one day was reached',
             'The message can be delivered once a day has passed.'],
         [{ reason: 'sender-hourly-limit' },
-            'The limit of messages for one sender in an hour was reached',
+            'This sender\'s limit for one hour was reached',
             'The message can be delivered once an hour has passed.'],
         // Technical lines out of the ordinary are what holds an unconfirmed
         // message; one that is held for something else says only that.
