@@ -276,6 +276,18 @@ test.describe('the sync queue, when the server asks it to wait', () => {
     });
 
     await openApp(page);
+
+    // The premise, asked of the browser itself. Two answers that both carry
+    // Retry-After: the page reads it from the one that exposes it, and
+    // nothing from the one that does not.
+    await page.route('**/api/retry-after/hidden', route => answer(route, 429, { ...CORS, 'retry-after': '1' }, BUSY));
+    await page.route('**/api/retry-after/exposed', route => answer(route, 429, { ...READABLE, 'retry-after': '1' }, BUSY));
+    const read = await page.evaluate(async (api) => {
+      const header = async (path: string) => (await fetch(`${api}${path}`, { method: 'POST' })).headers.get('Retry-After');
+      return { hidden: await header('/api/retry-after/hidden'), exposed: await header('/api/retry-after/exposed') };
+    }, BACKEND_URL);
+    expect(read).toEqual({ hidden: null, exposed: '1' });
+
     await networkIsBack(page);
     await expect.poll(async () => (await queued(page, 'game', 'wait-g2'))?.lastError)
       .toBe(waitNote(429, 5, BUSY));
@@ -326,8 +338,9 @@ test.describe('the sync queue, when the server asks it to wait', () => {
       await openApp(page);
       await recordToasts(page);
       // The page loaded with time running. From here it stands still until
-      // the test moves it.
-      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
+      // the test moves it. (Paused a minute on from the page's own time: a
+      // moment already past, on a busy machine, could not be paused at.)
+      await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 60_000);
 
       // A change, and the first answer to it.
       await page.evaluate(async (change) => {
