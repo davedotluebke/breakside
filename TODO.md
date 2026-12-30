@@ -982,6 +982,16 @@ mostly earns that; the app *shell* does not. Four problems, roughly by severity:
       stored icon back, and Save then uploads that one. The dialog could keep
       the new icon to itself until Save.
 
+- [ ] **A refresh clears the ticks on the roster screen.** When the check for
+      updates finds some, the refresh that follows draws the roster again
+      (`pollRosterOnce()`, `teams/rosterManagement.js`; `autoSyncOnce()`,
+      `store/sync.js`), with new boxes that are not ticked. The button for a new
+      line goes by the ticks on the screen (`addNewLine()`), so a line can be
+      saved with only the players ticked since then. This follows any change
+      within one interval, this device's own included. The roster could be
+      drawn again only when the refresh changed something (`synced`, `updated`
+      and `players` of its result), and keep the ticks when it is.
+
   **Worth knowing about the upgrade path generally:** upgrading does *not* itself
   delete data. `forceAppUpdate()` clears Cache Storage only, and the SW's
   `activate` handler deletes stale *caches*, never localStorage. The risk is
