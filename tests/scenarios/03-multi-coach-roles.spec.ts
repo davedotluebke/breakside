@@ -12,7 +12,9 @@ import { BACKEND_URL, TEST_PARAMS, PING_INTERVAL_MULTI_MS, PING_INTERVAL_SOLO_MS
 import {
   setupTeamWithPlayers, startGame, selectAllPlayers, startPoint, weScoreSkip, expectScore,
 } from '../helpers/app';
-import { waitForGameOnServer, waitForMultiCoachSeen } from '../helpers/controllerApi';
+import {
+  takeRoleFrom, waitForGameOnServer, waitForMultiCoachSeen, waitForPageRoles,
+} from '../helpers/controllerApi';
 
 // ─── API helpers for Coach B ────────────────────────────────────────────────
 
@@ -200,7 +202,7 @@ test.describe('multi-coach roles', () => {
 
     const gameId = await getGameId(page);
     await waitForGameOnServer(request, gameId, COACH_A);
-    expect((await pingAsCoach(request, gameId, COACH_A)).ok()).toBeTruthy();
+    await waitForPageRoles(page);
 
     // Coach B arrives. A real second coach's app pings on entry, and that ping
     // is what tells A's client to come off the solo backoff — without it A
@@ -237,14 +239,10 @@ test.describe('multi-coach roles', () => {
     await expect(page.locator('.toast', { hasText: 'took over' })).toHaveCount(0);
 
     // ── 3. External takeover of A's remaining role (line) toasts the loss ──
-    // Release-as-A + claim-as-B via API: A's client never initiated anything,
-    // which is exactly how a stale-expiry takeover presents to it.
-    const rel = await request.post(`${BACKEND_URL}/api/games/${gameId}/release`, {
-      headers: coachHeaders(COACH_A),
-      data: { role: 'lineCoach' },
-    });
-    expect(rel.ok()).toBeTruthy();
-    expect((await claimRole(request, gameId, COACH_B, 'line')).ok()).toBeTruthy();
+    // All of it over the API: A's client never initiated anything, and finds
+    // the role with B from one ping to the next, which is exactly how a
+    // stale-expiry takeover presents to it.
+    await takeRoleFrom(request, gameId, COACH_A, COACH_B, 'line');
     await expect(page.locator('.toast', { hasText: 'took over Next Line' }))
       .toBeVisible({ timeout: 8_000 });
   });
@@ -318,11 +316,7 @@ test.describe('one account on two devices', () => {
     await startGame(page, 'offense');
     const gameId = await getGameId(page);
     await waitForGameOnServer(request, gameId, COACH);
-    await expect
-      .poll(() => page.evaluate(() => (window as any).getControllerState?.()?.isActiveCoach === true), {
-        message: 'the page never got its roles', timeout: 15_000, intervals: [250],
-      })
-      .toBe(true);
+    await waitForPageRoles(page);
     return gameId;
   }
 

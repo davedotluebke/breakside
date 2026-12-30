@@ -1,6 +1,6 @@
 # Polling optimisation and the solo-coach backoff
 
-Status: shipped (branch `polling-opt`, F1 to F4 merged and deployed; verified from git 2026-08-24). Mechanism in ARCHITECTURE.md § Power Management and POLLING_OPTIMIZATION.md. This note is what those do not say.
+Status: shipped (branch `polling-opt`, F1 to F4 merged and deployed; verified from git 2026-08-24). Mechanism in ARCHITECTURE.md § Power Management and POLLING_OPTIMIZATION.md. This note is what those do not say. The section on the e2e trap was last verified 2026-12-30.
 
 ## The correction that unlocked F4
 
@@ -16,7 +16,12 @@ All three are now in ARCHITECTURE § Power Management; the short form so nobody 
 
 ## The e2e trap this created
 
-Specs that drive "coach B" purely through the API never make B a *connected* coach, so the page under test stays backed off and any assertion about reacting quickly is really measuring discovery latency. That silently broke scenarios 03 and 09. Fix: ping as B and synchronise on `waitForMultiCoachSeen()` in `tests/helpers/controllerApi.ts`. Also, the e2e backend runs `BREAKSIDE_STALE_TIMEOUT=5`, so production's 10 s solo cadence would expire roles every interval there; the cadences are scaled to 1500/300 ms in `tests/helpers/constants.ts` and fed to the backend from `playwright.config.ts`.
+Specs that drive "coach B" purely through the API never make B a *connected* coach, so the page under test stays backed off and any assertion about reacting quickly is really measuring discovery latency. That silently broke scenarios 03 and 09. Fix: ping as B and synchronise on `waitForMultiCoachSeen()` in `tests/helpers/controllerApi.ts`. Also, the e2e backend runs `BREAKSIDE_STALE_TIMEOUT=5`, so production's 10 s solo cadence would expire roles every interval there; the cadences are scaled to 1000/200 ms in `tests/helpers/constants.ts` and fed to the backend from `playwright.config.ts`.
+
+Two races were left in the specs that do this. Both are closed by helpers in the same file:
+
+- **B arrives after the page has its own roles** (`waitForPageRoles()`). The page's first ping goes out 5 s after a game opens, the cadence of a coach without a role, and 5 s is also how long the e2e backend remembers a coach. A B who pinged once before that had 13 to 40 ms to spare in about half of the runs. A little later than that, and the spec waited 20 s for somebody who was gone.
+- **A role moves to B in one step** (`takeRoleFrom()`), not by a release and a claim. In between nobody holds it, and a page that pings just then says "You no longer hold ..." and never names the new holder.
 
 ## Tuning knob
 
