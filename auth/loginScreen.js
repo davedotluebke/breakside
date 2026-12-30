@@ -11,6 +11,9 @@ import { MIN_PASSWORD_LENGTH } from './passwordRules.js';
 // Track current mode: 'login' | 'signup' | 'reset'
 let authMode = 'login';
 let isLoading = false;
+// What each button holds of its own (words, and Google's icon) while it says
+// "Loading...".
+const buttonContents = new Map();
 
 /**
  * Initialize the login screen
@@ -44,6 +47,11 @@ function initializeLoginScreen() {
     
     // Skip/continue without account (for development/demo)
     document.getElementById('continueWithoutAccountBtn')?.addEventListener('click', handleContinueWithoutAccount);
+
+    // Choosing Google leaves this page with its buttons waiting. A visitor who
+    // comes back with the browser's Back button can be given the page just as
+    // they left it, and would find every button dead.
+    window.addEventListener('pageshow', (e) => { if (e.persisted) setAuthLoading(false); });
 }
 
 /**
@@ -135,16 +143,16 @@ function setAuthLoading(loading) {
     buttons.forEach(btn => {
         btn.disabled = loading;
         if (loading) {
-            // Only capture the real label the first time — a double-submit while
-            // already loading would otherwise record "Loading..." as the
+            // Only capture the real contents the first time — a double-submit
+            // while already loading would otherwise record "Loading..." as the
             // original and leave the button stuck on it after completion.
-            if (!btn.dataset.originalText) {
-                btn.dataset.originalText = btn.textContent;
+            if (!buttonContents.has(btn)) {
+                buttonContents.set(btn, [...btn.childNodes]);
             }
             btn.textContent = 'Loading...';
-        } else if (btn.dataset.originalText) {
-            btn.textContent = btn.dataset.originalText;
-            delete btn.dataset.originalText;
+        } else if (buttonContents.has(btn)) {
+            btn.replaceChildren(...buttonContents.get(btn));
+            buttonContents.delete(btn);
         }
     });
 }

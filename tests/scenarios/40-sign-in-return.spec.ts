@@ -333,6 +333,25 @@ test.describe('A sign-in with Google that was started here', () => {
     expectACleanAddress(page);
   });
 
+  test('and left with the Back button: the app\'s own sign-in screen works again', async ({ page }) => {
+    await setUp(page);
+    await openAppSignInScreen(page);
+    // The browser has been told to leave for Google and has not left yet: the
+    // page is still there, waiting.
+    await page.evaluate(() => { (window as any).breakside.auth.signInWithGoogle = async () => ({ error: null }); });
+    const google = page.locator('#googleSignInBtn');
+    await google.click();
+    await expect(google).toHaveText('Loading...');
+    await expect(google).toBeDisabled();
+    // A browser may bring the page back as it was left, buttons and all. The
+    // one these tests run in always loads it anew, so it is told so.
+    await page.evaluate(() => { window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })); });
+    await expect(google).toHaveText('Continue with Google');
+    await expect(google.locator('svg')).toBeVisible();
+    await expect(google).toBeEnabled();
+    await expect(page.locator('#loginForm button[type="submit"]')).toBeEnabled();
+  });
+
   test('that the visitor did not go through with is told so, and ends there', async ({ page }) => {
     await setUp(page, { ...KNOWN, googleSaysNo: true });
     await openLandingPage(page);
