@@ -84,6 +84,10 @@ function inPlainWords(error) {
  * Initialize the Supabase client and check for existing session.
  * Call this on app startup.
  *
+ * The client is made before this waits for anything, and the sign-in library
+ * reads the page's address while it is being made. main.js counts on both: it
+ * takes a sign-in's result off the address as soon as this has been called.
+ *
  * @param {object} [options]
  * @param {boolean} [options.sessionFromAddress] - let the sign-in library
  *        read a session from the page's address. Only main.js knows whether
@@ -1240,17 +1244,15 @@ async function signInWithGoogle() {
     try {
         // Google takes the visitor away and brings them back to a fresh load
         // of the app with a session in the address. That load takes it only
-        // because of this note (utils/signInReturn.js).
-        noteSignInStarted(window.localStorage, Date.now());
+        // because of this note, and of its value in the address
+        // (utils/signInReturn.js). It is the app root for the same reason as
+        // in resetPassword() above: /app/ is not a route.
+        // tests/unit/noAppPathRedirect.test.mjs pins this.
+        const redirectTo = noteSignInStarted(`${window.location.origin}/`, window.localStorage, Date.now());
 
         const { error } = await supabaseClient.auth.signInWithOAuth({
             provider: 'google',
-            options: {
-                // The app root, for the same reason as resetPassword() above:
-                // /app/ is not a route. tests/unit/noAppPathRedirect.test.mjs
-                // pins this.
-                redirectTo: `${window.location.origin}/`,
-            },
+            options: { redirectTo },
         });
         
         return { error };

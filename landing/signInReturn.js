@@ -12,7 +12,9 @@
  * into a link. Its words are never shown: a failure is told in one of the
  * sentences below. And a session is taken from an address only as the answer
  * to a sign-in this browser started: the button that sends a visitor to
- * Google leaves a note first, good for ten minutes and for one answer.
+ * Google makes up a value, notes it, and asks for the answer at an address
+ * that brings the value back. The note is good for ten minutes and for one
+ * answer.
  *
  * This file is loaded in the page's head, before the sign-in library's client
  * is made (supabaseInit.js). The address is read here, as the page was
@@ -24,9 +26,13 @@
  * Exposes: window.BREAKSIDE_SIGNIN_RETURN
  *            .fromAddress         -> { take, answered, message } for this page
  *            .clearAddress()      take the result off this page's address
- *            .noteStarted(storage, now)   leave the note, before the visitor goes
+ *                                 (supabaseInit.js does, as soon as the
+ *                                 library has read it)
+ *            .noteStarted(page, storage, now)  leave the note, before the
+ *                                 visitor goes, and get the address to ask
+ *                                 for the answer at (its redirectTo)
  *          and, for the tests, what those are made of:
- *            .read(hash, search)  -> { session, ofMailLink, failed, message }
+ *            .read(hash, search)  -> { session, ofMailLink, failed, mark, message }
  *            .settle(found, storage, now) -> { take, answered, message }
  *            .without(pathname, search)   -> an address without a result
  *            and the four sentences
@@ -41,6 +47,9 @@
 
     var STARTED_KEY = 'breakside_signin_started';
     var RETURN_WITHIN_MS = 10 * 60 * 1000;
+    // What the note's value is called in the query of the address the answer
+    // comes back to.
+    var MARK = 'signin';
 
     // What a sign-in's result is named by in an address: the names the
     // sign-in library reads.
@@ -52,10 +61,11 @@
 
     // The address's parameters as the sign-in library reads them: the
     // fragment first, then the query over it, and of a name given twice the
-    // last one.
+    // last one. The query goes in as it is: URLSearchParams takes the one
+    // question mark off it that is not part of a name, and no second one.
     function parametersOf(hash, search) {
         var found = new Map();
-        [String(hash || '').replace(/^#/, ''), String(search || '').replace(/^\?/, '')].forEach(function (part) {
+        [String(hash || '').replace(/^#/, ''), String(search || '')].forEach(function (part) {
             new window.URLSearchParams(part).forEach(function (value, key) { found.set(key, value); });
         });
         return found;
@@ -69,42 +79,58 @@
             session: session,
             ofMailLink: session && !!given.get('type'),
             failed: failed,
+            mark: given.get(MARK) || null,
             message: !failed ? null : (given.get('error_code') === 'otp_expired' ? LINK_RAN_OUT : SIGN_IN_NOT_FINISHED),
         };
     }
 
+    // A value nobody can guess, in characters an address carries as they are.
+    function madeUpValue() {
+        return Array.from(window.crypto.getRandomValues(new Uint8Array(16)), function (byte) {
+            return byte.toString(16).padStart(2, '0');
+        }).join('');
+    }
+
     // Note that this browser is leaving for a sign-in that will come back
-    // with a session in the address. `now` is in milliseconds.
-    function noteStarted(storage, now) {
+    // with a session in the address, and get the address it is to come back
+    // to: `page`, a whole address, with the note's value in its query. A
+    // second press replaces the note of the first. `now` is in milliseconds.
+    function noteStarted(page, storage, now) {
+        var mark = madeUpValue();
         try {
-            storage.setItem(STARTED_KEY, JSON.stringify({ at: now }));
+            storage.setItem(STARTED_KEY, JSON.stringify({ mark: mark, at: now }));
         } catch (_) { /* storage off: the answer will not be taken, and the page says so */ }
+        var back = new window.URL(page);
+        back.searchParams.set(MARK, mark);
+        back.hash = '';     // where the answer goes
+        return back.href;
     }
 
-    // Look at the note and remove it, whatever it says. True only when it
-    // was left within the last ten minutes (or the next ten, for a clock
-    // that was set back meanwhile).
-    function takeStarted(storage, now) {
-        var raw = null;
+    // Whether an answer with this value is to the sign-in the note is about,
+    // and in time: within ten minutes of it (or the ten before it, for a
+    // clock that was set back meanwhile). Its own answer uses the note up. A
+    // note that has run out, or is none, is cleared away; one that still
+    // waits for its answer stays.
+    function takeStarted(storage, now, mark) {
         try {
-            raw = storage.getItem(STARTED_KEY);
-            storage.removeItem(STARTED_KEY);
+            var note = null;
+            try { note = JSON.parse(storage.getItem(STARTED_KEY)); } catch (_) { /* not a note */ }
+            var good = !!note && typeof note.mark === 'string' && note.mark !== ''
+                && typeof note.at === 'number' && Math.abs(now - note.at) <= RETURN_WITHIN_MS;
+            var answered = good && note.mark === mark;
+            if (answered || !good) storage.removeItem(STARTED_KEY);
+            return answered;
         } catch (_) {
-            return false;
+            return false;   // storage off
         }
-        if (!raw) return false;
-        var note = null;
-        try { note = JSON.parse(raw); } catch (_) { return false; }
-        if (!note || typeof note !== 'object' || typeof note.at !== 'number') return false;
-        return Math.abs(now - note.at) <= RETURN_WITHIN_MS;
     }
 
-    // What becomes of the result an address carries. Only an address that
-    // could be the answer uses the note up: one with a session of no mail
-    // link, or one with a failure.
+    // What becomes of the result an address carries. The answer is an
+    // address with the note's value and a session of no mail link, or with
+    // that value and a failure, which ends the sign-in too.
     function settle(found, storage, now) {
         var couldAnswer = found.failed || (found.session && !found.ofMailLink);
-        var asked = couldAnswer && takeStarted(storage, now);
+        var asked = couldAnswer && takeStarted(storage, now, found.mark);
         var take = found.session && asked;
         var message = found.message;
         if (take) message = SIGN_IN_NOT_FINISHED;
@@ -113,14 +139,16 @@
     }
 
     // An address without a sign-in's result: no fragment, and the query
-    // without the names a result goes by. The rest of the query stays.
+    // without the names a result goes by and the value it brought back. The
+    // rest of the query stays.
     function without(pathname, search) {
-        var query = new window.URLSearchParams(String(search || '').replace(/^\?/, ''));
+        var query = new window.URLSearchParams(String(search || ''));
         var carried = false;
         RESULT_NAMES.forEach(function (name) {
             if (query.has(name)) carried = true;
             query.delete(name);
         });
+        query.delete(MARK);
         // The tag belongs to the result it came with.
         if (carried) query.delete('type');
         var rest = query.toString();
@@ -136,8 +164,9 @@
         }
     } catch (_) { /* an address that cannot be read says nothing, and nothing is taken from it */ }
 
-    // Take the result off this page's address: at once when the sign-in
-    // library is not given it, and once it has read it when it is.
+    // Take the result off this page's address, in place, so that no entry of
+    // the browser's history keeps it. Not here and now: the sign-in library
+    // reads the address as its client is made (supabaseInit.js).
     function clearAddress() {
         try {
             window.history.replaceState(window.history.state, '', without(window.location.pathname, window.location.search));

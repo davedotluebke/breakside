@@ -35,14 +35,28 @@ const MIN_PASSWORD_LENGTH = 8;
 
 const noOpLock = async (name, acquireTimeout, fn) => fn();
 
-// The sign-in library reads a session from this page's address only when
-// this browser asked for one: signInReturn.js, in the page's head, has
-// settled that as the page was opened. A page that does not load that file
-// takes nothing from its address. auth/auth.js does the same for the app.
-const SESSION_FROM_ADDRESS = !!(window.BREAKSIDE_SIGNIN_RETURN
-    && window.BREAKSIDE_SIGNIN_RETURN.fromAddress
-    && window.BREAKSIDE_SIGNIN_RETURN.fromAddress.take === true);
+/**
+ * Make the client, and then leave nothing of a sign-in on this page's address.
+ *
+ * The sign-in library reads a session from the address only when this browser
+ * asked for one: signInReturn.js, in the page's head, has settled that as the
+ * page was opened. A page that does not load that file takes nothing from its
+ * address. main.js and auth/auth.js do the same for the app.
+ *
+ * The library reads the address while its client is being made, so what a
+ * sign-in left there comes off right after. What the library does next is ask
+ * the sign-in service about the session, which can take long and can fail.
+ * With no library at all, the address is cleaned just the same.
+ */
+function makeSupabaseClient() {
+    const signInReturn = window.BREAKSIDE_SIGNIN_RETURN;
+    try {
+        return window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+            auth: { lock: noOpLock, detectSessionInUrl: signInReturn?.fromAddress.take === true }
+        });
+    } finally {
+        if (signInReturn?.fromAddress.answered) signInReturn.clearAddress();
+    }
+}
 
-const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-    auth: { lock: noOpLock, detectSessionInUrl: SESSION_FROM_ADDRESS }
-});
+const supabaseClient = makeSupabaseClient();

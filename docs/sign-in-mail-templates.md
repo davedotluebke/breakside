@@ -28,7 +28,7 @@ The token works once and runs out after the project's **Email OTP expiration** (
 
    The page can be tried before any template is changed. The link in a mail from Supabase's own template carries the same token, as `token=` in its address. Ask for a reset, copy that link's address without opening it, and open `https://<your site>/#token_hash=<the value of token=>&type=recovery` instead.
 2. **Site URL** (Authentication → URL Configuration) is your site's own `https://` address. A page on the same scheme and host as the Site URL is always accepted as `{{ .RedirectTo }}`.
-3. **Redirect URLs** (same screen) lists every other copy of the site a mail may be asked from, with its paths, for example `https://staging.example.org/**` and `http://localhost:3000/**`. A page that is not accepted is replaced by the Site URL, and the link then leads to the production site whatever copy asked for it.
+3. **Redirect URLs** (same screen) lists every other copy of the site a mail may be asked from, with its paths, for example `https://staging.example.org/**` and `http://localhost:3000/**`. A page that is not accepted is replaced by the Site URL, and the link then leads to the production site whatever copy asked for it. Keep the `/**` at the end: the site also signs people in with Google by an address that has a query of its own (`/?signin=…`), and an entry without it does not cover that.
 4. **Link tracking is off** at your mail provider. Click tracking rewrites the link to go through the provider, which is exactly what these templates are meant to avoid, and may drop the fragment.
 5. Keep a copy of what is in each template now, so that you can put it back.
 

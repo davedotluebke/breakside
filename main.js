@@ -515,9 +515,9 @@ async function initializeApp() {
 
     // What a sign-in left in this page's address, and whether a session it
     // carries is taken: only as the answer to a sign-in this browser started,
-    // which the Google button noted before the visitor left
-    // (utils/signInReturn.js). Settled once, here, before the sign-in library
-    // has a client; the note is used up by it.
+    // which the Google button noted before the visitor left, and whose value
+    // the answer brings back (utils/signInReturn.js). Settled once, here,
+    // before the sign-in library has a client; the note is used up by it.
     let noteStorage = null;
     try { noteStorage = window.localStorage; } catch (_) { /* storage off: no note, nothing taken */ }
     const fromAddress = settleSignInReturn(
@@ -533,15 +533,20 @@ async function initializeApp() {
     // Initialize auth module
     if (window.breakside?.auth?.initializeAuth) {
         try {
-            // Wait for auth to initialize (async function)
-            await window.breakside.auth.initializeAuth({ sessionFromAddress: fromAddress.take });
+            const authStarting = window.breakside.auth.initializeAuth({ sessionFromAddress: fromAddress.take });
 
-            // The sign-in library has read the address by now, where it was
-            // given it. What a sign-in left there comes off it, a session
-            // that was not taken above all; the rest of the query stays.
+            // The sign-in library has its client by now, and has read the
+            // address, where it was given it (auth/auth.js). So what a
+            // sign-in left there comes off it at once, taken or not, and not
+            // after the wait: the library is asking the sign-in service about
+            // the session, which can take long and can fail. The rest of the
+            // query stays.
             if (fromAddress.answered) {
                 history.replaceState(history.state, '', addressWithoutSignInResult(window.location.pathname, window.location.search));
             }
+
+            // Wait for auth to initialize (async function)
+            await authStarting;
             
             // Listen for auth state changes
             window.breakside.auth.onAuthStateChange(handleAuthStateChange);

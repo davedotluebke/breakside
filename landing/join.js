@@ -475,16 +475,13 @@ googleSignInBtn?.addEventListener('click', async () => {
         }
         // And one that they are away signing in at all: the session Google
         // sends them back with is in the address, and the fresh load takes
-        // it only because of this (signInReturn.js).
-        if (window.BREAKSIDE_SIGNIN_RETURN) {
-            window.BREAKSIDE_SIGNIN_RETURN.noteStarted(localStorage, Date.now());
-        }
+        // it only because of this, and of its value in the address
+        // (signInReturn.js).
+        const redirectTo = window.BREAKSIDE_SIGNIN_RETURN.noteStarted(window.location.href, localStorage, Date.now());
 
         const { error } = await supabaseClient.auth.signInWithOAuth({
             provider: 'google',
-            options: {
-                redirectTo: window.location.href,
-            }
+            options: { redirectTo },
         });
         
         if (error) throw error;
@@ -549,12 +546,9 @@ async function initialize() {
     inviteCode = getInviteCodeFromURL();
 
     // What a sign-in left in this page's address was read, and settled, as
-    // the page was opened (signInReturn.js, in the head). A failure, or a
-    // session this browser did not ask for, is not for the sign-in library:
-    // off the address with it now. The invite code stays.
-    const signInReturn = window.BREAKSIDE_SIGNIN_RETURN || null;
-    const fromAddress = signInReturn ? signInReturn.fromAddress : null;
-    if (fromAddress && fromAddress.answered && !fromAddress.take) signInReturn.clearAddress();
+    // the page was opened (signInReturn.js, in the head), and is off the
+    // address by now (supabaseInit.js).
+    const fromAddress = window.BREAKSIDE_SIGNIN_RETURN?.fromAddress;
 
     // This page joins a team only when its visitor asks: by pressing Join
     // Team, or by signing in or creating an account here, which the forms
@@ -562,9 +556,11 @@ async function initialize() {
     // back as a fresh load, so the page left itself a note before the
     // visitor went (landing/inviteCode.js). The note is taken here, on every
     // load and whatever it says: it counts only for the invite this address
-    // names, only for a few minutes, and only once.
-    const backFromGoogle = !!window.BREAKSIDE_INVITE_CODE
+    // names, only for a few minutes, only once, and only when this load
+    // brought Google's answer with it.
+    const noted = !!window.BREAKSIDE_INVITE_CODE
         && window.BREAKSIDE_INVITE_CODE.takeReturn(localStorage, inviteCode, Date.now());
+    const backFromGoogle = noted && fromAddress?.take === true;
 
     if (!inviteCode) {
         showError('No Invite Code', 'Please use the invite link shared with you.');
@@ -578,9 +574,6 @@ async function initialize() {
         
         // Check if user is already logged in (session already hydrated by now).
         const { data: { session } } = await supabaseClient.auth.getSession();
-        // The sign-in library has read the address by now, where it was
-        // given it; what it leaves behind goes too.
-        if (fromAddress && fromAddress.take) signInReturn.clearAddress();
         if (session?.user) {
             updateUIForUser(session.user);
 
@@ -595,7 +588,7 @@ async function initialize() {
             prepareSignInCheck();
             // With the reason, when a sign-in came back to this page and
             // signed nobody in: in the site's own words (signInReturn.js).
-            if (fromAddress && fromAddress.message) showAuthMessage(fromAddress.message);
+            if (fromAddress?.message) showAuthMessage(fromAddress.message);
         }
 
         // Listen for auth changes, to show who is signed in, and for nothing

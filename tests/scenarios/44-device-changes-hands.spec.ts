@@ -163,12 +163,12 @@ async function stubApi(page: Page, { reachable = true } = {}): Promise<ApiCall[]
 
 const PASSWORD = 'correct horse battery';
 
-async function setUp(page: Page, { reachable = true } = {}) {
+async function setUp(page: Page, { reachable = true, google }: { reachable?: boolean, google?: string } = {}) {
   await keepToThisMachine(page);
   // Without an override a localhost page talks to port 8000; nothing from a
   // test should reach whatever may be listening there.
   await page.route('http://localhost:8000/**', route => route.abort());
-  const auth = await stubAuthService(page, { accept: [PASSWORD] });
+  const auth = await stubAuthService(page, { accept: [PASSWORD], google });
   const api = await stubApi(page, { reachable });
   return { auth, api };
 }
@@ -356,6 +356,28 @@ test.describe('The app, opened by another account than the one whose copy the de
     expect(await stored(page, await sessionStorageKey(page))).toBeNull();
     // Nothing at all went to the API under the session that was turned away.
     expect(api.filter(c => c.bearer === tokenOf(TARA))).toEqual([]);
+  });
+
+  test('back from Google, is asked the same; and after Cancel is not told that the sign-in failed', async ({ page }) => {
+    // It did not fail: the visitor chose to sign out again, and knows why.
+    await setUp(page, { google: TARA });
+    const dialogs = captureDialogs(page, { ok: false });
+    await aUsedDevice(page, { owner: idOf(SAM), unsent: true });
+    await openLandingPage(page);
+    await page.click('#loginBtn');
+    await page.click('#googleSignInBtn');
+
+    await expect(page.locator('#authScreen')).toBeVisible({ timeout: 10_000 });
+    expect(dialogs).toHaveLength(1);
+    expect(dialogs[0]).toContain(`If you continue as ${TARA}, it is erased from this device.`);
+    await aMoment(page);
+    await expect(page.locator('#authError')).toBeHidden();
+    await expect(page.locator('#authError')).toHaveText('');
+    expect(await stored(page, await sessionStorageKey(page))).toBeNull();
+    const now = await device(page);
+    expect(now.teams).toBe(TEAMS);
+    expect(now.queue).toBe(QUEUE);
+    expect(now.owner).toBe(idOf(SAM));
   });
 
   test('a device left as nobody\'s is cleared for whoever signs in next', async ({ page }) => {

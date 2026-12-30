@@ -290,7 +290,10 @@ docs/sign-in-mail-templates.md.
       templates are no longer taken (ARCHITECTURE.md § Coming back from a
       sign-in). To try with a real Google account, on staging first: the
       landing page's button, an invite's, the app's own sign-in screen, and
-      each from an app installed on an iPhone's home screen.
+      each from an app installed on an iPhone's home screen. The address
+      Google's answer comes back to has a query (`/?signin=…`), which the
+      Supabase project's Redirect URLs have to accept for every copy of the
+      site but the main one.
 - [ ] Still to try with a real mail: confirming a new account (asked for
       from the landing page, from the app, and from an invite's join page),
       and a link opened from a phone's mail app, which shows it in a browser

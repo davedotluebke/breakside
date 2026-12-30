@@ -746,16 +746,12 @@ googleSignInBtn?.addEventListener('click', async () => {
     try {
         // Google takes the visitor away and brings them back to the app
         // with a session in the address. The app takes it only because of
-        // this note (signInReturn.js).
-        if (window.BREAKSIDE_SIGNIN_RETURN) {
-            window.BREAKSIDE_SIGNIN_RETURN.noteStarted(localStorage, Date.now());
-        }
+        // this note, and of its value in the address (signInReturn.js).
+        const redirectTo = window.BREAKSIDE_SIGNIN_RETURN.noteStarted(`${window.location.origin}/`, localStorage, Date.now());
 
         const { error } = await supabaseClient.auth.signInWithOAuth({
             provider: 'google',
-            options: {
-                redirectTo: window.location.origin + '/',
-            }
+            options: { redirectTo },
         });
         
         if (error) throw error;
@@ -852,14 +848,9 @@ async function initializeAuth() {
     if (leavingForMailLink) return;
 
     try {
-        // Get current session. The sign-in library has read the address by
-        // now, where it was given it (supabaseInit.js).
+        // Get current session. One that came in the address is in place by
+        // the time this answers, where the library was given it.
         const { data: { session } } = await supabaseClient.auth.getSession();
-
-        // Off the address, and out of history, whatever became of it.
-        if (fromAddress && fromAddress.answered) {
-            history.replaceState(null, '', window.location.pathname);
-        }
 
         if (session?.user) {
             updateUIForUser(session.user);

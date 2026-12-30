@@ -10,9 +10,11 @@
  *   - A session is taken from an address only as the answer to a sign-in
  *     this browser started. That the sign-in service stands behind a session
  *     says whose it is, not that the person here meant to be signed in as
- *     them. Any other session changes nothing for a visitor who is signed
- *     in, and signs in nobody who is not. A form for a new password that
- *     does not ask for the current one never opens for an address.
+ *     them. So the button that leaves for Google makes up a value, and the
+ *     answer has to bring it back. Any other session changes nothing for a
+ *     visitor who is signed in, and signs in nobody who is not. A form for a
+ *     new password that does not ask for the current one never opens for an
+ *     address.
  *   - A failure is told in a sentence of the site's own. The words the
  *     address carries are never shown.
  *
@@ -26,7 +28,7 @@
 import { test, expect, Page } from '@playwright/test';
 import { BACKEND_URL } from '../helpers/constants';
 import { AuthServiceOptions, SECOND_ACCOUNT, keepToThisMachine, sessionFor, stubAuthService } from '../helpers/authService';
-import { openAppSignInScreen, openLandingPage, sessionStorageKey, signedInAlready } from '../helpers/authPages';
+import { openAppSignInScreen, openLandingPage, sessionStorageKey, signInInThisTab, signedInAlready } from '../helpers/authPages';
 
 const API = `api=${encodeURIComponent(BACKEND_URL)}`;
 
@@ -70,11 +72,11 @@ async function signedInAs(page: Page): Promise<string | null> {
     await sessionStorageKey(page));
 }
 
-/** Nothing of a sign-in is left on the address. */
+/** Nothing of a sign-in is left on the address, nor the value an answer brings back. */
 function expectACleanAddress(page: Page) {
   const here = new URL(page.url());
   expect(here.hash).toBe('');
-  expect([...here.searchParams.keys()].filter(name => /token|error|expires/.test(name))).toEqual([]);
+  expect([...here.searchParams.keys()].filter(name => /token|error|expires|signin/.test(name))).toEqual([]);
 }
 
 /**
@@ -277,6 +279,58 @@ test.describe('A sign-in with Google that was started here', () => {
     await openAppSignInScreen(page);
     await page.click('#googleSignInBtn');
     await backInTheAppAsSam(page);
+  });
+
+  test('comes off the address before the sign-in service has said whose session it is', async ({ page }) => {
+    // That answer can take long on a bad connection, and may never come.
+    await setUp(page, { ...KNOWN, google: SAM });
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => { answer = resolve; });
+    await page.route(/\/auth\/v1\/user$/, async (route) => { await answered; await route.fallback(); });
+    await openLandingPage(page);
+    await page.click('#loginBtn');
+    const asked = page.waitForRequest(/\/auth\/v1\/user$/);
+    await page.click('#googleSignInBtn');
+    await asked;
+    const address = new URL(await page.evaluate(() => window.location.href));
+    expect(address.pathname + address.search + address.hash).toBe('/');
+
+    answer();
+    await backInTheAppAsSam(page);
+  });
+
+  test('and given up there: another account\'s session in an address is still not taken', async ({ page }) => {
+    await setUp(page);
+    await openLandingPage(page);
+    await page.click('#loginBtn');
+    await page.click('#googleSignInBtn');
+    await page.waitForURL(/\/auth\/v1\/authorize/);
+    await page.goBack();
+    // The sign-in is still open, for the answer that names its value and for no other.
+    expect(await note(page)).not.toBeNull();
+    for (const value of ['', '&signin=', '&signin=0123456789abcdef0123456789abcdef']) {
+      await page.goto(`/?${API}${value}#${THEIRS}`);
+      await expect(page.locator('#authError')).toHaveText(NOT_ASKED_HERE, { timeout: 10_000 });
+      expect(await signedInAs(page)).toBeNull();
+      expectACleanAddress(page);
+      expect(await note(page)).not.toBeNull();
+    }
+  });
+
+  test('and given up for a password: the account stays the one that signed in', async ({ page }) => {
+    await setUp(page, { ...KNOWN, accept: ['correct horse battery'] });
+    await openLandingPage(page);
+    await page.click('#loginBtn');
+    await page.click('#googleSignInBtn');
+    await page.waitForURL(/\/auth\/v1\/authorize/);
+    await signInInThisTab(page, SAM, 'correct horse battery');
+
+    await page.goto(`/?${API}#${THEIRS}`);
+    await expect(page.locator('#selectTeamScreen')).toBeVisible({ timeout: 10_000 });
+    await aMoment(page);
+    expect(await signedInAs(page)).toBe(SAM);
+    expect(await page.evaluate(() => (window as any).breakside.auth.getCurrentUser()?.email)).toBe(SAM);
+    expectACleanAddress(page);
   });
 
   test('that the visitor did not go through with is told so, and ends there', async ({ page }) => {
