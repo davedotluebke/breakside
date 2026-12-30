@@ -43,6 +43,7 @@ import json
 import logging
 import secrets
 import threading
+from contextlib import nullcontext
 from typing import Any, Dict, List, Optional
 
 from starlette.concurrency import run_in_threadpool
@@ -429,6 +430,8 @@ def _scrub_json_file(path, user_id: str, tombstone: str, dry_run: bool) -> int:
     the user). Raw read/modify/write rather than the storage modules' save()
     helpers deliberately: this must not bump ``updatedAt``, re-run defaults, or
     re-index somebody else's record just to redact one audit field.
+    Called under the lock of the records in question, where they have one:
+    a file deleted between the read and the write would be there again.
     """
     try:
         with open(path, "r") as handle:
@@ -472,12 +475,12 @@ def _scrub_user_references(
     doomed = set(skip_team_ids)
     changed = 0
     dirs = [
-        getattr(player_storage, "PLAYERS_DIR", None),
-        getattr(share_storage, "SHARES_DIR", None),
-        getattr(invite_storage, "INVITES_DIR", None),
-        _memberships_dir(),
+        (getattr(player_storage, "PLAYERS_DIR", None), nullcontext),
+        (getattr(share_storage, "SHARES_DIR", None), share_storage.records_lock),
+        (getattr(invite_storage, "INVITES_DIR", None), nullcontext),
+        (_memberships_dir(), nullcontext),
     ]
-    for directory in dirs:
+    for directory, lock in dirs:
         if not directory or not directory.exists():
             continue
         for path in directory.glob("*.json"):
@@ -485,7 +488,8 @@ def _scrub_user_references(
                 continue
             if doomed and _entity_team_id(path) in doomed:
                 continue
-            changed += _scrub_json_file(path, user_id, tombstone, dry_run)
+            with lock():
+                changed += _scrub_json_file(path, user_id, tombstone, dry_run)
     return changed
 
 
