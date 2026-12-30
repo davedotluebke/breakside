@@ -232,18 +232,28 @@ NARRATION_MAX_PROMPT_BYTES = _int_setting("NARRATION_MAX_PROMPT_BYTES", 32768, m
 # is not on the roster as written is compared with every name, every word of
 # a name and every nickname on it, to find the one player it most likely is.
 # How many names a reply holds and how long they are is the model's doing,
-# not the coach's, so that comparing is measured and bounded per request.
-# The measure is what a comparison costs, characters times characters (each
-# side counted as eight at least), summed; one such unit took 0.03 to 0.05
-# microseconds on the laptop it was measured on. A recording with a few
-# misheard names on a roster of sixteen comes to between 30,000 and 40,000;
-# twenty two-word names that were all misheard, on the largest roster a
-# request may carry, to between 2,000,000 and 2,500,000. A reply that asks
-# for more than this is answered as a failed model call, and nothing is
-# applied; by then the search has run for about a tenth of a second on that
-# laptop.
+# not the coach's, so that comparing is bounded per request, two ways. A
+# reply that asks for more than either is answered as a failed model call,
+# and nothing is applied.
+#
+# The first is a count of what is compared with what: characters times
+# characters (each side counted as eight at least), summed. A recording with
+# a few misheard names on a roster of sixteen comes to between 30,000 and
+# 40,000; twenty two-word names that were all misheard, on the largest roster
+# a request may carry, to between 2,000,000 and 2,500,000.
 NARRATION_MAX_NAME_SEARCH_WORK = _int_setting(
     "NARRATION_MAX_NAME_SEARCH_WORK", 3_000_000, minimum=1)
+# The second is processor time, in milliseconds, because the count does not
+# say how long the comparing takes: a unit of it costs about ten times as
+# much for names that repeat a letter or two as for ordinary ones. The
+# heaviest honest request that fits the count (twenty-eight such misheard
+# names) takes about 150 milliseconds on the laptop it was measured on, so
+# this is ten times that: room for a machine several times slower.
+NARRATION_MAX_NAME_SEARCH_MS = _int_setting("NARRATION_MAX_NAME_SEARCH_MS", 1500, minimum=1)
+# How many replies are worked out at once, for all users together. Each one
+# holds a worker thread, and the rest of the API saves its files in the same
+# pool of them; one that has to wait for its turn holds none.
+NARRATION_DERIVATIONS_AT_ONCE = _int_setting("NARRATION_DERIVATIONS_AT_ONCE", 2, minimum=1)
 
 # -----------------------------------------------------------------------------
 # How many narration requests reach a provider

@@ -13,8 +13,9 @@ environment override:
     count), each with its own bound, and ``check_prompt`` for the prompt
     they add up to;
   - the WORK one reply of the model can cause: the search for the roster
-    player a misheard name most likely is has a bound per request
-    (``within_name_search``);
+    player a misheard name most likely is has two bounds per request, one on
+    what is compared and one on the time it takes (``within_name_search``),
+    and only a few replies are worked out at once (``work_out``);
   - the NUMBER of requests that reach a provider: a ``Budget`` counts them
     per user and minute, per user and day, and for all users together per
     day, and a route asks it (``spend``) before it sends anything;
@@ -30,6 +31,7 @@ other rate limit of the API.
 """
 from __future__ import annotations
 
+import asyncio
 import functools
 import logging
 import math
@@ -38,8 +40,10 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Annotated, Dict, List, Literal, NamedTuple, Optional, Set
+from weakref import WeakKeyDictionary
 
 from fastapi import HTTPException
+from fastapi.concurrency import run_in_threadpool
 from pydantic import Field, StringConstraints
 
 logger = logging.getLogger(__name__)
@@ -125,26 +129,41 @@ def check_prompt(prompt: str) -> None:
 # written is compared with every name on the roster, to find the one player
 # it most likely is (narration_common._closest_roster_name). A reply can
 # hold far more names than a coach says in one breath, and longer ones. So
-# the comparing is measured per request, and a reply that asks for more than
-# NARRATION_MAX_NAME_SEARCH_WORK is not worked out: the route answers as it
-# does for a failed model call.
+# the comparing has two bounds per request, and a reply that asks for more
+# than either is not worked out: the route answers as it does for a failed
+# model call.
 #
-# The measure follows the cost. Comparing two strings takes time in
-# proportion to the product of their lengths, with a floor for short ones,
-# so a comparison counts as its two lengths multiplied, each taken as eight
-# at least. Measured on a laptop, one such unit is 0.03 to 0.05
-# microseconds, for names of any length and any letters.
+#   NARRATION_MAX_NAME_SEARCH_WORK bounds what is compared, and is looked at
+#   before it is: a comparison counts as its two lengths multiplied, each
+#   taken as eight at least. The same reply is stopped at the same place
+#   every time, on any machine.
+#
+#   NARRATION_MAX_NAME_SEARCH_MS bounds the time. The count above does not:
+#   what difflib takes for a pair follows the product of the lengths only
+#   when the letters vary. For names that repeat a letter or two it grows
+#   faster than that, and a unit costs about ten times what it does for
+#   ordinary names (measured on a laptop: 0.4 to 0.5 microseconds against
+#   0.05). What is measured is the processor time of the thread the reply is
+#   worked out in, so a request is not charged for what other requests do.
 
 class NameSearchTooLarge(RuntimeError):
     """A reply asked for more closest-name searching than one request may do."""
 
 
+def _thread_ms() -> float:
+    """Processor time this thread has used, in milliseconds. Its own name so
+    a test can set the time."""
+    return time.thread_time() * 1000
+
+
 class NameSearch:
     """The closest-name searching done so far for one request, in the units
-    described above."""
+    described above, and when it began. The time is the thread's own, so a
+    search is measured in the thread that does it."""
 
     def __init__(self):
         self.work = 0
+        self.started_ms = _thread_ms()
 
 
 _name_search: ContextVar[Optional[NameSearch]] = ContextVar("narration_name_search", default=None)
@@ -153,7 +172,7 @@ _name_search: ContextVar[Optional[NameSearch]] = ContextVar("narration_name_sear
 @contextmanager
 def name_search():
     """Measure the closest-name searching done inside this block together,
-    from nothing, and stop it at the bound."""
+    from nothing, and stop it at either bound."""
     search = NameSearch()
     token = _name_search.set(search)
     try:
@@ -183,7 +202,8 @@ def count_name_search(heard_forms, candidates) -> None:
     names ready, which costs about one short comparison whatever they are.
 
     Raises:
-        NameSearchTooLarge: the request is past NARRATION_MAX_NAME_SEARCH_WORK
+        NameSearchTooLarge: the request is past NARRATION_MAX_NAME_SEARCH_WORK,
+            or past NARRATION_MAX_NAME_SEARCH_MS already
     """
     search = _name_search.get()
     if search is None:
@@ -192,8 +212,50 @@ def count_name_search(heard_forms, candidates) -> None:
                          * sum(max(len(name), 8) for name in candidates))
     if search.work > config.NARRATION_MAX_NAME_SEARCH_WORK:
         raise NameSearchTooLarge(
-            f"more closest-name searching than one reply may ask for "
-            f"({config.NARRATION_MAX_NAME_SEARCH_WORK})")
+            f"NARRATION_MAX_NAME_SEARCH_WORK, {config.NARRATION_MAX_NAME_SEARCH_WORK} units")
+    check_name_search_time()
+
+
+def check_name_search_time() -> None:
+    """Stop the search when it has used up its time. ``count_name_search``
+    looks once for each player, and the search again before each form of the
+    heard name: one entry of a reply can be many long words, and all of them
+    against one player can take longer than the whole allowance.
+
+    Raises:
+        NameSearchTooLarge: the request is past NARRATION_MAX_NAME_SEARCH_MS
+    """
+    search = _name_search.get()
+    if search is None:
+        return
+    if _thread_ms() - search.started_ms > config.NARRATION_MAX_NAME_SEARCH_MS:
+        raise NameSearchTooLarge(
+            f"NARRATION_MAX_NAME_SEARCH_MS, {config.NARRATION_MAX_NAME_SEARCH_MS} ms")
+
+
+# The derivations under way, for each event loop (the server has one; the
+# test suite starts many, and a semaphore belongs to the loop it first waits
+# in).
+_derivations: "WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = WeakKeyDictionary()
+
+
+async def work_out(derive, *args):
+    """Run a route's derivation in a worker thread, at most
+    NARRATION_DERIVATIONS_AT_ONCE of them at a time.
+
+    In a thread, because how long it takes follows the model's reply, and the
+    event loop serves every other request meanwhile. A few at a time, because
+    the pool those threads come from is the one the rest of the API saves its
+    files in. The wait is on the event loop and holds no thread; a derivation
+    is over soon (the bounds above), so whoever waits is served, in the order
+    they came, and is not refused.
+    """
+    loop = asyncio.get_running_loop()
+    turns = _derivations.get(loop)
+    if turns is None:
+        turns = _derivations[loop] = asyncio.Semaphore(config.NARRATION_DERIVATIONS_AT_ONCE)
+    async with turns:
+        return await run_in_threadpool(derive, *args)
 
 
 # =============================================================================

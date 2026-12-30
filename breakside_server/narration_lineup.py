@@ -44,7 +44,6 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
@@ -216,13 +215,14 @@ async def extract_lineup(
         return LineupResponse(players=[], unmatched=[], note="", error=MODEL_FAILED)
 
     try:
-        # In a worker thread: how long this takes follows the model's reply,
-        # and the event loop serves every other request meanwhile.
-        d = await run_in_threadpool(_derive_players, result, req)
-    except limits.NameSearchTooLarge:
+        # In a worker thread, and in turn: how long this takes follows the
+        # model's reply, and the event loop serves other requests meanwhile.
+        d = await limits.work_out(_derive_players, result, req)
+    except limits.NameSearchTooLarge as bound:
         # A reply that names far more people than a coach says in one
         # recording: not worked out, and answered as a failed model call.
-        logger.warning("Lineup: the reply asks for more name searching than one request may do")
+        logger.warning("Lineup: the reply asks for more name searching than one request may do (%s)",
+                       bound)
         return LineupResponse(players=[], unmatched=[], note="", error=MODEL_FAILED)
     # Counts only — no names, no transcript: enough to tell, from the log,
     # whether a "that didn't work" was the recognizer, the model or a guard.

@@ -425,11 +425,14 @@ def _closest_roster_name(heard: str, roster) -> Optional[str]:
             if n:
                 cands.add(n)
                 cands.update(n.split())
-        # Measured per request and refused past the request's bound
-        # (narration_limits.py): how much of this a reply asks for is the
-        # model's doing, not the coach's.
+        # Measured per request and stopped past either of the request's
+        # bounds (narration_limits.py): how much of this a reply asks for is
+        # the model's doing, not the coach's.
         limits.count_name_search(forms, cands)
-        best = max((_name_similarity(f, c) for f in forms for c in cands), default=0.0)
+        best = 0.0
+        for f in forms:
+            limits.check_name_search_time()
+            best = max(best, max((_name_similarity(f, c) for c in cands), default=0.0))
         scored.append((best, p.name))
     scored.sort(key=lambda t: t[0], reverse=True)
     if not scored:

@@ -1,19 +1,23 @@
 """
-Tests for the bound on the closest-name search (narration_limits.py; the
-bound is the setting NARRATION_MAX_NAME_SEARCH_WORK in config.py).
+Tests for the bounds on the closest-name search (narration_limits.py; the
+numbers are settings in config.py).
 
 A name in the model's reply that is not on the roster as written is compared
 with every name on the roster. How many names a reply holds, and how long
 they are, is the model's doing, so that work is measured per request and
-stopped at a bound. Pinned here:
+stopped at a bound: NARRATION_MAX_NAME_SEARCH_WORK on what is compared, and
+NARRATION_MAX_NAME_SEARCH_MS on the processor time it takes. Pinned here:
 
-  - the measure: a comparison counts as its two lengths multiplied, each
+  - the count: a comparison counts as its two lengths multiplied, each
     taken as eight at least, and getting a player's names ready counts too;
+  - the time: it runs from the start of the request's search, and is looked
+    at often enough that one long entry of a reply cannot overrun it;
   - that the search really is measured, one request at a time;
-  - what a route answers when a reply asks for more than the bound: what it
+  - what a route answers when a reply asks for more than a bound: what it
     answers for a failed model call, with nothing applied;
-  - that honest requests, the heaviest included, are inside the default;
-  - that the derivation does not run on the event loop;
+  - that honest requests, the heaviest included, are inside the defaults;
+  - that the derivation does not run on the event loop, and that only a few
+    run at once (NARRATION_DERIVATIONS_AT_ONCE);
   - the other thing a long reply can repeat: looking a word up in the
     reply's worksheet prepares the transcript once, however many phrases
     the reply lists.
@@ -22,14 +26,18 @@ No test here reaches a provider: the model calls are replaced by functions.
 
 Run with: cd breakside_server && python -m pytest test_narration_name_search.py -v
 """
+import asyncio
 import os
 import random
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import anyio.to_thread
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -48,6 +56,7 @@ from narration_limits import NameSearchTooLarge, count_name_search, name_search
 from conftest import NARRATION_COACH, act_as
 
 DEFAULT = 3_000_000
+DEFAULT_MS = 1500
 
 
 def players(*names):
@@ -113,6 +122,63 @@ class TestTheMeasure:
                 count_name_search({"abc"}, {"de"})
             count_name_search({"abc"}, {"de"})
         assert (outer.work, inner.work) == (256, 256)
+
+
+class TestTheTime:
+    """The other bound: processor time, counted from the start of the block.
+    The clock here is the test's own."""
+
+    @pytest.fixture()
+    def clock(self, monkeypatch):
+        clock = SimpleNamespace(ms=5000.0)       # a thread that has worked before
+        monkeypatch.setattr(narration_limits, "_thread_ms", lambda: clock.ms)
+        monkeypatch.setattr(config, "NARRATION_MAX_NAME_SEARCH_MS", 100)
+        return clock
+
+    def test_past_the_allowance_it_stops(self, clock):
+        with name_search():
+            count_name_search({"abc"}, {"de"})
+            clock.ms += 100
+            count_name_search({"abc"}, {"de"})
+            clock.ms += 1
+            with pytest.raises(NameSearchTooLarge, match="NARRATION_MAX_NAME_SEARCH_MS"):
+                count_name_search({"abc"}, {"de"})
+
+    def test_each_block_has_its_own_allowance(self, clock):
+        for _ in range(5):
+            with name_search():
+                clock.ms += 90
+                count_name_search({"abc"}, {"de"})
+
+    def test_outside_a_block_nothing_is_stopped(self, clock):
+        clock.ms += 10 ** 6
+        count_name_search({"abc"}, {"de"})
+        narration_limits.check_name_search_time()
+
+    def test_one_long_entry_is_stopped_between_its_words(self, clock, monkeypatch):
+        """An entry of a reply can be many words, each of them compared with
+        a player's every name. The time is looked at before each word, not
+        only before each player."""
+        compared = []
+
+        def slow(heard, candidate):
+            compared.append(heard)
+            clock.ms += 10
+            return 0.0
+        monkeypatch.setattr(narration_common, "_name_similarity", slow)
+        entry = " ".join(f"wo{a}{b}" for a in "abcdefgh" for b in "abcdefgh")
+        with name_search():
+            with pytest.raises(NameSearchTooLarge):
+                _closest_roster_name(entry, players("Dana"))
+        # Ten comparisons are the allowance; the eleventh had begun.
+        assert len(compared) == 11
+
+    def test_the_two_bounds_say_which_they_are(self, clock, monkeypatch):
+        """The text goes to the log, where it names the setting to raise."""
+        monkeypatch.setattr(config, "NARRATION_MAX_NAME_SEARCH_WORK", 100)
+        with name_search():
+            with pytest.raises(NameSearchTooLarge, match="NARRATION_MAX_NAME_SEARCH_WORK, 100 units"):
+                count_name_search({"abc"}, {"de"})
 
 
 class TestTheSearchIsMeasured:
@@ -307,6 +373,17 @@ def strangers(count, length=8, alphabet="qx", seed=5):
     return sorted(words)
 
 
+def slow_request(count):
+    """(roster, names in the reply) whose comparing takes about ten times as
+    long as its size says: names as long as a name may be that repeat two
+    letters, against heard names that repeat one of them. Every pair is
+    nearly a match everywhere, which is the most work there is for difflib."""
+    half = config.NARRATION_MAX_NAME_CHARS // 2
+    roster = [{"name": "ab" * half, "nickname": "ba" * half, "number": str(i), "gender": "FMP"}
+              for i in range(count)]
+    return roster, ["a" * (2 * half)] * 40
+
+
 def lineup_request(data, roster, transcript="the line"):
     return {"game_id": data["game_id"], "transcript": transcript, "roster": roster,
             "expected_count": 7, "previous_lineup": [], "current_selection": [roster[0]["name"]]}
@@ -378,6 +455,21 @@ def searches(monkeypatch):
     return made
 
 
+@pytest.fixture()
+def derivation_ms(monkeypatch):
+    """The processor time each derivation of a route took, in order."""
+    took = []
+    for spec in ROUTES.values():
+        def timed(result, req, derive=getattr(spec.module, spec.derive)):
+            started = time.thread_time()
+            try:
+                return derive(result, req)
+            finally:
+                took.append((time.thread_time() - started) * 1000)
+        monkeypatch.setattr(spec.module, spec.derive, timed)
+    return took
+
+
 class TestTheRoutes:
     @pytest.mark.parametrize("route", ROUTES)
     def test_a_reply_that_asks_for_too_much_is_answered_as_a_failed_call(
@@ -438,23 +530,25 @@ class TestTheRoutes:
 
     def test_the_heaviest_honest_request_fits_the_default(self, client, narration_data, answer,
                                                           searches):
-        """Twenty people called by both names on the largest roster a
-        request may carry, and the recognizer got every one of them wrong."""
+        """Twenty-eight people called by both names on the largest roster a
+        request may carry, and the recognizer got every one of them wrong:
+        as much as the count allows. The time it takes is about a tenth of
+        its allowance on a laptop, so a slow machine works it out too."""
         rng = random.Random(3)
         roster = full_roster(config.NARRATION_MAX_SQUAD_ROSTER_PLAYERS)
-        named = [misheard(p["name"], rng) for p in rng.sample(roster, 20)]
+        named = [misheard(p["name"], rng) for p in rng.sample(roster, 28)]
         answer("squads", named)
         data = client.post("/api/narration/squads",
                            json=squads_request(narration_data, roster)).json()
         assert data["error"] is None
-        assert DEFAULT // 3 < searches[-1].work < DEFAULT
+        assert DEFAULT * 9 // 10 < searches[-1].work < DEFAULT
 
     @pytest.mark.parametrize("route", ROUTES)
-    def test_names_built_to_be_slow_stop_at_the_default(self, client, narration_data, answer,
-                                                        searches, route):
-        """Every name and nickname as long as a name may be and made of two
-        letters, which is the slowest thing to compare, and a reply with
-        three hundred more of the kind."""
+    def test_long_names_stop_at_the_default_count(self, client, narration_data, answer,
+                                                  searches, route):
+        """Every name and nickname as long as a name may be, and a reply with
+        three hundred more of the kind. The letters are two, at random: that
+        takes about as long as its size says, so the count stops it."""
         longest = config.NARRATION_MAX_NAME_CHARS
         count = (config.NARRATION_MAX_SQUAD_ROSTER_PLAYERS if route == "squads"
                  else config.NARRATION_MAX_ROSTER_PLAYERS)
@@ -469,6 +563,38 @@ class TestTheRoutes:
         assert ROUTES[route].nothing_applied(data, roster)
         # One player's worth past the bound at most.
         assert DEFAULT < searches[-1].work <= DEFAULT + 64 + longest * 2 * longest
+
+    @pytest.mark.parametrize("route", ROUTES)
+    def test_names_built_to_be_slow_stop_when_the_time_is_up(
+            self, client, narration_data, answer, searches, derivation_ms, monkeypatch, caplog,
+            route):
+        """With a tenth of a second allowed, the count is nowhere near its
+        bound when the time runs out."""
+        monkeypatch.setattr(config, "NARRATION_MAX_NAME_SEARCH_MS", 100)
+        roster, heard = slow_request(40)
+        answer(route, heard)
+        with caplog.at_level("WARNING"):
+            resp = client.post(ROUTES[route].path, json=ROUTES[route].request(narration_data, roster))
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["error"] == MODEL_FAILED
+        assert ROUTES[route].nothing_applied(data, roster)
+        assert "NARRATION_MAX_NAME_SEARCH_MS, 100 ms" in caplog.text
+        assert searches[-1].work < DEFAULT // 2
+        # It ran for its allowance and stopped: what it can go over by is one
+        # word against one player, some ten milliseconds on a laptop.
+        assert 100 < derivation_ms[-1] < 100 + 250
+
+    @pytest.mark.parametrize("route", ROUTES)
+    def test_names_built_to_be_slow_stop_within_the_default_time(
+            self, client, narration_data, answer, derivation_ms, route):
+        """Whichever of the two defaults comes first on this machine."""
+        roster, heard = slow_request(40)
+        answer(route, heard)
+        resp = client.post(ROUTES[route].path, json=ROUTES[route].request(narration_data, roster))
+        assert resp.status_code == 200
+        assert resp.json()["error"] == MODEL_FAILED
+        assert derivation_ms[-1] < DEFAULT_MS + 250
 
     @pytest.mark.parametrize("route", ROUTES)
     def test_the_derivation_does_not_run_on_the_event_loop(self, client, narration_data,
@@ -496,25 +622,124 @@ class TestTheRoutes:
         assert threads["derive"] != threads["loop"]
 
 
-class TestTheSetting:
-    def test_the_default(self):
-        assert config.NARRATION_MAX_NAME_SEARCH_WORK == DEFAULT
+class TestAFewAtOnce:
+    """However many replies wait to be worked out, only a few are at a time.
+    The rest wait on the event loop and hold no thread, so the pool of
+    threads that the rest of the API saves its files in stays free."""
 
-    def test_the_environment_sets_it(self, tmp_path):
-        env = dict(os.environ, NARRATION_MAX_NAME_SEARCH_WORK="1234",
-                   BREAKSIDE_DATA_DIR=str(tmp_path))
+    @staticmethod
+    async def until(condition):
+        for _ in range(500):
+            if condition():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("it did not happen within five seconds")
+
+    @pytest.mark.parametrize("allowed", [1, 2])
+    def test_the_rest_wait_without_a_thread_and_are_all_served(self, monkeypatch, allowed):
+        monkeypatch.setattr(config, "NARRATION_DERIVATIONS_AT_ONCE", allowed)
+        go_on = threading.Event()
+        begun = []
+
+        def derive(i):
+            begun.append(i)
+            assert go_on.wait(10)
+            return i * i
+
+        async def main():
+            asked = [asyncio.create_task(narration_limits.work_out(derive, i)) for i in range(6)]
+            await self.until(lambda: len(begun) == allowed)
+            await asyncio.sleep(0.05)            # time for another to begin, if one would
+            running = len(begun)
+            threads = anyio.to_thread.current_default_thread_limiter().borrowed_tokens
+            go_on.set()
+            return running, threads, await asyncio.gather(*asked)
+
+        try:
+            running, threads, answers = asyncio.run(main())
+        finally:
+            go_on.set()
+        assert (running, threads) == (allowed, allowed)
+        assert answers == [0, 1, 4, 9, 16, 25]
+        if allowed == 1:
+            assert begun == [0, 1, 2, 3, 4, 5]           # in the order they came
+
+    def test_one_that_is_stopped_gives_its_turn_back(self, monkeypatch):
+        monkeypatch.setattr(config, "NARRATION_DERIVATIONS_AT_ONCE", 1)
+
+        def derive(i):
+            if i < 3:
+                raise NameSearchTooLarge("enough")
+            return i
+
+        async def main():
+            return await asyncio.gather(
+                *[narration_limits.work_out(derive, i) for i in range(5)], return_exceptions=True)
+
+        answers = asyncio.run(main())
+        assert [type(a) for a in answers[:3]] == [NameSearchTooLarge] * 3
+        assert answers[3:] == [3, 4]
+
+    def test_the_two_routes_take_turns_with_each_other(self, client, narration_data, answer,
+                                                       monkeypatch):
+        """One allowance for both routes, and nobody is refused for the wait."""
+        monkeypatch.setattr(config, "NARRATION_DERIVATIONS_AT_ONCE", 1)
+        lock, running, most = threading.Lock(), [], []
+        for spec in ROUTES.values():
+            def watched(result, req, derive=getattr(spec.module, spec.derive)):
+                with lock:
+                    running.append(1)
+                    most.append(len(running))
+                time.sleep(0.02)
+                try:
+                    return derive(result, req)
+                finally:
+                    with lock:
+                        running.pop()
+            monkeypatch.setattr(spec.module, spec.derive, watched)
+        roster = full_roster(16)
+        for route in ROUTES:
+            answer(route, ["Alice"])
+
+        async def main():
+            transport = httpx.ASGITransport(app=client.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+                return await asyncio.gather(*[
+                    c.post(ROUTES[route].path, json=ROUTES[route].request(narration_data, roster))
+                    for _ in range(3) for route in ROUTES])
+
+        answers = asyncio.run(main())
+        assert [a.status_code for a in answers] == [200] * 6
+        assert [a.json()["error"] for a in answers] == [None] * 6
+        assert len(most) == 6 and max(most) == 1
+
+
+class TestTheSettings:
+    SETTINGS = {
+        "NARRATION_MAX_NAME_SEARCH_WORK": DEFAULT,
+        "NARRATION_MAX_NAME_SEARCH_MS": DEFAULT_MS,
+        "NARRATION_DERIVATIONS_AT_ONCE": 2,
+    }
+
+    @pytest.mark.parametrize("setting", SETTINGS)
+    def test_the_default(self, setting):
+        assert getattr(config, setting) == self.SETTINGS[setting]
+
+    @pytest.mark.parametrize("setting", SETTINGS)
+    def test_the_environment_sets_it(self, tmp_path, setting):
+        env = dict(os.environ, BREAKSIDE_DATA_DIR=str(tmp_path), **{setting: "1234"})
         done = subprocess.run(
-            [sys.executable, "-B", "-c",
-             "import config; print(config.NARRATION_MAX_NAME_SEARCH_WORK)"],
+            [sys.executable, "-B", "-c", f"import config; print(config.{setting})"],
             env=env, cwd=Path(__file__).parent, capture_output=True, text=True)
         assert done.returncode == 0, done.stderr
         assert done.stdout.strip() == "1234"
 
-    def test_zero_refuses_the_start(self, tmp_path):
-        """A bound of nothing would fail every reply with a misheard name."""
-        env = dict(os.environ, NARRATION_MAX_NAME_SEARCH_WORK="0",
-                   BREAKSIDE_DATA_DIR=str(tmp_path))
+    @pytest.mark.parametrize("setting", SETTINGS)
+    def test_zero_refuses_the_start(self, tmp_path, setting):
+        """A bound of nothing would fail every reply with a misheard name,
+        and no turns at all would leave every reply waiting."""
+        env = dict(os.environ, BREAKSIDE_DATA_DIR=str(tmp_path), **{setting: "0"})
         done = subprocess.run([sys.executable, "-B", "-c", "import config"], env=env,
                               cwd=Path(__file__).parent, capture_output=True, text=True)
         assert done.returncode != 0
-        assert "NARRATION_MAX_NAME_SEARCH_WORK must be a whole number of at least 1" in done.stderr
+        assert f"{setting} must be a whole number of at least 1" in done.stderr
