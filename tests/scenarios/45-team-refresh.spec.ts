@@ -514,19 +514,25 @@ test.describe('a refresh of the teams', () => {
   }
 
   // The roster shows the players at once, and their stats when the team's
-  // games have loaded. That draws it again, too.
-  test('leaves the ticks for a new line on the roster when the stats arrive', async ({ page }) => {
-    await teamWithAlice(page);
+  // games have loaded. That draws it again, too, and a refresh can come before.
+  test('leaves the ticks for a new line on the roster while its stats load', async ({ page }) => {
+    const teamId = await teamWithAlice(page);
+    const { playerIds: [aliceId] } = await storedTeam(page, teamId);
     await page.reload();
     await expect(page.locator('#selectTeamScreen')).toBeVisible({ timeout: 10_000 });
     const games = await holdAnswers(page, /\/api\/games(\?|$)/);
-    await page.evaluate(async () => {
+    await page.evaluate(async id => {
       const { teams, setCurrentTeam } = await import('/store/storage.js' as string);
-      setCurrentTeam(teams[0]);
+      setCurrentTeam(teams.find((t: any) => t.id === id));
       const { showEditRosterScreen } = await import('/screens/navigation.js' as string);
       showEditRosterScreen('selectTeamScreen');
-    });
+    }, teamId);
     await tickBox(page, 'Alice').check();
+
+    await storeElsewhere(page, teamId, [{ id: aliceId, name: 'Alice', gender: 'FMP', number: 9 }]);
+    await intervalPasses(page, 'rosterPoll');
+    await expect(rosterRow(page, 'Alice')).toContainText('Alice (9)');
+    await expect(tickBox(page, 'Alice')).toBeChecked();
     const drawnBefore = await tickBox(page, 'Alice').elementHandle();
 
     games.release();

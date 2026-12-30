@@ -53,9 +53,9 @@ test('a line made during a game does not take off a player whom another coach ha
   await expect.poll(async () => (await stored()).playerIds.length).toBe(DEFAULT_PLAYERS.length);
 
   const team = await stored();
-  const playerIds = [...team.playerIds, 'Heidi-e1d1'];
+  const playerIds = [...team.playerIds, 'Nora-e1d1'];
   await page.request.post(`${BACKEND_URL}/api/players`,
-    { headers, data: { id: 'Heidi-e1d1', name: 'Heidi', gender: 'FMP', number: 8, teamId } });
+    { headers, data: { id: 'Nora-e1d1', name: 'Nora', gender: 'FMP', number: 8, teamId } });
   await page.request.post(`${BACKEND_URL}/api/teams`,
     { headers, data: { ...team, playerIds, updatedAt: new Date().toISOString() } });
 
