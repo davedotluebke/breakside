@@ -216,6 +216,7 @@ import './narration/dropReasons.js';
 // Pure leaf as well: the per-utterance transcript the session keeps, and
 // what its stop() waits on.
 import './narration/transcriptItems.js';
+import './narration/refusalWords.js';
 import './narration/realtimeSession.js';
 import { narrationEngine } from './narration/narrationEngine.js';
 import './narration/transcriptDisplay.js';
