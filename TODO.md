@@ -15,7 +15,7 @@ Sections, in roughly priority order:
 
 ## Active
 
-### 🧱 Limits on the server, and devices that change hands (shipped 2026-12-29: backend, 2.34.2, 2.35.0 and 2.35.1)
+### 🧱 Limits on the server, and devices that change hands (shipped 2026-12-29 and 30: backend, 2.34.2 to 2.36.0)
 
 Design: ARCHITECTURE.md § How much an account or a team may make or use,
 § Narration limits, § Whose data a device holds.
@@ -27,6 +27,18 @@ Design: ARCHITECTURE.md § How much an account or a team may make or use,
 - [x] Signing out clears the device, and another account is asked before it
       takes over changes that never reached the server (2.35.0). Pages,
       scripts and stylesheets are served with `Cache-Control: no-cache`.
+- [x] An answer from the server that was asked for before a change on the
+      device no longer undoes that change (2.35.2). The ticks for a new line
+      and an unsaved team icon stay through a refresh, and a line a coach
+      makes outside a game is stored with the team (2.35.3).
+- [x] Team email lists: a message from somebody in the directory goes out at
+      once only when a mail check ties it to their address; otherwise a coach
+      delivers it. A team's lists have limits on what they send and hold
+      (backend, 2026-12-30). Email Lists says why a message is held, and the
+      privacy page follows (2.36.0). See ARCHITECTURE.md § Team mailing lists.
+- [ ] **Look at Email Lists and at a team's lines on a phone (Dave):** the
+      held messages and the icons in the light theme; tick players, wait a
+      quarter of a minute, make a line, and see it on a second device.
 - [ ] **Try a voiced lineup on a phone (Dave).** The speech token now asks the
       provider for a 30-second lifetime, and that has only run against a
       stand-in. If the server log says the provider refused `expires_after`,
