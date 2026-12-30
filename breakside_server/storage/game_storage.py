@@ -891,7 +891,7 @@ def _summarize_game(game_id: str, game_data: Any) -> Optional[Dict[str, Any]]:
     """One game's line in the list of games, or None for a document that is
     not a game at all. A stored game is whatever a client once sent, so each
     field is taken only in the form, and up to the length, the list has for
-    it: one odd value must not make the list unreadable for a whole team."""
+    it: an odd value costs its own field and nothing else."""
     if not isinstance(game_data, dict):
         return None
     scores = game_data.get("scores")
@@ -922,7 +922,11 @@ def _summarize_game(game_id: str, game_data: Any) -> Optional[Dict[str, Any]]:
 
 def _game_summary(game_dir: Path) -> Optional[Dict[str, Any]]:
     """The remembered line for the game in ``game_dir``, read again only if
-    its current file changed. None when there is no file or no line."""
+    its current file changed. None when there is no file or no line.
+
+    A file that could not be read this time says nothing about the game, so
+    nothing is remembered of it: the line from before stands, if there is
+    one, and the next listing tries again."""
     game_id = game_dir.name
     current_file = game_dir / "current.json"
     try:
@@ -940,7 +944,10 @@ def _game_summary(game_dir: Path) -> Optional[Dict[str, Any]]:
     try:
         with open(current_file, 'r') as f:
             summary = _summarize_game(game_id, json.load(f))
-    except (OSError, ValueError, RecursionError):
+    except OSError as failure:
+        logger.warning("Game %s could not be read for the list (%s)", game_id, type(failure).__name__)
+        return cached[1] if cached is not None else None
+    except (ValueError, RecursionError):
         summary = None
     if summary is None:
         # Said once per change of the file, not on every listing.

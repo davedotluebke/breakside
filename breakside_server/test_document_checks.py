@@ -10,7 +10,11 @@ never the value.
 Run: pytest breakside_server/test_document_checks.py
 """
 import copy
+import importlib.util
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -232,10 +236,17 @@ class TestText:
         assert clean_line(raw) == cleaned
         assert clean_line(cleaned) == cleaned
 
-    def test_a_megabyte_of_spaces_or_line_breaks_is_cleaned_in_one_pass(self):
-        # No step of the cleaning looks back over what it has passed.
-        assert clean_line(" " * 1_000_000 + "x\x00") == "x"
-        assert clean_line("\n " * 500_000) == ""
+    @pytest.mark.parametrize("raw,cleaned", [
+        ('" " * 1_000_000 + "x\\x00"', "x"), ('"\\n " * 500_000', ""), ('"x" + "\\t" * 1_000_000 + "y"', "x y"),
+    ], ids=["spaces", "line breaks", "tabs between"])
+    def test_a_megabyte_of_white_space_is_cleaned_in_one_pass(self, raw, cleaned):
+        """No step of the cleaning looks back over what it has passed. In a
+        process of its own, which can be ended: one that did would take
+        hours."""
+        script = f"from document_checks import clean_line; assert clean_line({raw}) == {cleaned!r}"
+        subprocess.run([sys.executable, "-c", script], check=True, timeout=60,
+                       cwd=os.path.dirname(os.path.abspath(document_checks.__file__)),
+                       env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
 
     @pytest.mark.parametrize("raw,label", [
         ("Pool play", "Pool play"), ("  Day 1 ", "Day 1"), ("Day\t1", "Day 1"),
@@ -646,6 +657,14 @@ class TestEvents:
         check_event(event, stored={"name": "Fall Cup"})
         assert event["name"] == "Fall Cup"
 
+    def test_it_is_settled_like_every_document(self):
+        """Wherever in it: here in the parts this module does not read."""
+        event = {"name": "Fall Cup", "defaults": {"gameTo": float("inf"), "note": "Field 3 \ud83c"},
+                 "roster": {"playerIds": [], "overrides": {"constructor": 1}}}
+        assert len(check_event(event)) == 3
+        assert event == {"name": "Fall Cup", "defaults": {"gameTo": None, "note": "Field 3 \ufffd"},
+                         "roster": {"playerIds": [], "overrides": {}}}
+
     def test_phases_are_cleaned_cut_and_counted(self):
         event = {"name": "Fall Cup", "phases": [" Pool ", "", "B" * 60, "\n"]}
         assert check_event(event) == [f"a phase cut from 60 to {config.MAX_PHASE_CHARS} characters"]
@@ -708,9 +727,22 @@ class TestSettings:
         assert "BREAKSIDE_TEST_LIMIT" in str(refused.value)
         assert value not in str(refused.value)
 
-    def test_every_limit_on_a_document_is_at_least_one(self):
-        for name in ("MAX_JSON_DEPTH", "MAX_ID_CHARS", "MAX_NAME_CHARS", "MAX_SYMBOL_CHARS",
-                     "MAX_JERSEY_CHARS", "MAX_ICON_CHARS", "MAX_EVENT_PHASES", "MAX_PHASE_CHARS",
-                     "MAX_GAME_PLAYER_IDS", "IMAGE_FETCH_MAX_BYTES", "IMAGE_MAX_PIXELS",
-                     "IMAGE_FETCH_SECONDS", "IMAGE_FETCH_CONCURRENCY"):
-            assert getattr(config, name) >= 1, name
+    @pytest.mark.parametrize("name", [
+        "MAX_JSON_DEPTH", "MAX_ID_CHARS", "MAX_NAME_CHARS", "MAX_SYMBOL_CHARS", "MAX_JERSEY_CHARS",
+        "MAX_ICON_CHARS", "MAX_EVENT_PHASES", "MAX_PHASE_CHARS", "MAX_GAME_PLAYER_IDS",
+        "IMAGE_FETCH_MAX_BYTES", "IMAGE_MAX_PIXELS", "IMAGE_FETCH_SECONDS", "IMAGE_FETCH_CONCURRENCY",
+    ])
+    def test_a_limit_on_a_document_or_a_picture_is_at_least_one(self, monkeypatch, name):
+        """The settings read afresh, as at a start: with the variable that
+        ARCHITECTURE.md names for this limit, once with 1 and once with 0."""
+        def read():
+            spec = importlib.util.spec_from_file_location("settings_read_afresh", config.__file__)
+            settings = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(settings)
+            return getattr(settings, name)
+
+        monkeypatch.setenv(f"BREAKSIDE_{name}", "1")
+        assert read() == 1
+        monkeypatch.setenv(f"BREAKSIDE_{name}", "0")
+        with pytest.raises(RuntimeError, match=f"BREAKSIDE_{name} must be a whole number of at least 1"):
+            read()

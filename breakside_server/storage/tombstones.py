@@ -76,6 +76,7 @@ with no ``*Id`` field — be recognized in an incoming write.
 """
 import copy
 import hashlib
+import importlib
 import json
 import logging
 import os
@@ -88,6 +89,11 @@ from typing import Any, Dict, Iterable, Optional, Tuple
 
 from ._config import config
 from .file_utils import atomic_write_json, entity_lock
+
+try:  # Both import modes, as for config (see _config.py).
+    whole_text = importlib.import_module("document_checks").whole_text
+except ImportError:
+    whole_text = importlib.import_module("breakside_server.document_checks").whole_text
 
 logger = logging.getLogger(__name__)
 
@@ -225,9 +231,12 @@ def _write(data: dict) -> None:
 
 
 def _digest(data: dict, domain: str, value: str) -> str:
+    """``whole_text`` because that is how a document is stored: a name that
+    was stored with half of a character pair in it, and the same name as a
+    later write brings it, are one name."""
     salt = data.get("salt", "")
     return hashlib.sha256(
-        f"{salt}:{domain}:{value}".encode("utf-8")
+        f"{salt}:{domain}:{whole_text(value)}".encode("utf-8")
     ).hexdigest()
 
 

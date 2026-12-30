@@ -2,14 +2,13 @@
 The JSON answer the API gives.
 
 A stored document is whatever a client once sent, and two things can sit in
-one that JSON as the server writes it cannot carry: a number that is not
+one that the usual way of writing JSON has no form for: a number that is not
 finite, and half of a character pair (document_checks.py has how they get
-there). Neither can be written the usual way, and an answer that cannot be
-written is an answer nobody gets: for that document, and for a list it is on.
+there).
 
 New documents have both repaired on the way in (``document_checks.settle``).
-This is for what is stored already, and for routes that store without that
-walk. The usual answer is written the usual way; only when that fails is the
+This is for what is stored already, for routes that store without that walk,
+and for an answer that repeats what a request held. The usual answer is written the usual way; only when that fails is the
 content written again, with every number that is not finite as null and the
 text escaped to ASCII, which JSON can always carry and a client reads back
 as the text it was.
@@ -42,8 +41,8 @@ def _finite(value: Any) -> Any:
 
 
 class SafeJSONResponse(JSONResponse):
-    """``JSONResponse`` that does not fail on a stored value JSON cannot
-    carry. The app's default answer (main.py)."""
+    """``JSONResponse`` that has a form for those two as well. The app's
+    default answer (main.py)."""
 
     def render(self, content: Any) -> bytes:
         try:
@@ -61,6 +60,6 @@ class SafeJSONResponse(JSONResponse):
             logger.warning(
                 "An answer held a value JSON cannot carry (a number that is not finite, "
                 "or half of a character pair); it was written with that value as null "
-                "or escaped. A stored document holds it."
+                "or escaped. A stored document holds it, or the request did."
             )
         return body

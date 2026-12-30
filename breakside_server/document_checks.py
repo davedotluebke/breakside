@@ -6,10 +6,9 @@ is stored much as sent, so its shape is settled here, once, before anything
 is written. Two rules run through all of it.
 
 **A wrong type where the server reads is refused.** ``points`` that is not a
-list, a name that is an object: nothing can be made of these, and code
-further on (listing games, building the index, a public share page) would
-fail on them later, for other people too. ``Refused`` carries the reason and
-a route answers it with 400.
+list, a name that is an object: the code further on (listing games, building
+the index, a public share page) can make nothing of these. ``Refused``
+carries the reason and a route answers it with 400.
 
 **Length is never a reason to refuse, and neither is a field the server can
 do without.** The app's offline queue re-sends whole documents, tries a few
@@ -18,10 +17,10 @@ would lose the game. A value over its limit is cut to it; an optional field
 in a form that cannot be used is left out. Each such repair is reported as a
 note for the log, naming the field and the lengths and never the value.
 
-**A value that could not be sent on again is replaced.** JSON as a browser
-writes it has no ``NaN`` and no half of a character pair, but a request can
-carry both, and a document holding either cannot be written into an answer.
-``settle`` makes the one null and the other U+FFFD, wherever they are.
+**A value that has no form in an answer is replaced.** Text that was cut in
+the middle of an emoji arrives with half of a character pair at its end, and
+JSON as Python reads it has ``NaN`` and ``Infinity``. ``settle`` makes the
+one U+FFFD and the other null, wherever in the document they are.
 
 The limits are settings (``config.MAX_...``). Nothing in this module touches
 storage or the web framework, so the same code can be run over documents

@@ -25,8 +25,7 @@ at the size limit; a size announced as larger is refused before a byte is
 read. It is asked for uncompressed and refused if it comes compressed
 anyway, so the count is of the bytes that arrive. The process has a fixed
 time from its start to its end, decoding included, and the system ends it
-then whatever it is doing; it has a bound on memory, writes no file, and
-gives way to the server's own work.
+then whatever it is doing; it has a bound on memory and writes no file.
 
 **What it decodes.** PNG, JPEG, GIF and WebP, and nothing else the image
 library could read. A picture with more pixels than the limit is refused
@@ -43,7 +42,6 @@ import base64
 import ipaddress
 import json
 import math
-import os
 import re
 import signal
 import socket
@@ -53,7 +51,10 @@ from io import BytesIO
 from typing import Any, List, Optional
 from urllib.parse import urlsplit
 
-import httpx
+try:
+    import httpx
+except ImportError:  # the program finds only what is installed with its interpreter
+    httpx = None
 
 # The longest side of an icon, in pixels.
 ICON_SIDE = 256
@@ -108,8 +109,9 @@ class Limits:
     user_agent: str
 
 
-# For tests: a transport to answer in place of the network.
-_transport: Optional[httpx.AsyncBaseTransport] = None
+# For tests: a transport (``httpx.AsyncBaseTransport``) to answer in place
+# of the network.
+_transport: Any = None
 
 
 class _Target:
@@ -187,7 +189,7 @@ async def _resolve(host: str) -> List[str]:
 async def public_address_of(host: str) -> str:
     """One public address of ``host`` to connect to. Refused if it has none,
     or if any address it resolves to is not public; the answer is the same
-    for both, so that it does not say which names exist inside a network."""
+    for both."""
     addresses = await _resolve(host)
     if not addresses or not all(_is_public(address) for address in addresses):
         raise Refused(400, NOT_FOUND)
@@ -239,12 +241,24 @@ async def _download(target: _Target, limits: Limits) -> bytes:
             await response.aclose()
 
 
+def _from_16_bits(picture, Image):
+    """A grey picture of 16 bits a pixel as one of 8, with its clear value,
+    if it names one, as transparency. (The library's own conversion cuts
+    every value above 255 off instead of scaling it.)"""
+    deep = picture.convert("I")
+    grey = deep.point([value >> 8 for value in range(65536)], "L")
+    clear = picture.info.get("transparency")
+    if not isinstance(clear, int):
+        return grey
+    return Image.merge("LA", (grey, deep.point([0 if value == clear else 255 for value in range(65536)], "L")))
+
+
 def make_icon(data: bytes, max_pixels: int) -> str:
     """An icon of a downloaded picture, as an inline PNG."""
     try:
         from PIL import Image
-    except ImportError:
-        raise Refused(503, NOT_AVAILABLE)
+    except ImportError as failure:
+        raise Refused(503, NOT_AVAILABLE, fault=type(failure).__name__)
 
     try:
         with Image.open(BytesIO(data), formats=FORMATS) as picture:
@@ -254,13 +268,14 @@ def make_icon(data: bytes, max_pixels: int) -> str:
             # A JPEG can be decoded at a fraction of its size; nothing else
             # can, and for those this does nothing.
             picture.draft("RGB", (ICON_SIDE, ICON_SIDE))
+            icon = _from_16_bits(picture, Image) if picture.mode.startswith("I") else picture
             # Keep transparency where the picture has it: in its pixels, or
             # as one colour that counts as clear.
-            clear = picture.mode in ("RGBA", "LA", "PA") or "transparency" in picture.info
+            clear = icon.mode in ("RGBA", "LA", "PA") or (icon is picture and "transparency" in picture.info)
             mode = "RGBA" if clear else "RGB"
             # The full-size picture is held once, or twice while its colours
             # are converted, and only until the small one is made.
-            icon = picture if picture.mode == mode else picture.convert(mode)
+            icon = icon if icon.mode == mode else icon.convert(mode)
             width, height = icon.size
             if width > ICON_SIDE or height > ICON_SIDE:
                 if width > height:
@@ -288,6 +303,8 @@ async def errand(url: Any, limits: Limits) -> str:
     """The icon for the picture at ``url``, as an inline PNG, or ``Refused``.
     The time as a whole is the process's to keep (``_bound_this_process``)."""
     target = parse_address(url)
+    if httpx is None:
+        raise Refused(503, NOT_AVAILABLE, fault="ImportError")
     try:
         data = await _download(target, limits)
     except Refused:
@@ -309,6 +326,10 @@ def answer_to(order: dict) -> dict:
         return {"icon": asyncio.run(errand(order["url"], Limits(**order["limits"])))}
     except Refused as refused:
         return {"status": refused.status, "detail": refused.detail, "fault": refused.fault}
+    except Exception as failure:
+        # What a far side or a picture can cause is caught where it is dealt
+        # with. This is the program's own.
+        return {"status": 503, "detail": NOT_AVAILABLE, "fault": type(failure).__name__}
 
 
 def _bound_this_process(limits: Limits) -> None:
@@ -320,7 +341,6 @@ def _bound_this_process(limits: Limits) -> None:
     # so it holds too if the server that started it is no longer there.
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
     signal.setitimer(signal.ITIMER_REAL, limits.seconds)
-    os.nice(10)
     for what, most in (
         (resource.RLIMIT_CPU, math.ceil(limits.seconds) + 1),
         (resource.RLIMIT_DATA, limits.max_memory),
