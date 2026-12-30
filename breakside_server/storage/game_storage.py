@@ -1,7 +1,6 @@
 """
 Game storage using JSON files with versioning support.
 """
-import errno
 import json
 import logging
 import math
@@ -216,7 +215,41 @@ def room_for_versions() -> bool:
     else. The room that is left is for those.
     """
     keep = config.KEEP_FREE_DISK_BYTES
-    return keep <= 0 or shutil.disk_usage(GAMES_DIR).free >= keep
+    if keep <= 0:
+        return True
+    try:
+        return shutil.disk_usage(GAMES_DIR).free >= keep
+    except OSError:
+        return True                     # not known: writing it will tell
+
+
+class NoVersionKept(Exception):
+    """What a restore would replace is in no version of the game, and could
+    not be stored as one. Nothing was changed."""
+
+
+def _keep_replaced(versions_dir: Path, current_file: Path, existing: dict) -> int:
+    """See to it that a version holds the stored game before a restore
+    replaces it, and return the bytes that took.
+
+    One does, to the byte, unless the game was saved while no version could
+    be written, or was changed in place since (its phase, a squad, its end).
+
+    Raises:
+        NoVersionKept: None does, and none could be stored.
+    """
+    try:
+        stored = current_file.read_bytes()
+        for version in sorted(versions_dir.glob("*.json"), reverse=True):
+            if _size(version) == len(stored) and version.read_bytes() == stored:
+                return 0
+        if not room_for_versions():
+            raise NoVersionKept("the disk is nearly full")
+        kept = versions_dir / f"{_unique_version_file(versions_dir)}.json"
+        atomic_write_json(kept, existing)
+        return _size(kept)
+    except OSError as failure:
+        raise NoVersionKept(str(failure)) from failure
 
 
 def _iso_ms(timestamp: float) -> str:
@@ -277,7 +310,8 @@ def save_game_version(game_id: str, game_data: dict,
       - merge_pending_lines=False disables ALL merging: game_data is written
         verbatim as the new current state. Used by version restore, which must
         be a faithful rollback — a pendingNextLine newer than the snapshot
-        being restored must not survive the restore.
+        being restored must not survive the restore. What it replaces is
+        stored as a version first when no version holds it (_keep_replaced).
       - base_play, from an authoritative writer, is the play token its copy
         grew from (storage/game_conflict.py). When it is not the stored
         play's token and the play differs, the two copies diverged: the one
@@ -320,6 +354,9 @@ def save_game_version(game_id: str, game_data: dict,
     Raises:
         tombstones.TeamClosed: The game's team has been erased, or is being
             deleted. Nothing is written, not even the game's directory.
+        NoVersionKept: With merge_pending_lines=False only: what would be
+            replaced is in no version and could not be stored as one.
+            Nothing is written.
     """
     game_dir = _safe_game_dir(game_id)
     versions_dir = game_dir / "versions"
@@ -385,6 +422,8 @@ def save_game_version(game_id: str, game_data: dict,
         else:
             # First write for this game (nothing to merge against), or a
             # merge_pending_lines=False restore (snapshot written verbatim).
+            if existing is not None:
+                grew += _keep_replaced(versions_dir, current_file, existing)
             final_data = game_data
 
         path, written = _write_game_version(game_dir, versions_dir, current_file,
@@ -545,27 +584,25 @@ def _write_game_version(game_dir: Path, versions_dir: Path, current_file: Path,
 
     # Write version file and current.json atomically (temp file + os.replace)
     # so a crash/concurrent read never sees a torn JSON file.
-    backup_ok = True
+    backup_ok = False
     grew = -_size(current_file)
-    try:
-        if not room_for_versions():
-            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
-        atomic_write_json(version_file, game_data)
-        grew += _size(version_file)
-    except OSError as failure:
-        # Filesystem-level failure only (OSError): permissions/ownership,
-        # missing dir, disk full. Anything else (e.g. unserializable data)
-        # would fail the current.json write too and should surface there.
-        backup_ok = False
-        if failure.errno == errno.ENOSPC:
-            logger.error(
-                "VERSION BACKUP FAILED for game %s: the disk is nearly full. The "
-                "sync continues (current.json is still updated) but NO restore "
-                "point was created for this sync. Versions are stored again when "
-                "%d bytes are free (BREAKSIDE_KEEP_FREE_DISK_BYTES).",
-                game_id, config.KEEP_FREE_DISK_BYTES,
-            )
-        else:
+    if not room_for_versions():
+        logger.error(
+            "VERSION BACKUP FAILED for game %s: the disk is nearly full. The "
+            "sync continues (current.json is still updated) but NO restore "
+            "point was created for this sync. Versions are stored again when "
+            "%d bytes are free (BREAKSIDE_KEEP_FREE_DISK_BYTES).",
+            game_id, config.KEEP_FREE_DISK_BYTES,
+        )
+    else:
+        try:
+            atomic_write_json(version_file, game_data)
+            grew += _size(version_file)
+            backup_ok = True
+        except OSError:
+            # Filesystem-level failure only (OSError): permissions/ownership,
+            # missing dir, disk full. Anything else (e.g. unserializable data)
+            # would fail the current.json write too and should surface there.
             logger.error(
                 "VERSION BACKUP FAILED for game %s: could not write %s. "
                 "The sync continues (current.json is still updated) but NO "

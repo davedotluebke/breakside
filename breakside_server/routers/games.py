@@ -35,13 +35,13 @@ from ._shared import (
     is_admin,
     list_all_games,
     list_game_versions,
+    NoVersionKept,
     play_token,
     recheck_game_recorder,
     remove_game_from_event,
     require_game_sync_recorder,
     require_game_team_access,
     require_game_team_coach,
-    room_for_versions,
     save_game_version,
     scrub_erased_from_game,
     team_closed_error,
@@ -636,10 +636,9 @@ async def restore_version(game_id: str, timestamp: str, user: dict = Depends(req
 
     This is a FAITHFUL rollback: the restored snapshot becomes the new
     current state verbatim — no pendingNextLine re-merge against the state
-    being rolled back (merge_pending_lines=False). The restore itself is
-    versioned, as the state it replaces was when it was saved, so a restore
-    can be undone. While the disk has no room for versions there is none
-    (503): what it replaces might be nowhere else.
+    being rolled back (merge_pending_lines=False). A restore can be undone:
+    when no version holds the state it replaces, that is stored as one first,
+    and when it cannot be, the answer is 503 and nothing changes.
 
     Requires: Coach access to the game's team.
     """
@@ -649,11 +648,6 @@ async def restore_version(game_id: str, timestamp: str, user: dict = Depends(req
 
     # A restore stores a version like a sync does, and counts like one.
     quotas.may_write_game(user.get("id"))
-    if not room_for_versions():
-        raise HTTPException(
-            status_code=503,
-            detail="The server is nearly out of space, so no version can be restored just now",
-        )
 
     try:
         game_data = get_game_version(game_id, timestamp)
@@ -679,3 +673,10 @@ async def restore_version(game_id: str, timestamp: str, user: dict = Depends(req
         return {"status": "restored", "game_id": game_id, "timestamp": timestamp}
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"Version {timestamp} not found")
+    except NoVersionKept as failure:
+        logger.error("No version of game %s was restored: the game as it stands could "
+                     "not be stored as a version first (%s)", game_id, failure)
+        raise HTTPException(
+            status_code=503,
+            detail="The game as it stands could not be kept as a version, so nothing was restored",
+        )

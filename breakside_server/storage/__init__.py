@@ -10,7 +10,7 @@ from .game_storage import (
     game_exists,
     delete_game,
     list_all_games,
-    room_for_versions,
+    NoVersionKept,
     update_game_metadata,
     update_squad_definition,
     end_game,
@@ -239,7 +239,7 @@ from .controller_storage import (
 __all__ = [
     # Game storage
     "save_game_version",
-    "room_for_versions",
+    "NoVersionKept",
     "get_game_current",
     "get_game_current_mtime_ns",
     "get_game_version",

@@ -124,8 +124,8 @@ ENABLE_GIT_VERSIONING = os.getenv("BREAKSIDE_ENABLE_GIT_VERSIONING", "false").lo
 # refuse a document. A value over its limit is cut, and a field the server
 # can do without is left out, because the app re-sends whole documents from
 # its offline queue and gives up on one that keeps being refused. Only the
-# nesting depth, the length of an ID, and a roster or a player record over its
-# size are refused outright.
+# nesting depth, the length of an ID, and a roster, a player record or an
+# event record over its size are refused outright.
 
 def _int_setting(name: str, default: int, minimum: int = 0,
                  maximum: Optional[int] = None) -> int:
@@ -173,7 +173,7 @@ MAX_PLAYER_BYTES = _int_setting("BREAKSIDE_MAX_PLAYER_BYTES", 16 * 1024, minimum
 # them under 256 KB of image, which is about 350,000 characters here.
 MAX_ICON_CHARS = _int_setting("BREAKSIDE_MAX_ICON_CHARS", 400_000, minimum=1)
 # A whole event record. The app's are a few thousand bytes; one with 500
-# players and as many games on its lists would be some 60,000.
+# roster players, 100 pickup players, 200 games and 50 phases is some 64,000.
 MAX_EVENT_BYTES = _int_setting("BREAKSIDE_MAX_EVENT_BYTES", 256 * 1024, minimum=1024)
 # An event's phases ("Pool play", "Bracket"): how many, and how long each.
 MAX_EVENT_PHASES = _int_setting("BREAKSIDE_MAX_EVENT_PHASES", 50, minimum=1)

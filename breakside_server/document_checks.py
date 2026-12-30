@@ -17,7 +17,8 @@ times and then sets the change aside, so refusing a game over one long name
 would lose the game. A value over its limit is cut to it; an optional field
 in a form that cannot be used is left out. Each such repair is reported as a
 note for the log, naming the field and the lengths and never the value. The
-one exception is a player record many times the size of any the app writes.
+one exception is a player or an event record many times the size of any the
+app writes.
 
 **A value that could not be sent on again is replaced.** JSON as a browser
 writes it has no ``NaN`` and no half of a character pair, but a request can

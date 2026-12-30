@@ -854,21 +854,66 @@ class TestRoomOnTheDisk:
         assert json.loads(backup.read_text())["points"] == [point_at(0), point_at(lost)]
         assert used() == on_the_disk()
 
-    def test_no_version_is_restored_with_little_room(self, client, free, monkeypatch):
-        """What it would replace may have been saved without a version."""
-        from storage import game_storage
+    def goals(self):
+        """The team's goals in the stored game, and in each of its versions."""
+        def of(path):
+            return json.loads(path.read_text())["scores"]["team"]
+        return of(config.GAMES_DIR / game_id(1) / "current.json"), [of(v) for v in self.folder("versions")]
+
+    def restore(self, client, version):
+        return client.post(f"/api/games/{game_id(1)}/restore/{version.stem}")
+
+    def test_a_restore_loses_nothing_that_was_saved_with_little_room(
+            self, client, free, monkeypatch, caplog):
+        """What it replaces has no version of its own then: it gets one, or
+        there is no restore."""
         limit(monkeypatch, KEEP_FREE_DISK_BYTES=1000)
         assert sync(client, 1).status_code == 200
-        [version] = self.folder("versions")
+        [first] = self.folder("versions")
         free["free"] = 999
         assert sync(client, 1, scores={"team": 7, "opponent": 1}).status_code == 200
-        restore = f"/api/games/{game_id(1)}/restore/{version.stem}"
-        refused = client.post(restore)
-        assert refused.status_code == 503 and "out of space" in refused.json()["detail"]
-        assert game_storage.get_game_current(game_id(1))["scores"]["team"] == 7
+        assert self.goals() == (7, [2])
+
+        counted = used()
+        refused = self.restore(client, first)
+        assert refused.status_code == 503 and "nothing was restored" in refused.json()["detail"]
+        assert self.goals() == (7, [2]) and used() == counted
+        assert "No version of game" in caplog.text and "nearly full" in caplog.text
+
         free["free"] = 1000
-        assert client.post(restore).status_code == 200
-        assert game_storage.get_game_current(game_id(1))["scores"]["team"] != 7
+        assert self.restore(client, first).status_code == 200
+        assert self.goals() == (2, [2, 7, 2])
+        assert used() == on_the_disk()
+        # And so the restore can be undone.
+        assert self.restore(client, self.folder("versions")[1]).status_code == 200
+        assert self.goals() == (7, [2, 7, 2, 7])
+
+    def test_one_that_would_lose_nothing_goes_through_with_little_room(self, client, free, monkeypatch):
+        """The state it replaces has a version, and so has the one it brings back."""
+        limit(monkeypatch, KEEP_FREE_DISK_BYTES=1000)
+        assert sync(client, 1).status_code == 200
+        assert sync(client, 1, scores={"team": 7, "opponent": 1}).status_code == 200
+        free["free"] = 999
+        first, second = self.folder("versions")
+        for version, goals in ((first, 2), (second, 7), (first, 2)):
+            assert self.restore(client, version).status_code == 200
+            assert self.goals() == (goals, [2, 7])
+
+    def test_a_version_that_does_not_exist_is_not_found_with_little_room_either(
+            self, client, free, monkeypatch):
+        limit(monkeypatch, KEEP_FREE_DISK_BYTES=1000)
+        assert sync(client, 1).status_code == 200
+        free["free"] = 999
+        assert client.post(f"/api/games/{game_id(1)}/restore/2020-01-01T00-00-00").status_code == 404
+
+    def test_a_disk_that_cannot_be_asked_is_written_to(self, client, monkeypatch):
+        from storage import game_storage
+        def no_answer(path):
+            raise OSError("no such device")
+        monkeypatch.setattr(game_storage.shutil, "disk_usage", no_answer)
+        limit(monkeypatch, KEEP_FREE_DISK_BYTES=1000)
+        assert sync(client, 1).status_code == 200
+        assert len(self.folder("versions")) == 1
 
     def test_nothing_switches_it_off(self, client, free, monkeypatch):
         limit(monkeypatch, KEEP_FREE_DISK_BYTES=0)
