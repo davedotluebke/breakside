@@ -138,6 +138,20 @@ export async function waitForPageRoles(page: Page, timeout = 15_000) {
 }
 
 /**
+ * Answer the question on the page whether another coach may have the role, and
+ * wait until the server has the answer. The page takes the question away first
+ * and sends the answer then. Until it arrives the hand-off is still pending,
+ * and the server refuses the next request (409).
+ */
+export async function answerHandoff(page: Page, answer: 'accept' | 'deny') {
+  const question = page.locator('#handoffToast');
+  const arrived = page.waitForResponse(r => r.url().endsWith('/handoff-response'));
+  await question.locator(`.${answer}-btn`).click();
+  await expect(question).toBeHidden({ timeout: 3_000 });
+  expect((await arrived).ok(), 'the server should take the answer').toBeTruthy();
+}
+
+/**
  * Move a role from the page's coach to another one, in one step and without
  * the page having asked or agreed: the other coach asks for the role, and the
  * holder's yes is given over the API.
