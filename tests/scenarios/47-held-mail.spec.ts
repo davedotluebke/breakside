@@ -51,9 +51,9 @@ async function teamWithLists(page: Page): Promise<string> {
 }
 
 /** Hand the backend a message as a mail service would; answers what became of it. */
-async function receive(request: APIRequestContext, to: string, subject: string, text = 'Is practice on tonight?') {
+async function receive(request: APIRequestContext, to: string, subject: string, text = 'Is practice on tonight?', name = STRANGER.name) {
   const raw = [
-    `From: ${STRANGER.name} <${STRANGER.email}>`,
+    `From: ${name} <${STRANGER.email}>`,
     `To: ${to}`,
     `Subject: ${subject}`,
     'Date: Tue, 29 Dec 2026 18:00:00 +0000',
@@ -102,6 +102,12 @@ test.describe('held messages', () => {
       },
       { held: { reason: 'not-allowed-to-post', senderCheck: 'pass', knownSender: true }, why: 'Sender may not post to this list' },
       {
+        held: { senderCheck: 'unverified', oddHeaders: true },
+        why: 'Sender not in the directory',
+        advice: 'It could not be confirmed who sent it. The technical lines at its top are not written the way mail programs write them. '
+          + 'Unless you expect it, ask the person it names before you deliver it.',
+      },
+      {
         held: { reason: 'unverified-sender', senderCheck: 'unverified', knownSender: true },
         why: 'Could not confirm who sent it (it may still be genuine)',
         advice: 'If you are sure that it is from the person it names, deliver it.',
@@ -112,19 +118,24 @@ test.describe('held messages', () => {
         advice: 'The technical lines at its top are not written the way mail programs write them. '
           + 'Unless you expect it, ask the person it names before you deliver it.',
       },
-      { held: { reason: 'dmarc-fail', senderCheck: 'fail' }, why: 'Possible spoof (sender domain check failed)' },
+      { held: { reason: 'dmarc-fail', senderCheck: 'fail', knownSender: true }, why: 'Possible spoof (sender domain check failed)' },
       {
-        held: { reason: 'team-hourly-limit', senderCheck: 'pass' },
+        held: { reason: 'list-disabled', senderCheck: 'pass' },
+        why: 'List is turned off',
+        advice: 'The sender is not in the directory. The message can be delivered once the list is turned on.',
+      },
+      {
+        held: { reason: 'team-hourly-limit', senderCheck: 'pass', knownSender: true },
         why: 'The team\'s sending limit for one hour was reached',
         advice: 'The message can be delivered once an hour has passed.',
       },
       {
-        held: { reason: 'no-working-address', senderCheck: 'pass' },
+        held: { reason: 'no-working-address', senderCheck: 'pass', knownSender: true },
         why: 'Delivery to everyone on this list is stopped',
         advice: 'Every address has failed, or has reported the team\'s mail as unwanted. '
           + 'When one works again, clear its mark, then deliver the message.',
       },
-      { held: { reason: '<b>new</b>', senderCheck: 'pass' }, why: '<b>new</b>' },
+      { held: { reason: '<b>new</b>', senderCheck: 'pass', knownSender: true }, why: '<b>new</b>' },
     ];
     let fromServer: Record<string, unknown>[] = [];
     await page.route('**/api/teams/*/mail/quarantine', async (route) => {
@@ -181,6 +192,20 @@ test.describe('held messages', () => {
         }
       }
     }
+  });
+
+  test('what it says of itself is shown as text, never as markup', async ({ page, request }) => {
+    const slug = await teamWithLists(page);
+    await receive(request, `${slug}@${DOMAIN}`, 'Practice <b>tonight</b>', 'Is it <b>on</b>?', '"Morgan <b>Vale</b>"');
+    await openEmailLists(page);
+    const message = page.locator('.mail-held');
+    await expect(message.locator('.member-name')).toHaveText('Practice <b>tonight</b>');
+    await expect(message.locator('.mail-link')).toContainText('Morgan <b>Vale</b>');
+    await message.locator('[data-action="preview-held"]').click();
+    await expect(message.locator('.mail-held-preview')).toHaveText('Is it <b>on</b>?');
+    await expect(page.locator('.mail-log')).toContainText('Morgan <b>Vale</b>');
+    await expect(page.locator('.mail-log')).toContainText('Practice <b>tonight</b>');
+    await expect(page.locator('#teamMailContent b')).toHaveCount(0);
   });
 
   test('Add & deliver puts a stranger in the directory and sends the message on', async ({ page, request }) => {
@@ -245,6 +270,15 @@ test('the icons of the screen can be seen on their cards, in either theme', asyn
     await expect.poll(async () => (await contrasts()).filter(([, ratio]) => ratio < 3), { message: `too faint in the ${theme} theme` }).toEqual([]);
     expect(new Set((await contrasts()).map(([what]) => what)))
       .toEqual(new Set(['copy', 'preview-held', 'discard', 'edit-contact', 'toggle-status', 'remove-contact']));
+    // The ones that take something away are red, and no other is.
+    const red = await page.locator('#teamMailContent').evaluate((content) => {
+      const probe = content.appendChild(document.createElement('i'));
+      probe.style.color = 'var(--color-danger)';
+      const danger = getComputedStyle(probe).color;
+      probe.remove();
+      return [...content.querySelectorAll('.icon-button')].filter(b => getComputedStyle(b).color === danger).map(b => b.getAttribute('data-action'));
+    });
+    expect(new Set(red), `red in the ${theme} theme`).toEqual(new Set(['discard', 'remove-contact']));
   }
 });
 

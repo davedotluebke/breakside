@@ -55,6 +55,12 @@ test('no script puts an email address into a URL', () => {
     assert.deepEqual(found, []);
 });
 
+test('nothing is added to the path of the lookup, whatever it is called', () => {
+    const code = scriptCode(readFileSync(join(repoRoot, 'teams', 'teamMail.js'), 'utf8'));
+    const asked = code.match(/api\(\s*[^,)]*lookup[^,)]*/g);
+    assert.deepEqual(asked, ["api('/lookup'"]);
+});
+
 test('the scan sees the ways it could be done', () => {
     for (const source of [
         'r = await api(`/lookup?email=${encodeURIComponent(q)}`);',

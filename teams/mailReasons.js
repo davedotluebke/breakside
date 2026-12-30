@@ -55,7 +55,7 @@ const REASON_LABELS = toIdTable({
 // message that is still held, and not of a row of the log, where it is over.
 // A message can wait for days, so none of these says "later" or "tomorrow".
 const HELD_ADVICE = toIdTable({
-    'unverified-sender': 'If you are sure that it is from the person it names, deliver it.',
+    'list-disabled': 'The message can be delivered once the list is turned on.',
     'no-working-address': 'Every address has failed, or has reported the team\'s mail as unwanted. '
         + 'When one works again, clear its mark, then deliver the message.',
     'team-hourly-limit': 'The message can be delivered once an hour has passed.',
@@ -76,7 +76,7 @@ export function reasonLabel(reason) {
  * a message held before the server kept the result.
  */
 function senderInDoubt(item) {
-    return item.senderCheck != null && item.senderCheck !== 'pass';
+    return item.reason === 'unverified-sender' || (item.senderCheck != null && item.senderCheck !== 'pass');
 }
 
 /**
@@ -93,26 +93,34 @@ export function mayAddSender(item) {
 // These say themselves that it is not certain who sent the message.
 const ABOUT_WHO_SENT_IT = new Set(['unverified-sender', 'dmarc-fail', 'auth-fail']);
 
+/** What a coach can do about a message that nothing ties to its sender. */
+function doubtAdvice(item) {
+    // Before the other two: the address on such a message's row may not be
+    // its writer's. One that names no address shows the sending server's.
+    if (item.oddHeaders) {
+        return 'The technical lines at its top are not written the way mail programs write them. '
+            + 'Unless you expect it, ask the person it names before you deliver it.';
+    }
+    if (item.reason === 'unverified-sender') return 'If you are sure that it is from the person it names, deliver it.';
+    if (item.reason === 'unknown-sender') return 'If you know the address, add it with the form below.';
+    return '';
+}
+
 /**
  * For a message's row among the held ones: `label`, why it is held, and
  * `advice`, what else a coach should know before delivering it ('' where the
- * label says enough). A message that waits for one reason, such as a list
- * that is turned off, can also be one that nothing ties to the person it
- * names, and then the row says so: Deliver takes the coach's word for it.
+ * label says enough). A message is held for the first reason that applies.
+ * One that waits because its list is turned off can also be from somebody
+ * the team does not know, or one that nothing ties to the person it names,
+ * and then the row says so: Deliver takes the coach's word for it.
  */
 export function heldReason(item) {
-    const label = reasonLabel(item.reason);
-    if (item.reason === 'unverified-sender' && item.oddHeaders) {
-        return {
-            label,
-            advice: 'The technical lines at its top are not written the way mail programs write them. '
-                + 'Unless you expect it, ask the person it names before you deliver it.',
-        };
+    const advice = [];
+    if (item.knownSender === false && item.reason !== 'unknown-sender') advice.push('The sender is not in the directory.');
+    if (senderInDoubt(item)) {
+        if (!ABOUT_WHO_SENT_IT.has(item.reason)) advice.push('It could not be confirmed who sent it.');
+        advice.push(doubtAdvice(item));
     }
-    const advice = [HELD_ADVICE[item.reason]];
-    if (senderInDoubt(item) && !ABOUT_WHO_SENT_IT.has(item.reason)) {
-        advice.unshift('It could not be confirmed who sent it.');
-        if (item.reason === 'unknown-sender') advice.push('If you know the address, add it with the form below.');
-    }
-    return { label, advice: advice.filter(Boolean).join(' ') };
+    advice.push(HELD_ADVICE[item.reason]);
+    return { label: reasonLabel(item.reason), advice: advice.filter(Boolean).join(' ') };
 }

@@ -32,28 +32,27 @@ function serverReasons() {
     const policy = server('policy.py');
     const relay = server('relay.py');
     const limits = Object.fromEntries(
-        [...server('limits.py').matchAll(/^([A-Z_]+) = "([a-z-]+)"/gm)].map(m => [m[1], m[2]]));
+        [...server('limits.py').matchAll(/^([A-Z_]+) = "([^"]+)"/gm)].map(m => [m[1], m[2]]));
+    const loopReason = policy.match(/^def loop_reason\(.*?(?=^def )/ms)?.[0] || '';
+    const words = code => (code.replace(/ if .* else /, ' ').match(/"[^"]+"/g) || []).map(word => word.slice(1, -1));
     const ways = {
         // decision.reason = "a" if kind == "player" else "b"
         // decision.action, decision.reason = "quarantine", "c"
         assigned: [...`${policy}\n${relay}`.matchAll(/\bdecision\.reason = (.*)$/gm)]
-            .flatMap(m => m[1].replace(/ if .* else /, ' ').replace(/^"(?:relay|quarantine|drop)", /, '').match(/"[a-z-]+"/g) || [])
-            .map(word => word.slice(1, -1)),
-        // return "loop-own-header"; return "a" if … else "b"; return ("drop", "spam")
-        returned: [
-            ...[...policy.matchAll(/^\s+return ("(?:loop|auto)-.*)$/gm)]
-                .flatMap(m => m[1].replace(/ if .* else /, ' ').match(/"[a-z-]+"/g)).map(word => word.slice(1, -1)),
-            ...[...policy.matchAll(/^\s+return \("(?:drop|quarantine)", "([a-z-]+)"\)/gm)].map(m => m[1]),
-        ],
-        planned: [...relay.matchAll(/_Plan\("drop", "([a-z-]+)"/g)].map(m => m[1]),
-        written: [...relay.matchAll(/"reason": "([a-z-]+)"/g)].map(m => m[1]),
+            .flatMap(m => words(m[1].replace(/^"(?:relay|quarantine|drop)", /, ''))),
+        // return "loop-own-header"; return "a" if … else "b"
+        loops: [...loopReason.matchAll(/^\s+return (".*)$/gm)].flatMap(m => words(m[1])),
+        // return ("drop", "spam")
+        returned: [...policy.matchAll(/^\s+return \("(?:drop|quarantine)", "([^"]+)"\)/gm)].map(m => m[1]),
+        planned: [...relay.matchAll(/_Plan\("drop", "([^"]+)"/g)].map(m => m[1]),
+        written: [...relay.matchAll(/"reason": "([^"]+)"/g)].map(m => m[1]),
         limits: Object.values(limits),
         // The server's own words for them: in the coaches' notice, and in the
         // answer to a delivery that cannot be made.
         tables: ['REASON_TEXT', 'RELEASE_REFUSALS'].flatMap(name => {
             const start = relay.indexOf(`\n${name} = {\n`);
             const table = relay.slice(start, relay.indexOf('\n}\n', start));
-            return [...table.matchAll(/^ {4}(?:"([a-z-]+)"|limits\.([A-Z_]+)):/gm)].map(m => m[1] || limits[m[2]]);
+            return [...table.matchAll(/^ {4}(?:"([^"]+)"|limits\.([A-Z_]+)):/gm)].map(m => m[1] || limits[m[2]]);
         }),
     };
     for (const [way, found] of Object.entries(ways)) {
@@ -87,6 +86,9 @@ test('a held message says why, and what a coach can do about it where that is op
         // [the message, why it is held, what a coach can do about it]
         [{ reason: 'unknown-sender' }, 'Sender not in the directory', ''],
         [{ reason: 'not-allowed-to-post' }, 'Sender may not post to this list', ''],
+        [{ reason: 'list-disabled' },
+            'List is turned off',
+            'The message can be delivered once the list is turned on.'],
         [{ reason: 'dmarc-fail', senderCheck: 'fail' }, 'Possible spoof (sender domain check failed)', ''],
         [{ reason: 'unverified-sender', senderCheck: 'unverified' },
             'Could not confirm who sent it (it may still be genuine)',
@@ -95,6 +97,9 @@ test('a held message says why, and what a coach can do about it where that is op
             'Could not confirm who sent it (it may still be genuine)',
             'The technical lines at its top are not written the way mail programs write them. '
             + 'Unless you expect it, ask the person it names before you deliver it.'],
+        [{ reason: 'unverified-sender' },
+            'Could not confirm who sent it (it may still be genuine)',
+            'If you are sure that it is from the person it names, deliver it.'],
         [{ reason: 'no-working-address' },
             'Delivery to everyone on this list is stopped',
             'Every address has failed, or has reported the team\'s mail as unwanted. '
@@ -121,9 +126,19 @@ test('a message held for something else says so when it could not be confirmed w
         const advice = reason => heldReason({ reason, from: 'morgan@example.com', senderCheck }).advice;
         assert.equal(advice('unknown-sender'), `${doubt} If you know the address, add it with the form below.`);
         assert.equal(advice('not-allowed-to-post'), doubt);
-        assert.equal(advice('list-disabled'), doubt);
+        assert.equal(advice('list-disabled'), `${doubt} The message can be delivered once the list is turned on.`);
         assert.equal(advice('team-hourly-limit'), `${doubt} The message can be delivered once an hour has passed.`);
     }
+    // One whose headers are out of the ordinary, too: the address on its row
+    // may not be its writer's, so the form is not where to put it.
+    const odd = 'The technical lines at its top are not written the way mail programs write them. '
+        + 'Unless you expect it, ask the person it names before you deliver it.';
+    const advice = (reason, senderCheck = 'unverified') => heldReason({ reason, from: 'morgan@example.com', senderCheck, oddHeaders: true }).advice;
+    assert.equal(advice('unknown-sender'), `${doubt} ${odd}`);
+    assert.equal(advice('not-allowed-to-post'), `${doubt} ${odd}`);
+    assert.equal(advice('team-daily-limit'), `${doubt} ${odd} The message can be delivered once a day has passed.`);
+    assert.equal(advice('unverified-sender'), odd);
+    assert.equal(advice('dmarc-fail', 'fail'), odd);
     // Whatever it is held for: the row says it, and says it once.
     const said = item => Object.values(heldReason(item)).join(' ')
         .match(/could not be confirmed who sent it|Could not confirm who sent it|Possible spoof/g) || [];
@@ -134,6 +149,19 @@ test('a message held for something else says so when it could not be confirmed w
         for (const senderCheck of ['pass', null, undefined]) {
             assert.equal(said({ reason, senderCheck }).length, 0, `${reason}, ${senderCheck}`);
         }
+    }
+});
+
+test('a message held for something else says so when its sender is not in the directory', () => {
+    const stranger = 'The sender is not in the directory.';
+    assert.equal(heldReason({ reason: 'list-disabled', knownSender: false, senderCheck: 'pass' }).advice,
+        `${stranger} The message can be delivered once the list is turned on.`);
+    assert.equal(heldReason({ reason: 'list-disabled', knownSender: false, senderCheck: 'unverified' }).advice,
+        `${stranger} It could not be confirmed who sent it. The message can be delivered once the list is turned on.`);
+    for (const reason of [...serverReasons(), 'something-new']) {
+        const says = knownSender => heldReason({ reason, knownSender, senderCheck: 'pass' }).advice.includes(stranger);
+        assert.equal(says(false), reason !== 'unknown-sender', `${reason}: its label says it, or the line below`);
+        for (const knownSender of [true, null, undefined]) assert.equal(says(knownSender), false, `${reason}, ${knownSender}`);
     }
 });
 
