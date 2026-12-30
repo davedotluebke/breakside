@@ -950,6 +950,48 @@ mostly earns that; the app *shell* does not. Four problems, roughly by severity:
       could keep the stored entries it does not know when it saves; the care it
       needs is that an entry another tab has just sent does not come back.
 
+- [ ] **A player whom another coach took off comes back.** A refresh adds
+      players to a device's roster and never takes one off (`syncUserTeams()`,
+      `store/sync.js`). So a second coach's device goes on showing the player,
+      and its next change to the team puts them back on the stored roster, for
+      everybody. A refresh could take off whoever is no longer in the stored
+      team's `playerIds`, provided the answer cannot be from before a change
+      made on this device (`answerMayPredateChange()`). Go by the team's
+      `playerIds`, not by the answer that lists its players: that one leaves
+      out a player whose own record has not arrived yet. A player added here
+      whose upload was refused must not vanish either. And not before every
+      coach's app has the refresh that leaves a waiting change alone: an older
+      one can still store a team that is a player short. Today the next change
+      from another device puts that player back; a refresh that takes players
+      off would drop them there as well.
+
+- [ ] **Times from the server carry no time zone.** The server writes them with
+      `datetime.now().isoformat()` (`storage/entity_store.py`), and the app
+      reads them as local ones (`new Date(...)` in `syncUserTeams()`). East of
+      the server they look older than they are: what another coach changed on a
+      player, or in a team's settings, is not taken over by a device that
+      changed the same one within the hours of the difference, and its next
+      change then writes over it. (West of the server they look newer, which a
+      refresh allows for.) The repair has two halves: times with a zone from
+      the server, and the old ones read as being in the server's zone.
+
+- [ ] **A refresh undoes a team icon that is loaded or removed but not saved.**
+      Team Settings changes the icon on the team itself as soon as it is loaded
+      or removed (`fetchAndCacheIcon()` and `clearTeamIcon()`,
+      `teams/teamSettings.js`), before Save. A refresh in between brings the
+      stored icon back, and Save then uploads that one. The dialog could keep
+      the new icon to itself until Save.
+
+- [ ] **A refresh clears the ticks on the roster screen.** When the check for
+      updates finds some, the refresh that follows draws the roster again
+      (`pollRosterOnce()`, `teams/rosterManagement.js`; `autoSyncOnce()`,
+      `store/sync.js`), with new boxes that are not ticked. The button for a new
+      line goes by the ticks on the screen (`addNewLine()`), so a line can be
+      saved with only the players ticked since then. This follows any change
+      within one interval, this device's own included. The roster could be
+      drawn again only when the refresh changed something (`synced`, `updated`
+      and `players` of its result), and keep the ticks when it is.
+
   **Worth knowing about the upgrade path generally:** upgrading does *not* itself
   delete data. `forceAppUpdate()` clears Cache Storage only, and the SW's
   `activate` handler deletes stale *caches*, never localStorage. The risk is

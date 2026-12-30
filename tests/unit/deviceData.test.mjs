@@ -17,6 +17,7 @@ import { dirname, join } from 'node:path';
 
 import {
     makeDeviceData, onArrival, takeOverQuestion, leaveQuestion, storedChanges, waitingElsewhere, aboutSetAside,
+    isNobodys,
     OWNER_KEY, NOBODY, LOCAL_DATA_KEYS, LEGACY_DATA_KEYS, PERSONAL_KEYS, SYNC_QUEUE_KEY, DEAD_LETTER_KEY,
     CLIPS_DATABASE, CLIPS_USED_KEY, SETTINGS_KEY, KEEP_CLIPS_SETTING,
 } from '../../auth/deviceData.js';
@@ -194,6 +195,20 @@ test('a device stamped as nobody\'s is another\'s to every account', () => {
     // An account whose id is the word itself is not a thing; no id is.
     assert.equal(device.whose(''), 'another');
     assert.equal(device.whose(null), 'another');
+});
+
+test('a device is nobody\'s from a sign-out until an account has it', () => {
+    const { device, storage } = harness(usedDevice({ owner: ALICE }));
+    assert.equal(isNobodys(storage), false);
+    device.leave({ userId: ALICE });
+    assert.equal(isNobodys(storage), true);
+    device.takeOver(BOB);
+    assert.equal(isNobodys(storage), false);
+});
+
+test('a device without a stamp, or one that cannot be read, is not nobody\'s', () => {
+    assert.equal(isNobodys(fakeStorage()), false);
+    assert.equal(isNobodys({ getItem: () => { throw new Error('blocked'); } }), false);
 });
 
 test('an empty stamp is no stamp', () => {

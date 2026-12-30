@@ -13,6 +13,9 @@
  *   and add a pickup → both on the Line tab, both on the server; the game's
  *   snapshot grew to list the pickup (Review lists the snapshot).
  * The menu item stays hidden in a game outside an event.
+ *
+ * And a new event starts with everyone on the team, however slowly the last
+ * player added reaches the server (teams/eventDialogs.js freshPlayerIds).
  */
 import { test, expect, Page } from '@playwright/test';
 import { TEST_PARAMS, BACKEND_URL } from '../helpers/constants';
@@ -37,9 +40,10 @@ const ROSTER = [
 test.describe.configure({ timeout: 120_000 });
 
 /** A team name nobody has used on this backend yet (a retry would find the
- *  previous attempt's team of the same name). */
+ *  previous attempt's team of the same name, and so would another worker's
+ *  test that began in the same millisecond). */
 function uniqueTeamName(base: string) {
-  return `${base} ${Date.now().toString(36)}`;
+  return `${base} ${Date.now().toString(36)}-${test.info().workerIndex}`;
 }
 
 async function goToTeams(page: Page) {
@@ -113,6 +117,17 @@ async function saveAndReturn(page: Page) {
   await expect(page.locator('#eventRosterScreen')).toBeHidden();
 }
 
+/** Player ids are `{name}-{hash}`: the names, sorted. */
+function playerNames(ids: string[]) {
+  return ids.map(id => id.replace(/-[^-]*$/, '')).sort();
+}
+
+/** Whether an upload of a team is still on this device's queue. */
+function teamUploadWaiting(page: Page) {
+  return page.evaluate(() => JSON.parse(localStorage.getItem('breakside_sync_queue') || '[]')
+    .some((item: { type: string }) => item.type === 'team'));
+}
+
 async function serverEvent(page: Page, eventId: string) {
   const resp = await page.request.get(`${BACKEND_URL}/api/events/${eventId}`, { headers: coachHeaders(COACH) });
   expect(resp.ok(), `GET event ${eventId}`).toBeTruthy();
@@ -123,6 +138,79 @@ async function serverGame(page: Page, gameId: string) {
   const resp = await page.request.get(`${BACKEND_URL}/api/games/${gameId}`, { headers: coachHeaders(COACH) });
   return resp.ok() ? resp.json() : null;
 }
+
+test.describe('the players a new event starts with', () => {
+  // The team list hands the New Event dialog the team as it was last drawn.
+  // The upload that carries Dana is held back until the dialog is open, so
+  // that copy is without her in every case. `read` is what becomes of the
+  // question for the stored team when the event is made.
+  const FIRST_THREE = ['Alice', 'Bob', 'Charlie'];
+  const EVERYONE = [...FIRST_THREE, 'Dana'];
+  const cases = [
+    { name: 'her upload is still waiting', landed: false, read: 'answered' },
+    { name: 'her upload arrived while the dialog was open', landed: true, read: 'answered' },
+    { name: 'it arrived, but the team cannot be read', landed: true, read: 'refused' },
+    { name: 'it arrived, but the answer takes too long', landed: true, read: 'left open' },
+  ];
+  for (const { name, landed, read } of cases) {
+    test(`everyone on the team: ${name}`, async ({ page }) => {
+      TEAM = uniqueTeamName('New Event Test Team');
+      let teamId = '';
+      let letDanaThrough = () => {};
+      const danaMayGo = new Promise<void>(resolve => { letDanaThrough = resolve; });
+      await page.route(/\/api\/teams$/, async route => {
+        if (route.request().method() === 'POST') {
+          const team = route.request().postDataJSON();
+          teamId = team.id;
+          if (playerNames(team.playerIds).includes('Dana')) await danaMayGo;
+        }
+        await route.continue();
+      });
+
+      const storedNames = async () => {
+        const resp = await page.request.get(`${BACKEND_URL}/api/teams/${teamId}`, { headers: coachHeaders(COACH) });
+        return resp.ok() ? playerNames((await resp.json()).playerIds) : [];
+      };
+
+      await goToTeams(page);
+      await createTeam(page, TEAM);
+      await openEditRoster(page);
+      for (const p of ROSTER.slice(0, 3)) await addPlayer(page, p.name, p.number, p.gender);
+      await expect.poll(storedNames, { message: 'the first three never arrived', timeout: 15_000 }).toEqual(FIRST_THREE);
+      await addPlayer(page, ROSTER[3].name, ROSTER[3].number, ROSTER[3].gender);
+      await backToStartGame(page);
+      await page.click('#backFromStartGameBtn');
+      await expect(page.locator('#selectTeamScreen')).toBeVisible({ timeout: 10_000 });
+      await expandCard(page);
+      await card(page).locator('.new-event-btn').click();
+      await expect(page.locator('#createEventModal')).toBeVisible();
+      await page.fill('#newEventName', EVENT);
+
+      if (landed) {
+        letDanaThrough();
+        await expect.poll(() => teamUploadWaiting(page), { message: 'the team upload never finished', timeout: 15_000 }).toBe(false);
+        expect(await storedNames()).toEqual(EVERYONE);
+      } else {
+        expect(await teamUploadWaiting(page)).toBe(true);
+        expect(await storedNames()).toEqual(FIRST_THREE);
+      }
+      await page.route(new RegExp(`/api/teams/${teamId}$`), async route => {
+        if (read === 'answered') await route.continue();
+        if (read === 'refused') await route.fulfill({ status: 503, body: '' });
+      });
+
+      const [created] = await Promise.all([
+        page.waitForResponse(r => /\/api\/events$/.test(r.url()) && r.request().method() === 'POST'),
+        page.click('#createEventBtn'),
+      ]);
+      expect(created.ok()).toBeTruthy();
+      const { event } = await created.json();
+      expect(playerNames(event.roster.playerIds)).toEqual(EVERYONE);
+      await expect(page.locator('#createEventModal')).toHaveCount(0, { timeout: 10_000 });
+      letDanaThrough();
+    });
+  }
+});
 
 test.describe('event roster from the in-game menu', () => {
   test('uncheck, re-check and add a pickup without leaving the game', async ({ page }) => {
@@ -202,6 +290,49 @@ test.describe('event roster from the in-game menu', () => {
         { message: 'the grown snapshot never reached the server', timeout: 20_000, intervals: [250] },
       )
       .toEqual(['Alice', 'Bob', 'Charlie', 'Dana', 'Zed']);
+  });
+
+  // The table is drawn once the event's games have loaded, which takes a while
+  // on a slow connection. Until then the one from last time must not stand
+  // there: a box in it can show a tick that was never saved.
+  test('opened again, it does not show what was changed and not saved last time', async ({ page }) => {
+    TEAM = uniqueTeamName('Event Roster Test Team');
+    await goToTeams(page);
+    await createTeam(page, TEAM);
+    await openEditRoster(page);
+    await addPlayer(page, 'Alice', '7', 'FMP');
+    await addPlayer(page, 'Bob', '11', 'MMP');
+    await backToStartGame(page);
+    await page.click('#backFromStartGameBtn');
+    await expandCard(page);
+    await card(page).locator('.new-event-btn').click();
+    await page.fill('#newEventName', EVENT);
+    await page.click('#createEventBtn');
+    await expect(page.locator('#createEventModal')).toHaveCount(0, { timeout: 10_000 });
+    await (await eventCard(page)).locator('.event-new-game-btn').click();
+    await expect(page.locator('#startGameSubscreen')).toBeVisible({ timeout: 10_000 });
+    await startGame(page, 'offense');
+    const gameId = await page.evaluate(() => (window as any).currentGame().id as string);
+    await waitForGameOnServer(page.request, gameId, COACH);
+
+    await openEventRosterFromMenu(page);
+    await rosterRow(page, 'Bob').locator('input[type="checkbox"]').uncheck();
+    await page.click('#backFromEventRosterBtn');
+    await expect(page.locator('.game-screen-container')).toBeVisible({ timeout: 10_000 });
+
+    let gamesArrive = () => {};
+    const arrived = new Promise<void>(resolve => { gamesArrive = resolve; });
+    await page.route(`${BACKEND_URL}/api/games/${gameId}`, async (route) => {
+      if (route.request().method() === 'GET') await arrived;
+      await route.continue();
+    });
+    await page.click('#gameMenuBtn');
+    await page.click('#menuEventRoster');
+    await expect(page.locator('#eventRosterHeader')).toContainText('Loading');
+    await expect(rosterRow(page, 'Bob')).toHaveCount(0);
+
+    gamesArrive();
+    await expect(rosterRow(page, 'Bob').locator('input[type="checkbox"]')).toBeChecked();
   });
 
   test('the menu item is only offered in an event game', async ({ page }) => {

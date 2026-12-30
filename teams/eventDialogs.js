@@ -4,9 +4,10 @@
  */
 import {
     authFetch, API_BASE_URL, updateEventOnCloud, deleteEventFromCloud,
-    listServerGames, updateGamePhase, getEventFromCloud,
+    listServerGames, updateGamePhase, getEventFromCloud, loadTeamFromCloud,
+    hasPendingSync,
 } from '../store/sync.js';
-import { setCurrentEvent, deserializeTournamentEvent } from '../store/storage.js';
+import { teams, setCurrentEvent, deserializeTournamentEvent } from '../store/storage.js';
 import { showScreen } from '../screens/navigation.js';
 import { selectCloudTeam, populateCloudTeamsAndGames } from './teamList.js';
 import { showEventRosterUI } from './eventRoster.js';
@@ -89,7 +90,7 @@ function showCreateEventDialog(team) {
                 playersPerSide: parseInt(playerCountInput.value) || 7
             },
             roster: {
-                playerIds: team.playerIds || [],
+                playerIds: [],  // everyone on the team, filled in below
                 pickupPlayers: []
             }
         };
@@ -99,6 +100,7 @@ function showCreateEventDialog(team) {
         btn.textContent = 'Creating...';
 
         try {
+            eventData.roster.playerIds = await freshPlayerIds(team);
             const response = await authFetch(`${API_BASE_URL}/api/events`, {
                 method: 'POST',
                 body: JSON.stringify(eventData)
@@ -424,6 +426,36 @@ async function freshEvent(event) {
     } catch (error) {
         console.warn('Could not refresh event; using the team list copy:', error);
         return event;
+    }
+}
+
+// How long a new event waits for the stored team before it goes by the copy
+// on this device.
+const TEAM_READ_LIMIT_MS = 5000;
+
+/**
+ * The ids of everyone on the team, for an event that starts with all of them.
+ * The team list hands its buttons the team from its last draw, too: a player
+ * added just before it, whose upload had not arrived yet, is not in that copy,
+ * and an event made from it went without them until somebody ticked them.
+ * While an upload of the team is waiting, this device's copy is what the
+ * server is about to have. Otherwise the stored team is read again, which also
+ * has whoever another coach added; if it cannot be read, or not in time, this
+ * device's copy has to do.
+ */
+async function freshPlayerIds(team) {
+    const onDevice = teams.find(t => t.id === team.id) || team;
+    if (hasPendingSync('team', team.id)) return onDevice.playerIds || [];
+    try {
+        const stored = await Promise.race([
+            loadTeamFromCloud(team.id),
+            new Promise((_, reject) => setTimeout(
+                () => reject(new Error('No answer in time')), TEAM_READ_LIMIT_MS)),
+        ]);
+        return stored.playerIds || [];
+    } catch (error) {
+        console.warn('Could not refresh team; using the copy on this device:', error);
+        return onDevice.playerIds || [];
     }
 }
 

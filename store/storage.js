@@ -22,6 +22,7 @@ import { normalizePointTimers } from './pointTimerNormalizer.js';
 import { isScrimmageGame, squadRoster } from './scrimmage.js';
 import { normalizeRules, recountScores } from './scrimmageRules.js';
 import { normalizeGameInfo, applyGameInfo } from './gameInfo.js';
+import { isNobodys } from '../auth/deviceData.js';
 
 /**
  * Serialize an event to JSON
@@ -314,6 +315,11 @@ async function requestPersistentStorage() {
  * must not be re-synced into existence.
  */
 function saveAllTeamsData({ syncCurrentGame = true } = {}) {
+    // Somebody has signed out and nobody has signed in since: this page is on
+    // its way out. What it was still waiting for, such as the answer to a
+    // refresh, must not put the teams back on the device.
+    if (isNobodys(localStorage) && !window.breakside?.auth?.isAuthenticated?.()) return;
+
     // Serialize each team in the global teams array
     const serializedTeams = teams.map(team => JSON.parse(serializeTeam(team)));
 

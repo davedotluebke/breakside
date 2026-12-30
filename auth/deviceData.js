@@ -17,9 +17,10 @@
  *   3. Leaving on purpose (Sign Out, Switch account, deleting the account)
  *      ends the session on the device for certain (endSession), then removes
  *      the copy with what else on the device is one person's (leave), and
- *      stamps the device as nobody's. Whatever a page still open in another
- *      tab writes back after that falls under rule 2 for whoever signs in
- *      next, the same account included.
+ *      stamps the device as nobody's. The app saves no teams on such a
+ *      device while nobody is signed in (isNobodys). Whatever a page still
+ *      open in another tab writes back all the same falls under rule 2 for
+ *      whoever signs in next, the same account included.
  *
  * What "one person's" covers besides the copy: the cached team icons, an
  * unsent feedback draft, the note an invite page leaves for its own return,
@@ -36,6 +37,20 @@ export const OWNER_KEY = 'breakside_local_data_owner';
 
 /** The stamp left by leaving on purpose: no account may claim what is found under it. */
 export const NOBODY = 'nobody';
+
+/**
+ * Whether the device was left on purpose, and no account has it since.
+ *
+ * @param {Storage} storage
+ */
+export function isNobodys(storage) {
+    try {
+        return storage.getItem(OWNER_KEY) === NOBODY;
+    } catch (e) {
+        // A browser that lets no page read has no stamp to go by.
+        return false;
+    }
+}
 
 /** Changes waiting to be sent, and the ones set aside after errors (store/sync.js). */
 export const SYNC_QUEUE_KEY = 'breakside_sync_queue';

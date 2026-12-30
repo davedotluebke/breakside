@@ -121,6 +121,11 @@ function showEventRosterUI(event, { returnTo = 'selectTeamScreen' } = {}) {
             : `${event.name} — Roster + Stats`;
     }
 
+    // The table is drawn once the event's games have loaded. Until then the
+    // one from the last visit must not stand there: its boxes can show ticks
+    // that were never saved, or those of another event.
+    document.getElementById('eventRosterList')?.replaceChildren();
+
     showScreen('eventRosterScreen');
     renderEventRosterTable();
 }

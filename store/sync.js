@@ -221,6 +221,14 @@ const DEAD_LETTER_KEY = 'syncDeadLetter';
 let isOnline = navigator.onLine;
 let isSyncing = false;
 let syncQueue = loadSyncQueue();
+// When this device last learned that a change to an entity was stored, by type
+// and id, on the performance.now() clock (answerMayPredateChange).
+const lastStoredAt = new Map();
+// Players taken off a team on this device, as `{teamId}:{playerId}`
+// (notePlayerTakenOff).
+const takenOffHere = new Set();
+// Teams erased on this device, by id. An answer that lists one is from before.
+const teamsErasedHere = new Set();
 
 // The queue sends nothing before this moment, on the performance.now() clock.
 // Set when a server asks for a wait (holdSyncQueueAsAsked); 0, or in the
@@ -320,6 +328,54 @@ function getPendingSyncCount() {
  */
 function hasPendingSync(type, id) {
     return syncQueue.some(item => item.type === type && item.id === id);
+}
+
+/** Note that a change to an entity made on this device is stored by now. */
+function noteStored(type, id) {
+    lastStoredAt.set(`${type}:${id}`, performance.now());
+}
+
+/**
+ * Whether the server's answer to a question asked at `askedAt`
+ * (performance.now()) can be from before a change to the entity made on this
+ * device. It can, unless this device knew by then that the change was stored:
+ * the change may be waiting still, or its upload and the question crossed. The
+ * `updatedAt` in the answer does not tell. Adding a player to a team or taking
+ * one off leaves the one on this device at its old value, and so does every
+ * upload (syncTeamToCloud). And the server writes its times without a time
+ * zone, which are read as local ones here: to a device west of the server,
+ * they look hours newer than they are.
+ */
+function answerMayPredateChange(type, id, askedAt) {
+    return hasPendingSync(type, id) || (lastStoredAt.get(`${type}:${id}`) ?? -Infinity) >= askedAt;
+}
+
+/**
+ * See to it that the next check for updates finds some. A check notes the
+ * server's state as seen before the refresh has asked for it (checkForUpdates):
+ * what the refresh then leaves out, or does not get, would not be asked for
+ * again until something else changed.
+ */
+function askAgain() {
+    lastSyncCheck.latestUpdate = null;
+}
+
+/**
+ * Leave out a part of an answer that can be from before a change made here.
+ * What another coach changed can be in it, too.
+ */
+function passOver(what) {
+    log(`⏭️ Passing over ${what}: the answer can be from before a change made here`);
+    askAgain();
+}
+
+/**
+ * Note that a player was taken off a team on this device. An answer from
+ * before that still lists them, and without this note syncUserTeams could not
+ * tell them from a player another coach has just added.
+ */
+function notePlayerTakenOff(teamId, playerId) {
+    takenOffHere.add(`${teamId}:${playerId}`);
 }
 
 // After this many failed attempts a queue item is assumed to be permanently
@@ -553,6 +609,7 @@ async function processSyncQueue() {
             const superseded = syncQueue.some(qItem =>
                 qItem !== item && qItem.type === item.type && qItem.id === item.id);
             syncQueue = syncQueue.filter(qItem => qItem !== item);
+            noteStored(item.type, item.id);
             saveSyncQueue();
 
             // Clear _localOnly flag from local storage (and the pending
@@ -1076,6 +1133,12 @@ function clearLocalOnlyFlag(type, id) {
  *            localPlayers: number, deadLetter: number}}
  */
 function purgeErasedPlayerFromSync(playerId, playerNames) {
+    // The erase took the player off every team, and that is stored by now.
+    for (const team of teams) {
+        notePlayerTakenOff(team.id, playerId);
+        noteStored('team', team.id);
+    }
+
     const result = purgePlayerFromQueue(syncQueue, playerId, playerNames);
     syncQueue = result.queue;
     saveSyncQueue();
@@ -1106,6 +1169,8 @@ function purgeErasedPlayerFromSync(playerId, playerNames) {
  * @returns {{dropped: number, localTeams: number, localGames: number, deadLetter: number}}
  */
 function purgeErasedTeamFromSync(teamId, gameIds = []) {
+    teamsErasedHere.add(teamId);
+
     // Anything this device queued for the team's games counts too, even if the
     // caller could not name it — the payloads carry teamId.
     const known = new Set(gameIds || []);
@@ -2286,7 +2351,8 @@ async function deleteGameFromCloud(gameId) {
 /**
  * Sync teams the user has access to from the server.
  * Called after login to pull down any teams the user is a member of.
- * Also syncs players for each team.
+ * Also syncs players for each team. A change made on this device is not undone
+ * by an answer from before it (answerMayPredateChange).
  * @returns {Promise<object>} Result with synced teams count
  */
 async function syncUserTeams() {
@@ -2305,11 +2371,13 @@ async function syncUserTeams() {
     
     try {
         // Fetch teams the user has access to
+        const askedAt = performance.now();
         const response = await authFetch(`${API_BASE_URL}/api/auth/teams`);
         
         if (!response.ok) {
             if (response.status === 401) {
                 log('👤 Auth expired, skipping team sync');
+                askAgain();
                 return { success: false, error: 'Auth expired' };
             }
             throw new Error(`Failed to fetch user teams: ${response.statusText}`);
@@ -2325,7 +2393,7 @@ async function syncUserTeams() {
         let playersCount = 0;
         
         for (const { team: serverTeam, role } of serverTeams) {
-            if (!serverTeam || !serverTeam.id) continue;
+            if (!serverTeam || !serverTeam.id || teamsErasedHere.has(serverTeam.id)) continue;
             
             // Check if we have this team locally (by ID)
             const localTeamIndex = teams.findIndex(t => t.id === serverTeam.id);
@@ -2387,7 +2455,12 @@ async function syncUserTeams() {
                     (!localTeam.iconUrl && serverTeam.iconUrl)
                 );
                 
-                if (serverUpdated > localUpdated) {
+                if (answerMayPredateChange('team', serverTeam.id, askedAt)) {
+                    // Taking this over would undo the change on this device,
+                    // and the next upload would carry the loss to the server:
+                    // a player just added was gone from the stored team.
+                    passOver(`team ${serverTeam.name}`);
+                } else if (serverUpdated > localUpdated) {
                     log(`🔄 Updating team: ${serverTeam.name} (server is newer)`);
                     
                     // Update local team with server data
@@ -2435,6 +2508,7 @@ async function syncUserTeams() {
             // Always fetch players for this team to check for updates
             if (localTeam) {
                 try {
+                    const playersAskedAt = performance.now();
                     const playersResponse = await authFetch(`${API_BASE_URL}/api/teams/${serverTeam.id}/players`);
                     if (playersResponse.ok) {
                         const playersData = await playersResponse.json();
@@ -2447,6 +2521,16 @@ async function syncUserTeams() {
                             // Merge players - add new ones, update existing ones
                             for (const serverPlayer of serverPlayers) {
                                 let existingIndex = localTeam.teamRoster.findIndex(p => p.id === serverPlayer.id);
+
+                                if (existingIndex === -1
+                                        && takenOffHere.has(`${serverTeam.id}:${serverPlayer.id}`)
+                                        && answerMayPredateChange('team', serverTeam.id, playersAskedAt)) {
+                                    // Taken off here, and the answer can be
+                                    // from before that: not somebody another
+                                    // coach has added.
+                                    passOver(`player ${serverPlayer.name}`);
+                                    continue;
+                                }
 
                                 if (existingIndex === -1) {
                                     // Unstable-id fallback: legacy rosters stored
@@ -2480,6 +2564,11 @@ async function syncUserTeams() {
                                     const localPlayerUpdated = new Date(existingPlayer.updatedAt || 0);
                                     
                                     if (serverPlayerUpdated > localPlayerUpdated) {
+                                        if (answerMayPredateChange('player', serverPlayer.id, playersAskedAt)) {
+                                            passOver(`player ${serverPlayer.name}`);
+                                            continue;
+                                        }
+
                                         // Preserve local stats that aren't synced
                                         const localStats = {
                                             totalPointsPlayed: existingPlayer.totalPointsPlayed,
@@ -2512,9 +2601,12 @@ async function syncUserTeams() {
                             // Update playerIds to match
                             localTeam.playerIds = localTeam.teamRoster.map(p => p.id);
                         }
+                    } else {
+                        askAgain();
                     }
                 } catch (playerError) {
                     console.warn(`Failed to sync players for team ${serverTeam.name}:`, playerError);
+                    askAgain();
                 }
             }
         }
@@ -2539,6 +2631,7 @@ async function syncUserTeams() {
         
     } catch (error) {
         console.error('❌ Failed to sync user teams:', error);
+        askAgain();
         return { success: false, error: error.message };
     }
 }
@@ -2876,6 +2969,9 @@ function clearSyncData() {
     localPlayers = newIdTable();
     localTeams = newIdTable();
     localGames = newIdTable();
+    lastStoredAt.clear();
+    takenOffHere.clear();
+    teamsErasedHere.clear();
     
     // Clear from localStorage. The dead-letter list is part of this: each
     // quarantined entry is a full team/player/game payload — precisely the
@@ -2928,8 +3024,8 @@ export {
     clearLocalOnlyFlag,
     createPlayerOffline, syncPlayerToCloud, loadPlayerFromCloud,
     listCloudPlayers, deletePlayerFromCloud,
-    createTeamOffline, syncTeamToCloud, loadTeamFromCloud, listCloudTeams,
-    deleteTeamFromCloud,
+    createTeamOffline, syncTeamToCloud, notePlayerTakenOff, loadTeamFromCloud,
+    listCloudTeams, deleteTeamFromCloud,
     syncEventToCloud, createEventOnCloud, updateEventOnCloud,
     deleteEventFromCloud, listTeamEvents, getEventFromCloud, updateGamePhase,
     generateGameId, createGameOffline, prepareGameForSync, syncGameToCloud,
