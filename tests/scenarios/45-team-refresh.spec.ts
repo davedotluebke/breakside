@@ -125,6 +125,21 @@ async function confirmErase(page: Page) {
   await page.click('#eraseCancelBtn');
 }
 
+const rosterRow = (page: Page, name: string) => page.locator('#rosterList tr', { hasText: name });
+const tickBox = (page: Page, name: string) => rosterRow(page, name).locator('input[type="checkbox"]');
+
+/** Make a line of the players who are ticked, as a coach does it. */
+async function createLine(page: Page, name: string) {
+  await page.fill('.line-name-input', name);
+  await page.click('.add-line-button');
+}
+
+/** The team's lines with their players, as this device has them. */
+function linesHere(page: Page, teamId: string): Promise<string[]> {
+  return page.evaluate(id => (window as any).teams.find((t: any) => t.id === id)
+    .lines.map((line: any) => `${line.name}: ${line.players.join(', ')}`), teamId);
+}
+
 const refresh = (page: Page) => page.evaluate(() => (window as any).syncUserTeams());
 
 /** What the app does at every refresh interval: it refreshes if a quick check finds updates. */
@@ -441,5 +456,32 @@ test.describe('a refresh of the teams', () => {
       await refreshIfDue(page);
       return rosterHere(page, teamId);
     }).toEqual(['Alice 9']);
+  });
+
+  test('does not take away a line that was just made', async ({ page }) => {
+    const teamId = await teamWithAlice(page);
+    await tickBox(page, 'Alice').check();
+    await createLine(page, 'Handlers');
+    await everythingStored(page);
+    await makeStoredTeamNewer(page, teamId);
+
+    await refresh(page);
+    expect(await linesHere(page, teamId)).toEqual(['Handlers: Alice']);
+  });
+
+  test('does not bring back a line that was just deleted', async ({ page }) => {
+    const teamId = await teamWithAlice(page);
+    await storeElsewhere(page, teamId, [], { lines: [{ name: 'Handlers', players: ['Alice'], lastUsed: null }] });
+    await refresh(page);
+    expect(await linesHere(page, teamId)).toEqual(['Handlers: Alice']);
+
+    await page.click('.delete-line-button');
+    await page.check('#line-0');
+    await page.click('.delete-line-dialog .delete');
+    await everythingStored(page);
+    await makeStoredTeamNewer(page, teamId);
+
+    await refresh(page);
+    expect(await linesHere(page, teamId)).toEqual([]);
   });
 });

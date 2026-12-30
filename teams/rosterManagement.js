@@ -1042,7 +1042,23 @@ function addNewLine() {
     if (lineNameInput) {
         lineNameInput.value = '';
     }
+    storeLines();
+}
+
+/**
+ * Store the team after a change to its lines, and show its roster. The lines
+ * are part of the stored team: a change that is made only here is undone by
+ * the next refresh that takes the stored team over.
+ *
+ * During a game it stays on this device all the same. The teams are not
+ * refreshed then (pollRosterOnce), and an upload carries the whole team: it
+ * would undo what another coach has changed since the game began.
+ */
+function storeLines() {
     saveAllTeamsData();
+    const game = currentGame();
+    const duringGame = game && !game.gameEndTimestamp;
+    if (currentTeam.id && !duringGame) syncTeamToCloud(currentTeam);
     updateTeamRosterDisplay();
 }
 
@@ -1123,8 +1139,7 @@ function showDeleteLineDialog() {
         if (selectedRadio) {
             const index = parseInt(selectedRadio.value);
             currentTeam.lines.splice(index, 1);
-            saveAllTeamsData();
-            updateTeamRosterDisplay();
+            storeLines();
         }
         document.body.removeChild(overlay);
     });
