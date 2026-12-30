@@ -212,7 +212,7 @@ function renderAddresses() {
     return `
         <div class="settings-section">
             <h3>Addresses</h3>
-            <p class="section-description">Mail sent to these addresses from anyone in the directory is relayed to the people on that list. Mail from anyone else is held for your review. Mail that names someone in the directory can be held too, for instance when it cannot be confirmed who sent it.</p>
+            <p class="section-description">Mail sent to these addresses from anyone who is active in the directory is relayed to the people on that list. Mail from anyone else is held for your review. Mail that names someone in the directory can be held too, for instance when it cannot be confirmed who sent it.</p>
             ${row('Everyone', a.all, 'all')}
             ${a.apex && a.apex !== a.all ? row('Short form', a.apex) : ''}
             ${row('Parents', a.parents, 'parents')}
@@ -1174,6 +1174,10 @@ async function onContentClick(event) {
             reportRelease(r);
             await refreshQuiet();
         } else if (action === 'release-add') {
+            // This press may have left a field that this very address was
+            // typed into. Once that is saved, the row says who has it.
+            await pendingSave;
+            if (contactWith(button.dataset.from)) return;
             const kind = prompt(`Add ${button.dataset.from} to the directory as which role?\n\nType: parent, manager or other`, 'parent');
             if (kind === null) return;
             const kinds = { parent: 'guardian', guardian: 'guardian', manager: 'manager', other: 'other' };

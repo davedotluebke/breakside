@@ -294,6 +294,35 @@ test.describe('held messages', () => {
     await expect(other, 'a row that says the same as before is not drawn again').toHaveAttribute('data-test-same-row', '');
   });
 
+  test('Add & deliver waits for an address that is being saved, and adds nobody twice', async ({ page, request }) => {
+    const slug = await teamWithLists(page);
+    await receive(request, `${slug}@${DOMAIN}`, 'Practice');
+    await openEmailLists(page);
+    await page.locator('[data-section="directory"] .member-item', { hasText: 'nora@example.com' })
+      .locator('[data-action="edit-contact"]').click();
+    const message = page.locator('.mail-held');
+    await expect(message.locator('[data-action="release-add"]')).toHaveCount(1);
+    await page.route(/\/mail\/contacts\//, async route => {
+      await new Promise(done => setTimeout(done, 400));
+      await route.continue();
+    });
+    const asked: string[] = [];
+    page.on('dialog', dialog => { asked.push(dialog.message()); return dialog.dismiss(); });
+
+    // The press leaves the field, which saves it, and is on the button too.
+    await page.locator('.mail-contact-editor input[name="emails"]').fill(`nora@example.com, ${STRANGER.email}`);
+    await message.locator('[data-action="release-add"]').click();
+    await expect(message.locator('.mail-reason')).toHaveText('Sender was not active in the directory when it came');
+    await expect(message.locator('[data-action="release-add"]')).toHaveCount(0);
+    // The screen takes the next press only once it is done with that one.
+    await expect(async () => {
+      await message.locator('[data-action="preview-held"]').click();
+      await expect(message.locator('.mail-held-preview')).toHaveText('Is practice on tonight?', { timeout: 500 });
+    }).toPass({ timeout: 10_000 });
+    expect(asked, 'no question which role to add them as').toEqual([]);
+    await expect(page.locator('[data-section="directory"] .member-item', { hasText: STRANGER.email })).toHaveCount(1);
+  });
+
   test('a delivery the server will not make: its sentence, and the message stays', async ({ page, request }) => {
     const slug = await teamWithLists(page);
     expect(await receive(request, `players-${slug}@${DOMAIN}`, 'Practice')).toMatchObject([{ reason: 'list-disabled' }]);
