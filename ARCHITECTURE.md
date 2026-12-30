@@ -2283,6 +2283,24 @@ When online:
 6. Diverged copies: the most recent play wins, the other is backed up (below)
 ```
 
+**What an answer means to the queue.** `processSyncQueue` (`store/sync.js`) sends the queued changes one at a time, and stops at the first that is not stored. What happens to that change depends on the answer (`store/syncQueuePolicy.js`, a pure module):
+
+- **2xx**: stored. The change leaves the queue.
+- **429, 502, 503 or 504**: a request to wait, from a server that asks a client to slow down or from one that cannot answer just now. The change keeps its place and all of its tries, and the app stays online. The queue holds off for the answer's `Retry-After` (whole seconds or an HTTP date, kept between 1 and 120 seconds), or, without one it can use, for 5 seconds, doubled with each such answer in a row up to 60. A change that is stored ends the run. An answer that names a longer time than 120 seconds is asked about again every two minutes: a run of such answers, however long, sets nothing aside.
+- **401**: a request for a sign-in. By then `authFetch` has tried to renew the session and, given a new token, has sent the request once more. The queue is held off as for a request to wait, and no try is used.
+- **Any other status** (400, 403, 404, 409, 413, 422 and 500 among them) is about the change itself, and waiting would not help: one of the change's five tries (`MAX_SYNC_RETRIES`), with the next five seconds later. After the fifth the change is set aside in `syncDeadLetter`, with a toast, so that it cannot hold up the changes behind it.
+- **No answer** (the request itself failed): the device is taken to be off line, and the queue waits for the browser's `online` event or for any request that completes. A change whose request fails this way ten times, each time after the device was found to be online again, is set aside as well (`MAX_ONLINE_TYPEERROR_RETRIES`).
+
+While a wait is on, nothing is sent, whoever asks for a pass (the `online` event, a new change, a refresh of the team list, a session coming back): the call sets the queue's one timer for the end of the wait and returns, so a new change waits with the rest. The coach is shown no toast for a wait. The sync bar reads Online with the changes counted as pending, and the pending-sync dialog shows the note kept on the change that was answered (`lastError`): the status, the seconds to the next try, and the server's own sentence, the `detail` of its answer. Only used tries are counted there as failed attempts.
+
+The queue is sent only for someone who is signed in. A page with no session sends nothing from it and uses none of a change's tries, and a share link's guest view never sends from it. The queue listens to the auth module (`onAuthStateChange`) and asks for a pass on `SIGNED_IN`, `TOKEN_REFRESHED` and `PASSWORD_RECOVERY`, so what was held for lack of a session goes by itself when one comes back, as after a token that ran out while the device was off line.
+
+`endGameOnCloud` and `patchScrimmageGame` try the server first and queue only when that fails. A request to wait queues their change, as a 5xx does, and holds the queue as above; any other 4xx is thrown for the caller to report (a 401 included, and all but the 404 that `endGameOnCloud` queues for a game not yet on the server).
+
+Two limits on what a page sees of an answer from another origin. It can read `Retry-After` only when the server exposes that header to it (`Access-Control-Expose-Headers`; `expose_headers` in `breakside_server/main.py`), and otherwise sees no header at all, so the queue waits the pause nobody asked for: 5 seconds, doubling to 60. And an answer with no CORS headers at all, such as one made by a proxy in front of the API, never reaches this code: the browser reports a failed request, which is the "no answer" case.
+
+Tests: `tests/unit/syncQueuePolicy.test.mjs`, `tests/scenarios/42-sync-queue-waits.spec.ts`.
+
 ### Diverged game copies
 
 A whole-game sync used to be last-write-wins, so a phone that resumed a synced game offline and recorded into it silently overwrote anything recorded elsewhere meanwhile on reconnect, or was overwritten. Since 2026-12:
