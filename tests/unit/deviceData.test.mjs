@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 import {
-    makeDeviceData, onArrival, takeOverQuestion, leaveQuestion,
+    makeDeviceData, onArrival, takeOverQuestion, leaveQuestion, storedChanges, aboutSetAside,
     OWNER_KEY, NOBODY, LOCAL_DATA_KEYS, LEGACY_DATA_KEYS, PERSONAL_KEYS, SYNC_QUEUE_KEY, DEAD_LETTER_KEY,
     CLIPS_DATABASE, CLIPS_USED_KEY, SETTINGS_KEY, KEEP_CLIPS_SETTING,
 } from '../../auth/deviceData.js';
@@ -211,6 +211,22 @@ test('unsent work is what waits to be sent plus what was set aside', () => {
     assert.equal(harness(fakeStorage({ [DEAD_LETTER_KEY]: SET_ASIDE })).device.unsyncedCount(), 1);
 });
 
+test('the two kinds of unsent work can be told apart', () => {
+    assert.deepEqual(storedChanges(usedDevice()), { waiting: 0, setAside: 0 });
+    assert.deepEqual(storedChanges(usedDevice({ unsynced: true })), { waiting: 2, setAside: 1 });
+    assert.deepEqual(storedChanges(fakeStorage({ [SYNC_QUEUE_KEY]: '{not json', [DEAD_LETTER_KEY]: SET_ASIDE })), { waiting: 1, setAside: 1 });
+});
+
+test('what is said of changes that were set aside: which they are, and that they are not sent again', () => {
+    const never = /set aside after repeated errors and will not be sent again\.$/;
+    assert.equal(aboutSetAside({ waiting: 3, setAside: 0 }), '');
+    assert.match(aboutSetAside({ waiting: 0, setAside: 1 }), /^It was set aside/);
+    assert.match(aboutSetAside({ waiting: 0, setAside: 2 }), /^They were set aside/);
+    assert.match(aboutSetAside({ waiting: 1, setAside: 1 }), /^1 of them was set aside/);
+    assert.match(aboutSetAside({ waiting: 1, setAside: 2 }), /^2 of them were set aside/);
+    for (const [waiting, setAside] of [[0, 1], [0, 2], [1, 1], [1, 2]]) assert.match(aboutSetAside({ waiting, setAside }), never);
+});
+
 test('a list that cannot be read counts as unsent work, so that someone is asked', () => {
     assert.equal(harness(fakeStorage({ [SYNC_QUEUE_KEY]: '{not json' })).device.unsyncedCount(), 1);
     assert.equal(harness(fakeStorage({ [SYNC_QUEUE_KEY]: '{"type":"game"}' })).device.unsyncedCount(), 1);
@@ -256,7 +272,7 @@ test('a session the page turned away is not taken when it turns up again, and a 
     assert.equal(onArrival(), 'refuse');
 });
 
-test('the two questions name the count and say that it cannot be undone', () => {
+test('the question before a device is taken over names the count and says that it cannot be undone', () => {
     const one = takeOverQuestion(1, 'bob@example.org');
     assert.match(one, /^This device holds 1 change that another account never synced/);
     assert.match(one, /If you continue as bob@example\.org, it is erased from this device\. This cannot be undone\./);
@@ -275,10 +291,25 @@ test('the two questions name the count and say that it cannot be undone', () => 
     const orphan = takeOverQuestion(1, '', { nobodys: true });
     assert.match(orphan, /holds 1 change that never synced to the cloud\. It was written after/);
     assert.match(orphan, /leave it where it is\.$/);
+});
 
-    assert.match(leaveQuestion(1), /^1 change on this device has not synced to the cloud yet\./);
-    assert.match(leaveQuestion(4), /^4 changes on this device have not synced to the cloud yet\./);
-    assert.match(leaveQuestion(4), /This cannot be undone\.\n\nSign out anyway\?$/);
+test('the question before a sign-out on a landing page says how many, what would help, and that it is final', () => {
+    const last = /This cannot be undone\.\n\nSign out anyway\?$/;
+    const one = leaveQuestion({ waiting: 1, setAside: 0 });
+    assert.match(one, /^1 change on this device has not synced to the cloud yet\./);
+    assert.match(one, /Opening the app while online first would let it sync\./);
+    const four = leaveQuestion({ waiting: 4, setAside: 0 });
+    assert.match(four, /^4 changes on this device have not synced to the cloud yet\./);
+    assert.match(four, /Opening the app while online first would let them sync\./);
+
+    // Opening the app does nothing for a change it has given up on.
+    const setAside = leaveQuestion({ waiting: 0, setAside: 2 });
+    assert.match(setAside, /^2 changes on this device have not synced to the cloud yet\.\n\nThey were set aside/);
+    assert.doesNotMatch(setAside, /Opening the app/);
+    const both = leaveQuestion({ waiting: 1, setAside: 2 });
+    assert.match(both, /^3 changes on this device have not synced to the cloud yet\.\n\n2 of them were set aside/);
+    assert.match(both, /Opening the app while online first would let the rest sync\./);
+    for (const question of [one, four, setAside, both]) assert.match(question, last);
 });
 
 // ── Clear Cache: the copy only ──────────────────────────────────────────

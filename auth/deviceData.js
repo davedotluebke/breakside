@@ -151,59 +151,118 @@ export function takeOverQuestion(unsynced, email, { nobodys = false } = {}) {
 }
 
 /**
+ * How many changes in the local copy the server does not have, as storage has
+ * them: the ones waiting to be sent, and the ones set aside after errors.
+ *
+ * Every open page of the app has a queue of its own in memory and writes it
+ * here, so this can hold changes that a page knows nothing of. A list that
+ * cannot be read, by the browser or as a list, counts as one: the answer
+ * decides whether anyone is asked before the copy is erased.
+ *
+ * @param {Storage} storage
+ * @param {function} [warn]
+ * @returns {{waiting: number, setAside: number}}
+ */
+export function storedChanges(storage, warn = () => {}) {
+    const lengthOf = (key) => {
+        try {
+            const raw = storage.getItem(key);
+            if (raw === null || raw === undefined) return 0;
+            const parsed = JSON.parse(raw);
+            return Array.isArray(parsed) ? parsed.length : 1;
+        } catch (e) {
+            warn(`Could not read ${key}; counting it as unsent work:`, e);
+            return 1;
+        }
+    };
+    return { waiting: lengthOf(SYNC_QUEUE_KEY), setAside: lengthOf(DEAD_LETTER_KEY) };
+}
+
+/**
+ * What a question about unsent changes says of the ones that were set aside.
+ * The app does not send those again and shows them in no list, so nothing is
+ * offered for them. Empty when there are none.
+ */
+export function aboutSetAside({ waiting, setAside }) {
+    if (setAside === 0) return '';
+    const one = setAside === 1;
+    const which = waiting > 0 ? `${setAside} of them` : (one ? 'It' : 'They');
+    return `${which} ${one ? 'was' : 'were'} set aside after repeated errors and will not be sent again.`;
+}
+
+/**
  * The question put before a sign-out on a page that cannot try to sync
  * first (the landing pages). OK signs out and erases; Cancel does neither.
+ *
+ * @param {{waiting: number, setAside: number}} unsynced - storedChanges()
  */
 export function leaveQuestion(unsynced) {
-    const changes = unsynced === 1 ? '1 change on this device has' : `${unsynced} changes on this device have`;
+    const { waiting, setAside } = unsynced;
+    const total = waiting + setAside;
+    const changes = total === 1 ? '1 change on this device has' : `${total} changes on this device have`;
+    const rest = setAside > 0 ? 'the rest' : (waiting === 1 ? 'it' : 'them');
+    const why = [
+        aboutSetAside(unsynced),
+        waiting > 0 ? `Opening the app while online first would let ${rest} sync.` : '',
+    ].filter(Boolean).join(' ');
     return `${changes} not synced to the cloud yet.\n\n`
-        + 'Opening the app while online first would let them sync.\n\n'
-        + 'Signing out erases all local data on this device, including these unsynced changes. '
-        + 'This cannot be undone.\n\n'
+        + `${why}\n\n`
+        + 'Signing out erases all local data on this device, including '
+        + `${total === 1 ? 'this unsynced change' : 'these unsynced changes'}. This cannot be undone.\n\n`
         + 'Sign out anyway?';
 }
 
-/** How long a sign-out waits for the sign-in library before it goes on without it. */
+/** How long a sign-out waits for the sign-in service before it goes on without it. */
 const SIGN_OUT_WAIT_MS = 5000;
 
 /**
- * End the session on this device, for certain.
+ * End the session on this device, for certain, and no other.
  *
- * The sign-in library takes its session off the device when it signs out,
- * whether or not its request to the service gets through, with one exception:
- * a session that has run out is renewed first, and when that fails, as it does
- * with no network, the library gives up and leaves the session where it is.
- * The device then looks signed out until the next page that has a network
- * renews it. It is also in no hurry: with no network it goes on trying for
- * close to half a minute.
+ * The sign-in library has a signOut() that does both halves: it tells the
+ * service, and takes the session off the device. Two things about it do not
+ * fit a sign-out that must end in a few seconds.
  *
- * So this asks the library, waits a few seconds at most, and takes the
- * session off the device itself if it is still there, the library's own way:
- * the other open pages are told. A renewal still on its way does not bring
- * the session back, because the library drops one whose session was removed
- * meanwhile.
+ *   - A session that has run out is renewed before the service is told, and
+ *     when that fails, as it does with no network, the library gives up and
+ *     leaves the session where it is. The device then looks signed out until
+ *     the next page that has a network renews it. It is also in no hurry: it
+ *     goes on trying for close to half a minute.
+ *   - The second half comes when the service has answered, however late, and
+ *     takes away whatever session the device holds by then. To a page that
+ *     stopped waiting and went on to its sign-in form, that is the next
+ *     person's.
+ *
+ * So the halves are done apart here: the service is told, and waited for a
+ * few seconds at most; then the session is taken off the device, the
+ * library's own way, so that the other open pages hear of it. What the
+ * service answers after that changes nothing. A renewal still on its way does
+ * not bring the session back either, because the library drops one whose
+ * session was removed or replaced meanwhile.
  *
  * `storage`, `storageKey` and `_removeSession` are the library's own and not
  * part of its documented surface. The library is a pinned copy in vendor/,
  * and tests/unit/endSession.test.mjs runs this against that copy.
  *
  * @param {object} auth - the sign-in library's auth client (supabaseClient.auth)
- * @param {object} [options] - passed on to its signOut(): { scope: 'local' }
- *        ends this device's session and leaves the account's others alone
+ * @param {object} [options]
+ * @param {'global'|'local'} [options.scope] - 'local' ends this device's
+ *        session and leaves the account's others alone
  * @param {number} [waitMs]
  * @returns {Promise<{ended: boolean, error: object|null}>} ended: no session
  *          is left on this device. error: what went wrong on the way, if
  *          anything did; the service may not have been told.
  */
-export async function endSession(auth, options, waitMs = SIGN_OUT_WAIT_MS) {
+export async function endSession(auth, { scope = 'global' } = {}, waitMs = SIGN_OUT_WAIT_MS) {
+    let waiting = true;
     let timer = null;
     const outOfTime = new Promise((resolve) => {
-        timer = setTimeout(() => resolve({ error: new Error('The sign-in service did not answer in time') }), waitMs);
+        timer = setTimeout(() => {
+            waiting = false;
+            resolve({ error: new Error('The sign-in service did not answer in time') });
+        }, waitMs);
     });
-    const asked = Promise.resolve()
-        .then(() => auth.signOut(options))
-        .catch((e) => ({ error: e }));
-    const error = (await Promise.race([asked, outOfTime]))?.error || null;
+    const told = tellTheService(auth, scope, () => waiting).catch((e) => ({ error: e }));
+    const { error } = await Promise.race([told, outOfTime]);
     clearTimeout(timer);
 
     try {
@@ -213,6 +272,25 @@ export async function endSession(auth, options, waitMs = SIGN_OUT_WAIT_MS) {
     } catch (e) {
         return { ended: false, error: e };
     }
+}
+
+/**
+ * Tell the sign-in service that the session on this device is over, and
+ * leave the device as it is.
+ *
+ * @param {function} stillWaiting - whether the sign-out still waits for this.
+ *        The library does one thing at a time and may say only later which
+ *        session the device holds. That can be the next person's by then.
+ * @returns {Promise<{error: object|null}>}
+ */
+async function tellTheService(auth, scope, stillWaiting) {
+    const { data, error } = await auth.getSession();
+    const token = data?.session?.access_token;
+    if (error || !token || !stillWaiting()) return { error: error || null };
+    const { error: refused } = await auth.admin.signOut(token, scope);
+    // A session the service does not know, or not any more, is over.
+    const over = refused?.name === 'AuthSessionMissingError' || [401, 403, 404].includes(refused?.status);
+    return { error: over ? null : refused || null };
 }
 
 /** Whether the sign-in library finds anything where it keeps its session. */
@@ -260,30 +338,10 @@ export function makeDeviceData({
         }
     }
 
-    /**
-     * How many entries a stored list holds. One that cannot be read, by the
-     * browser or as a list, counts as one.
-     */
-    function listLength(key) {
-        try {
-            const raw = storage.getItem(key);
-            if (raw === null || raw === undefined) return 0;
-            const parsed = JSON.parse(raw);
-            return Array.isArray(parsed) ? parsed.length : 1;
-        } catch (e) {
-            warn(`Could not read ${key}; counting it as unsent work:`, e);
-            return 1;
-        }
-    }
-
-    /**
-     * Changes in the local copy that the server does not have: the ones
-     * waiting to be sent and the ones set aside after errors. Errs upward
-     * when it cannot tell, because the answer decides whether anyone is
-     * asked before the copy is erased.
-     */
+    /** Changes in the local copy that the server does not have, of both kinds (storedChanges). */
     function unsyncedCount() {
-        return listLength(SYNC_QUEUE_KEY) + listLength(DEAD_LETTER_KEY);
+        const { waiting, setAside } = storedChanges(storage, warn);
+        return waiting + setAside;
     }
 
     /** The account the local copy is stamped for, NOBODY, or null when it has no stamp. */

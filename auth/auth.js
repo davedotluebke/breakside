@@ -18,7 +18,7 @@
  *   // Sign out
  *   await signOut();
  */
-import { authFetch, getSyncStatus, getDeadLetterCount } from '../store/sync.js';
+import { authFetch, getSyncStatus } from '../store/sync.js';
 import { BREAKSIDE_AUTH } from './config.js';
 import { createCaptcha, describeCaptchaError } from './captcha.js';
 import { makeSignOutBackup } from './signOutBackup.js';
@@ -422,9 +422,16 @@ function handedOver() {
     return stamp !== null && stamp !== memoryGoesWith;
 }
 
-/** Look whether the device changed hands whenever this page may have missed it, and when another tab says so. */
+/**
+ * Look whether the device changed hands whenever this page may have missed
+ * it, and when another tab says so.
+ *
+ * Whether anyone is signed in on this page makes no difference. One that
+ * heard of the sign-out has nobody, is on its way to the landing page, and
+ * can still be brought back by the Back button with all it had in memory.
+ */
 function watchForHandOver() {
-    const look = () => { if (currentUser && handedOver()) startPageAgain(); };
+    const look = () => { if (!leaving && handedOver()) startPageAgain(); };
     window.addEventListener('pageshow', look);
     document.addEventListener('visibilitychange', look);
     window.addEventListener('storage', (e) => { if (e.key === OWNER_KEY || e.key === null) look(); });
@@ -450,11 +457,15 @@ function startPageAgain() {
  * returns can be another account's, and what this page holds in memory must
  * not be sent under that name.
  *
+ * A page with nobody signed in is handed none: a session becomes a page's own
+ * in takeSession(), and nowhere else.
+ *
  * @param {object|null} session
- * @returns {object|null} the session, or null while the page starts again
+ * @returns {object|null} the session; null when it is not this page's, and
+ *          while the page starts again
  */
 function ownSession(session) {
-    if (!session || !currentUser) return session || null;
+    if (!session || !currentUser) return null;
     const id = session.user?.id;
     if ((!id || id === currentUser.id) && !handedOver()) return session;
     startPageAgain();
@@ -704,7 +715,8 @@ let memoryGoesWith = deviceData.owner();
  * Gates the sign-out snapshot: with nothing stranded there is nothing to
  * protect, and taking a copy of every roster and game log anyway is pure
  * exposure. Both stranded-work stores count — the live queue, and the
- * quarantined items that gave up retrying.
+ * quarantined items that gave up retrying — and so does what another tab of
+ * the app has left on the device since this page read its queue.
  *
  * Errs towards true when it cannot tell: losing a coach's tournament is worse
  * than a snapshot, which the retention window and the sign-in reconcile in
@@ -712,8 +724,7 @@ let memoryGoesWith = deviceData.owner();
  */
 function hasUnsyncedWork() {
     try {
-        if ((getSyncStatus().pendingCount || 0) > 0) return true;
-        return getDeadLetterCount() > 0;
+        return (getSyncStatus().pendingCount || 0) > 0 || deviceData.unsyncedCount() > 0;
     } catch (e) {
         console.warn('Could not determine pending sync state; assuming unsynced work:', e);
         return true;

@@ -21,7 +21,7 @@
  *   - Signing out clears the device wherever the button is: in the app, on
  *     the landing page, on an invite page. Saved narration clips and the
  *     switch that keeps them go too. It ends the session on the device with
- *     or without a network.
+ *     or without a network, and no session but that one.
  *
  * The sign-in service and the API are stand-ins; nothing here leaves the
  * machine.
@@ -31,7 +31,7 @@ import { BACKEND_URL } from '../helpers/constants';
 import {
   SECOND_ACCOUNT, callsTo, keepToThisMachine, sampleUser, sessionFor, stubAuthService,
 } from '../helpers/authService';
-import { sessionStorageKey, signInInThisTab } from '../helpers/authPages';
+import { openLandingPage, sessionStorageKey, signInInThisTab, typeInto } from '../helpers/authPages';
 import { goToApp } from '../helpers/app';
 
 const API = `api=${encodeURIComponent(BACKEND_URL)}`;
@@ -252,6 +252,19 @@ const settled = (page: Page) => page.waitForEvent('console', m => m.text().inclu
 /** Long enough for anything the page meant to send by itself to have gone. */
 const aMoment = (page: Page) => page.waitForTimeout(1200);
 
+/**
+ * Every start of the app in this page since the call. By the request for the
+ * page, not by its load event: one that starts again at once never gets there.
+ */
+function startsOfTheApp(page: Page) {
+  const starts: string[] = [];
+  page.on('request', (request) => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()
+        && new URL(request.url()).pathname === '/') starts.push(request.url());
+  });
+  return starts;
+}
+
 /** No request carried anything of the first coach's under this session. */
 function expectNothingOfTheirsSentAs(api: ApiCall[], email: string) {
   const theirs = api.filter(c => c.bearer === tokenOf(email) && THEIRS.test(c.body + c.path));
@@ -269,9 +282,12 @@ test.describe('The app, opened by another account than the one whose copy the de
     // account arrives, and must not leave a database behind either.
     await aSavedClip(page, { old: true });
 
+    const starts = startsOfTheApp(page);
     await page.goto(`/?${API}`);
     await theTeamsScreen(page);
     await aMoment(page);
+    // The page that took the device over is the one that goes on.
+    expect(starts).toHaveLength(1);
 
     await expect(page.locator('#cloudTeamsList')).not.toContainText('Team A');
     await expect(page.locator('body')).not.toContainText(THEIRS);
@@ -528,10 +544,13 @@ test.describe('The app, opened by the account whose copy the device holds', () =
     const dialogs = captureDialogs(page);
     await aUsedDevice(page, { owner: null, session: TARA, unsent: true });
 
+    const starts = startsOfTheApp(page);
     await page.goto(`/?${API}`);
     await theTeamsScreen(page);
     await expect(page.locator('#cloudTeamsList')).toContainText('Team A');
+    await aMoment(page);
 
+    expect(starts).toHaveLength(1);
     expect(dialogs).toEqual([]);
     const now = await device(page);
     expect(now.teams).toContain('Omar');
@@ -663,6 +682,54 @@ test.describe('A page that did not hear that the device changed hands', () => {
     await expectNothingOfTheirs(page);
   });
 
+  /**
+   * The page hears that its account signed out in another tab and leaves for
+   * the landing page; the browser keeps it, as it was, for the Back button.
+   * The one these tests run in keeps no pages, so the way to the landing page
+   * is closed instead, and the page stays where it is. Returns what opens it.
+   */
+  async function heardAndLeft(page: Page) {
+    const landing = /\/landing\//;
+    const closed = (route: Route) => route.abort('aborted');
+    await page.route(landing, closed);
+    const leaving = page.waitForRequest(landing);
+    const other = await page.context().newPage();
+    await setUp(other);
+    await openLandingPage(other);
+    await other.evaluate(async () => {
+      // The landing page's own client, a top-level const of a classic script.
+      // @ts-ignore
+      await supabaseClient.auth.signOut({ scope: 'local' });
+    });
+    await leaving;
+    await other.close();
+    await signedOutElsewhere(page);
+    expect(await page.evaluate(() => (window as any).breakside.auth.isAuthenticated())).toBe(false);
+    await expect(page.locator('#cloudTeamsList')).toContainText('Team A');
+    return () => page.unroute(landing, closed);
+  }
+
+  test('starts again when the Back button brings it back, also when it had heard and left', async ({ page }) => {
+    await samsApp(page);
+    const open = await heardAndLeft(page);
+    await open();
+    await page.evaluate(() => { window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })); });
+    await expectNothingOfTheirs(page);
+  });
+
+  test('takes no session again once it has heard and left', async ({ page }) => {
+    await samsApp(page);
+    await heardAndLeft(page);
+    // The next coach signs in, in another tab, and this page asks the
+    // sign-in library for a session while it is still about.
+    const renewed = await page.evaluate(async ([key, session]) => {
+      localStorage.setItem(key, session);
+      return JSON.stringify(await (window as any).breakside.auth.forceRefreshSession());
+    }, [await sessionStorageKey(page), JSON.stringify(sessionFor(TARA))]).catch(() => 'null');
+    expect(renewed).toBe('null');
+    expect(await page.evaluate(() => (window as any).breakside.auth.isAuthenticated()).catch(() => false)).toBe(false);
+  });
+
   test('starts again when it is looked at', async ({ page }) => {
     await controlVisibility(page);
     await samsApp(page);
@@ -754,7 +821,7 @@ test.describe('Sign Out on the landing page', () => {
     await page.click('#signOutBtn');
     await expect.poll(() => dialogs.length).toBe(1);
     expect(dialogs[0]).toContain('1 change on this device has not synced to the cloud yet.');
-    expect(dialogs[0]).toContain('Opening the app while online first would let them sync.');
+    expect(dialogs[0]).toContain('Opening the app while online first would let it sync.');
     expect(dialogs[0]).toContain('cannot be undone');
 
     await aMoment(page);
@@ -891,6 +958,41 @@ test.describe('"Use a different account" on an invite page', () => {
     expect(now.owner).toBe('nobody');
   });
 
+  test('and the account that signs in next stays signed in, however late the service answers', async ({ page }) => {
+    await anInvite(page);
+    const joinedAs: string[] = [];
+    await page.route('**/api/invites/*/redeem', (route) => {
+      joinedAs.push((route.request().headers()['authorization'] || '').replace(/^Bearer\s+/i, ''));
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: CORS,
+        body: JSON.stringify({ team: { name: 'Team B' }, membership: { role: 'viewer' } }),
+      });
+    });
+    // The service takes longer over the sign-out than the page waits for it.
+    let answer = () => {};
+    const itAnswers = new Promise<void>((resolve) => { answer = resolve; });
+    await page.route(/\/auth\/v1\/logout/, async (route) => {
+      await itAnswers;
+      return route.fulfill({ status: 204, headers: CORS });
+    });
+
+    await page.click('#switchAccountBtn');
+    await expect(page.locator('#authSection')).toBeVisible({ timeout: 10_000 });
+    await typeInto(page, '#signinEmail', TARA);
+    await typeInto(page, '#signinPassword', PASSWORD);
+    await page.click('#signinForm button[type="submit"]');
+    await expect(page.locator('#successState')).toBeVisible();
+    expect(joinedAs).toEqual([tokenOf(TARA)]);
+
+    const answered = page.waitForResponse(/\/auth\/v1\/logout/);
+    answer();
+    await answered;
+    await aMoment(page);
+    expect(await stored(page, await sessionStorageKey(page))).toContain(tokenOf(TARA));
+  });
+
   test('signs out for good when the session has run out and there is no network to renew it', async ({ page }) => {
     await anInvite(page);
     await theSessionRunsOut(page);
@@ -968,6 +1070,67 @@ test.describe('Sign Out in the app', () => {
     const now = await device(page);
     expect(now.teams).toBe(TEAMS);
     expect(now.owner).toBe(idOf(SAM));
+  });
+
+  test('tells the rest of the app once, when the device is clear', async ({ page }) => {
+    // What hears of it leaves for the landing page, which would cut short
+    // whatever is still to be cleared.
+    await setUp(page);
+    await aUsedDevice(page, { owner: idOf(SAM), session: SAM });
+    await page.goto(`/?${API}`);
+    await theTeamsScreen(page);
+    await expect(page.locator('#splashScreen')).toHaveCount(0, { timeout: 10_000 });
+    await page.evaluate(([ownerKey, sessionKey]) => {
+      const heard: unknown[] = [];
+      (window as any).breakside.auth.onAuthStateChange((event: string) => {
+        heard.push({
+          event,
+          teams: localStorage.getItem('teamsData'),
+          owner: localStorage.getItem(ownerKey),
+          session: localStorage.getItem(sessionKey),
+        });
+        sessionStorage.setItem('test-heard', JSON.stringify(heard));
+      });
+    }, [OWNER_KEY, await sessionStorageKey(page)]);
+
+    await page.click('#signOutBtn');
+    await page.waitForURL(/\/landing\//, { timeout: 10_000 });
+    const heard = await page.evaluate(() => JSON.parse(sessionStorage.getItem('test-heard') || '[]'));
+    expect(heard).toEqual([{ event: 'SIGNED_OUT', teams: null, owner: 'nobody', session: null }]);
+  });
+
+  test('asks about changes that another tab of the app left on the device, and Cancel keeps them', async ({ page }) => {
+    // Each tab reads the queue when it starts and writes its own; what a
+    // second tab wrote since is on the device and not in this page's memory.
+    await setUp(page);
+    const answers = { ok: false };
+    const dialogs = captureDialogs(page, answers);
+    await aUsedDevice(page, { owner: idOf(SAM), session: SAM });
+    await page.goto(`/?${API}`);
+    await theTeamsScreen(page);
+    await expect(page.locator('#splashScreen')).toHaveCount(0, { timeout: 10_000 });
+    await page.evaluate(([key, queue]) => localStorage.setItem(key, queue), [QUEUE_KEY, QUEUE]);
+
+    await page.click('#signOutBtn');
+    await expect.poll(() => dialogs.length).toBe(1);
+    expect(dialogs[0]).toContain('1 change has not synced to the cloud yet.');
+    expect(dialogs[0]).toContain('another tab of the app');
+    expect(dialogs[0]).toContain('cannot be undone');
+    // This page has no list with it in, and has not tried to send it.
+    expect(dialogs[0]).not.toContain('View / Clear');
+    await expect(page.locator('#signOutBtn')).toBeEnabled();
+    let now = await device(page);
+    expect(now.queue).toBe(QUEUE);
+    expect(now.owner).toBe(idOf(SAM));
+
+    // "Sign out anyway" keeps the day's copy of it, as of this page's own.
+    answers.ok = true;
+    await page.click('#signOutBtn');
+    await page.waitForURL(/\/landing\//, { timeout: 10_000 });
+    now = await device(page);
+    expect(now.queue).toBeNull();
+    expect(now.keptCopy.userId).toBe(idOf(SAM));
+    expect(now.keptCopy.data[QUEUE_KEY]).toBe(QUEUE);
   });
 
   test('takes a second tab of the app along, and that one brings nothing back', async ({ page, context }) => {

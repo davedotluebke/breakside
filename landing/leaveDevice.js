@@ -37,6 +37,7 @@
                 return {
                     endSession: deviceData.endSession,
                     leaveQuestion: deviceData.leaveQuestion,
+                    storedChanges: deviceData.storedChanges,
                     device: deviceData.makeDeviceData({
                         storage: window.localStorage,
                         backup: backup,
@@ -82,8 +83,8 @@
         // Unsent changes cannot be sent from here: this page has none of the
         // app's sync. Say how many there are, and let the visitor go and
         // open the app instead.
-        var unsynced = loaded.device.unsyncedCount();
-        if (unsynced > 0 && !ask(loaded.leaveQuestion(unsynced))) return false;
+        var unsynced = loaded.storedChanges(window.localStorage);
+        if (unsynced.waiting + unsynced.setAside > 0 && !ask(loaded.leaveQuestion(unsynced))) return false;
 
         // The session first: once it is gone from this device, with or
         // without a word to the service, the device is cleared. While it is
