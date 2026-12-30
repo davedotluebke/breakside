@@ -15,7 +15,7 @@ Sections, in roughly priority order:
 
 ## Active
 
-### 🧱 Limits on the server, and devices that change hands (shipped 2026-12-29: backend, 2.34.2 and 2.35.0)
+### 🧱 Limits on the server, and devices that change hands (shipped 2026-12-29: backend, 2.34.2, 2.35.0 and 2.35.1)
 
 Design: ARCHITECTURE.md § How much an account or a team may make or use,
 § Narration limits, § Whose data a device holds.
@@ -36,7 +36,7 @@ Design: ARCHITECTURE.md § How much an account or a team may make or use,
       should name the number of changes.
 - [x] Coming back from Google: a page takes a session from its address only as
       the answer to a sign-in started in the same browser. Tried with a real
-      Google account on staging; see § Sign-in mail links.
+      Google account on staging; shipped in 2.35.1. See § Sign-in mail links.
 - [ ] A limit's sentence is not shown everywhere: a refused share link says
       "check your connection", and a refused event shows the raw answer.
 - [ ] When the server refuses the request that works a narration out, the app
