@@ -90,23 +90,29 @@ export function mayAddSender(item) {
     return item.reason === 'unknown-sender' && Boolean(item.from) && !senderInDoubt(item);
 }
 
+// These say themselves that it is not certain who sent the message.
+const ABOUT_WHO_SENT_IT = new Set(['unverified-sender', 'dmarc-fail', 'auth-fail']);
+
 /**
  * For a message's row among the held ones: `label`, why it is held, and
- * `advice`, what a coach can do about it ('' where the label says enough).
+ * `advice`, what else a coach should know before delivering it ('' where the
+ * label says enough). A message that waits for one reason, such as a list
+ * that is turned off, can also be one that nothing ties to the person it
+ * names, and then the row says so: Deliver takes the coach's word for it.
  */
 export function heldReason(item) {
-    if (item.reason === 'unknown-sender' && senderInDoubt(item)) {
-        return {
-            label: 'Sender not in the directory, and it could not be confirmed who sent it',
-            advice: 'If you know the address, add it with the form below.',
-        };
-    }
+    const label = reasonLabel(item.reason);
     if (item.reason === 'unverified-sender' && item.oddHeaders) {
         return {
-            label: reasonLabel(item.reason),
+            label,
             advice: 'The technical lines at its top are not written the way mail programs write them. '
                 + 'Unless you expect it, ask the person it names before you deliver it.',
         };
     }
-    return { label: reasonLabel(item.reason), advice: HELD_ADVICE[item.reason] || '' };
+    const advice = [HELD_ADVICE[item.reason]];
+    if (senderInDoubt(item) && !ABOUT_WHO_SENT_IT.has(item.reason)) {
+        advice.unshift('It could not be confirmed who sent it.');
+        if (item.reason === 'unknown-sender') advice.push('If you know the address, add it with the form below.');
+    }
+    return { label, advice: advice.filter(Boolean).join(' ') };
 }

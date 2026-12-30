@@ -210,7 +210,7 @@ function renderAddresses() {
     return `
         <div class="settings-section">
             <h3>Addresses</h3>
-            <p class="section-description">Mail sent to these addresses from anyone in the directory is relayed to the people on that list. Mail from anyone else is held for your review, and so is mail when it cannot be confirmed who sent it.</p>
+            <p class="section-description">Mail sent to these addresses from anyone in the directory is relayed to the people on that list. Mail from anyone else is held for your review. Mail that names someone in the directory can be held too, for instance when it cannot be confirmed who sent it.</p>
             ${row('Everyone', a.all, 'all')}
             ${a.apex && a.apex !== a.all ? row('Short form', a.apex) : ''}
             ${row('Parents', a.parents, 'parents')}

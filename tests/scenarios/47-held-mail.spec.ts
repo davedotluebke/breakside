@@ -90,9 +90,15 @@ test.describe('held messages', () => {
       { held: { senderCheck: 'pass', from: null }, why: 'Sender not in the directory' },
       {
         held: { senderCheck: 'unverified' },
-        why: 'Sender not in the directory, and it could not be confirmed who sent it',
-        advice: 'If you know the address, add it with the form below.',
+        why: 'Sender not in the directory',
+        advice: 'It could not be confirmed who sent it. If you know the address, add it with the form below.',
       },
+      {
+        held: { reason: 'not-allowed-to-post', senderCheck: 'unverified', knownSender: true },
+        why: 'Sender may not post to this list',
+        advice: 'It could not be confirmed who sent it.',
+      },
+      { held: { reason: 'not-allowed-to-post', senderCheck: 'pass', knownSender: true }, why: 'Sender may not post to this list' },
       {
         held: { reason: 'unverified-sender', senderCheck: 'unverified', knownSender: true },
         why: 'Could not confirm who sent it (it may still be genuine)',
@@ -145,7 +151,7 @@ test.describe('held messages', () => {
       reason: 'unknown-sender', from: STRANGER.email, fromName: STRANGER.name, senderCheck: null, knownSender: false,
     });
     await expect(page.locator('#mailQuarantineSection .section-description')).toContainText('sooner when there is no room for more');
-    await expect(page.locator('#teamMailContent')).toContainText('and so is mail when it cannot be confirmed who sent it');
+    await expect(page.locator('#teamMailContent')).toContainText('can be held too, for instance when it cannot be confirmed who sent it');
 
     // On a phone the words have the row's width, and the buttons are below them.
     await page.setViewportSize({ width: 375, height: 812 });
