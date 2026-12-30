@@ -29,6 +29,7 @@ from ._shared import (
     get_json_body,
     get_optional_user,
     get_recent_activity,
+    get_team_games,
     get_user_teams,
     import_server_module,
     is_admin,
@@ -58,7 +59,19 @@ document_checks = import_server_module("document_checks")
 # value JSON cannot carry (json_response.py).
 SafeJSONResponse = import_server_module("json_response").SafeJSONResponse
 
+# How much an account or a team may make or use (quotas.py).
+quotas = import_server_module("quotas")
+
 router = APIRouter()
+
+
+def _stored_bytes(version_file: str) -> int:
+    """The size of the version a save wrote, or 0 when it wrote none (the
+    version backup is best effort: storage/game_storage.py)."""
+    try:
+        return Path(version_file).stat().st_size
+    except OSError:
+        return 0
 
 
 @router.post("/api/games/{game_id}/sync")
@@ -102,6 +115,10 @@ async def sync_game(
     # game: a copy pulled later would carry a token that no longer describes
     # it. Current clients strip it; this is for any that don't.
     game_data.pop("basePlay", None)
+
+    # What this account has stored today: asked before the write, counted
+    # after it.
+    quotas.may_write_game(user.get("id"))
 
     # Determine whether this writer owns the game's play data. The Active
     # Coach owns points/scores/events; a Line Coach (or any other coach)
@@ -147,6 +164,12 @@ async def sync_game(
         # deleted since the dependency looked, and their membership with it.
         recheck_game_recorder(user, stored_team_id or team_id)
 
+        # A game that is not stored yet counts against how many its team may
+        # have, and may start in a day. Asked here, with the lock held, so
+        # that two first syncs cannot both pass on the same count.
+        if existing is None and isinstance(team_id, str) and team_id:
+            quotas.may_start_game(team_id, lambda: len(get_team_games(team_id)))
+
         # Erasure guard. This body is a whole game document from a client
         # that may not have synced since a player was erased — its event log
         # and roster snapshot would otherwise reinstate the name, and since
@@ -175,6 +198,8 @@ async def sync_game(
         )
     except TeamClosed as closed:
         raise team_closed_error(closed)
+
+    quotas.wrote_game(user.get("id"), _stored_bytes(version_file))
 
     if repairs:
         logger.warning("Game %s was stored with repairs: %s", game_id, "; ".join(repairs))
@@ -624,6 +649,9 @@ async def restore_version(game_id: str, timestamp: str, user: dict = Depends(req
     if not game_exists(game_id):
         raise HTTPException(status_code=404, detail=f"Game {game_id} not found")
 
+    # A restore stores a version like a sync does, and counts like one.
+    quotas.may_write_game(user.get("id"))
+
     try:
         game_data = get_game_version(game_id, timestamp)
         # A version is written back as it is, so it is only asked whether it
@@ -638,10 +666,11 @@ async def restore_version(game_id: str, timestamp: str, user: dict = Depends(req
                 status_code=400,
                 detail="This version does not have the shape of a game and cannot be restored",
             )
-        await run_in_threadpool(
+        version_file = await run_in_threadpool(
             save_game_version, game_id, game_data,
             merge_pending_lines=False,
         )
+        quotas.wrote_game(user.get("id"), _stored_bytes(version_file))
         return {"status": "restored", "game_id": game_id, "timestamp": timestamp}
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"Version {timestamp} not found")

@@ -27,6 +27,7 @@ from ._shared import (
     get_team_players,
     get_user,
     get_user_team_membership,
+    get_user_memberships,
     get_user_team_role,
     get_user_teams,
     import_server_module,
@@ -57,6 +58,9 @@ from .games import _enrich_game_with_activity
 
 # The shape of a team document (document_checks.py).
 document_checks = import_server_module("document_checks")
+
+# How much an account or a team may make or use (quotas.py).
+quotas = import_server_module("quotas")
 
 logger = logging.getLogger(__name__)
 
@@ -363,7 +367,10 @@ async def create_team(
                 _log_repairs(provided_id, repairs)
                 return _team_answer("updated", provided_id, admitted)
 
-            # Create new team
+            # Create new team: one more for this account to coach.
+            quotas.may_create_team(user["id"], lambda: sum(
+                1 for membership in get_user_memberships(user["id"])
+                if membership.get("role") == "coach"))
             admitted = _admit_roster(user, None, team_data)
             team_id = save_team(team_data, provided_id)
             _log_repairs(team_id, repairs)

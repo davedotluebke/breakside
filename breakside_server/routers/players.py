@@ -50,6 +50,9 @@ logger = logging.getLogger(__name__)
 # The shape of a player document (document_checks.py).
 document_checks = import_server_module("document_checks")
 
+# How much an account or a team may make or use (quotas.py).
+quotas = import_server_module("quotas")
+
 router = APIRouter()
 
 
@@ -155,6 +158,7 @@ async def create_player(
             link_player_to_team(provided_id, claimed_team_id)
         return {"status": "updated", "player_id": provided_id, "player": get_player(provided_id)}
 
+    quotas.may_add_player(user["id"])
     player_data["createdBy"] = user["id"]
     # The team the record is created for keeps its entry whoever creates it
     # (the check above let only its coach, or an administrator, name it).

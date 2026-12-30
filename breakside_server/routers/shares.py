@@ -57,6 +57,9 @@ router = APIRouter()
 
 logger = logging.getLogger(__name__)
 
+# How much an account or a team may make or use (quotas.py).
+quotas = import_server_module("quotas")
+
 # What a share link may show, and in which form (public_view.py).
 public_view = import_server_module("public_view")
 
@@ -117,6 +120,9 @@ async def create_game_share(
 
     if not team_id:
         raise HTTPException(status_code=400, detail="Game has no teamId")
+
+    quotas.may_create_share_link(user.get("id"), lambda: sum(
+        1 for share in list_game_shares(game_id) if is_share_valid(share)))
 
     share = create_share_link(
         game_id=game_id,
@@ -188,6 +194,9 @@ async def create_event_share(
     team_id = event.get("teamId")
     if not team_id:
         raise HTTPException(status_code=400, detail="Event has no teamId")
+
+    quotas.may_create_share_link(user.get("id"), lambda: sum(
+        1 for share in list_event_shares(event_id) if is_share_valid(share)))
 
     share = create_event_share_link(
         event_id=event_id,

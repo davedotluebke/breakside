@@ -33,6 +33,9 @@ logger = logging.getLogger(__name__)
 # The shape of an event document (document_checks.py).
 document_checks = import_server_module("document_checks")
 
+# How much an account or a team may make or use (quotas.py).
+quotas = import_server_module("quotas")
+
 
 def _checked_event(event_data: Dict[str, Any], stored: Optional[dict] = None) -> list:
     """Settle the shape of an inbound event, in place, or refuse the request
@@ -68,6 +71,7 @@ async def create_event(
     validate_id(event_data['teamId'], "teamId")
 
     repairs = _checked_event(event_data)
+    quotas.may_create_event(lambda: len(list_team_events(event_data['teamId'])))
     event_data['gameIds'] = []
     # A device that has not caught up with an erasure still lists the player.
     strip_erased_from_event(event_data, event_data['teamId'])

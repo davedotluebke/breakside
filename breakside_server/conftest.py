@@ -45,6 +45,23 @@ def no_supabase_network(monkeypatch):
     signing_keys.reset()
 
 
+@pytest.fixture(autouse=True)
+def fresh_quotas():
+    """Every test starts with nothing counted against a day's or a minute's
+    allowance.
+
+    The counts are kept in memory for the life of the process (``quotas.py``),
+    and the whole suite is one process acting as the same few users and
+    teams: without this, a test would be refused because of what the tests
+    before it created.
+    """
+    import quotas
+
+    quotas.clear_all()
+    yield
+    quotas.clear_all()
+
+
 @pytest.fixture
 def isolated_data(tmp_path, monkeypatch):
     """An empty data directory that every storage module writes to.
