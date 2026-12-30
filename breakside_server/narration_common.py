@@ -475,13 +475,19 @@ def _worksheet_phrase(heard: str, phrases, transcript: str) -> Optional[Dict[str
     word = _light_normalize(heard)
     if not word:
         return None
+    # The transcript in the form a quote is looked for in
+    # (_evidence_in_transcript), worked out once for all the phrases and
+    # only when a phrase holds the word: a reply can list many phrases.
+    spoken: Optional[str] = None
     for ph in phrases or []:
         if not isinstance(ph, dict):
             continue
         words = _light_normalize(ph.get("words", ""))
         if not words or f" {word} " not in f" {words} ":
             continue
-        if not _evidence_in_transcript(ph.get("words", ""), transcript):
+        if spoken is None:
+            spoken = _light_normalize(transcript)
+        if words not in spoken:
             continue
         return ph
     return None

@@ -13,7 +13,10 @@ stopped at a bound. Pinned here:
   - what a route answers when a reply asks for more than the bound: what it
     answers for a failed model call, with nothing applied;
   - that honest requests, the heaviest included, are inside the default;
-  - that the derivation does not run on the event loop.
+  - that the derivation does not run on the event loop;
+  - the other thing a long reply can repeat: looking a word up in the
+    reply's worksheet prepares the transcript once, however many phrases
+    the reply lists.
 
 No test here reaches a provider: the model calls are replaced by functions.
 
@@ -36,7 +39,10 @@ import narration_limits
 import narration_lineup
 import narration_squads
 from narration import MODEL_FAILED
-from narration_common import RosterPlayer, _closest_roster_name, _resolve_roster_name
+from narration_common import (
+    RosterPlayer, _closest_roster_name, _evidence_in_transcript, _light_normalize,
+    _resolve_roster_name, _worksheet_phrase,
+)
 from narration_limits import NameSearchTooLarge, count_name_search, name_search
 
 from conftest import NARRATION_COACH, act_as
@@ -157,6 +163,112 @@ class TestTheSearchIsMeasured:
         monkeypatch.setattr(config, "NARRATION_MAX_NAME_SEARCH_WORK", one + one // 2)
         for _ in range(4):
             assert narration_lineup._derive_players(dict(reply), req).players == ["Dana"]
+
+
+# =============================================================================
+# The worksheet
+# =============================================================================
+
+TRANSCRIPT = "OK the line is Alice and Bob, then Dana in for seven. Seven stays on after that."
+
+
+def phrase_by_checking_each(heard, phrases, transcript):
+    """What _worksheet_phrase has to find, the long way round: the first
+    phrase that holds the word and is itself a quote from the transcript,
+    each phrase checked on its own."""
+    word = _light_normalize(heard)
+    if not word:
+        return None
+    for ph in phrases or []:
+        if not isinstance(ph, dict):
+            continue
+        words = _light_normalize(ph.get("words", ""))
+        if (words and f" {word} " in f" {words} "
+                and _evidence_in_transcript(ph.get("words", ""), transcript)):
+            return ph
+    return None
+
+
+class TestTheWorksheet:
+    """A reply lists the phrases it cut the transcript into, and a word the
+    model gave up on is looked for in each. A reply can list many, and the
+    transcript is the longest text a request carries: it is prepared for the
+    looking once for all of them, not once for each."""
+
+    @pytest.fixture()
+    def prepared(self, monkeypatch):
+        """How often the transcript was prepared for the looking."""
+        seen = []
+        real = narration_common._light_normalize
+
+        def counting(text):
+            if text is TRANSCRIPT:
+                seen.append(text)
+            return real(text)
+
+        monkeypatch.setattr(narration_common, "_light_normalize", counting)
+        return seen
+
+    def test_the_transcript_is_prepared_once_for_all_the_phrases(self, prepared):
+        """Fifty phrases hold the word and none of them was spoken: every
+        one has to be looked for, and the transcript is prepared once."""
+        phrases = [{"words": f"seven and then {i}", "does": "in"} for i in range(50)]
+        assert _worksheet_phrase("seven", phrases, TRANSCRIPT) is None
+        assert len(prepared) == 1
+
+    def test_it_is_not_prepared_when_no_phrase_holds_the_word(self, prepared):
+        phrases = [{"words": f"the usual line {i}", "does": "in"} for i in range(50)]
+        assert _worksheet_phrase("seven", phrases, TRANSCRIPT) is None
+        assert prepared == []
+
+    def test_the_phrase_that_was_spoken_is_the_one_found(self, prepared):
+        phrases = [
+            {"words": "seven sits this one", "does": "out"},     # holds the word, never said
+            {"words": "Alice and Bob", "does": "in"},            # said, without the word
+            {"words": "Dana in for SEVEN,", "does": "in"},       # said, with the word
+            {"words": "seven stays on", "does": "in"},           # said too, but later in the list
+        ]
+        assert _worksheet_phrase("Seven", phrases, TRANSCRIPT) is phrases[2]
+        assert len(prepared) == 1
+
+    def test_it_finds_what_checking_each_phrase_would_find(self):
+        """Against the long way round, on replies of every awkward shape: a
+        phrase that is no object, one without words, words that are not
+        text, punctuation and capitals the looking has to see through."""
+        rng = random.Random(11)
+        vocabulary = ["alice", "bob", "dana", "seven", "in", "for", "and", "the", "line", "is",
+                      "comes", "off", "stays", "on", "7", "12"]
+        found = 0
+        for _ in range(400):
+            spoken = [rng.choice(vocabulary) for _ in range(rng.randint(0, 30))]
+            transcript = rng.choice([" ", ", ", " - ", ".  "]).join(spoken)
+            phrases = []
+            for _ in range(rng.randint(0, 8)):
+                kind = rng.random()
+                if kind < 0.1:
+                    phrases.append(rng.choice([None, "seven in", 7, ["seven"]]))
+                elif kind < 0.2:
+                    phrases.append({"does": "in"})
+                elif kind < 0.3:
+                    phrases.append({"words": rng.choice([None, 7, "", "  ", "?!"]), "does": "in"})
+                elif kind < 0.65 and spoken:
+                    start = rng.randrange(len(spoken))
+                    cut = spoken[start:start + rng.randint(1, 5)]
+                    words = rng.choice([" ", ", ", "  "]).join(cut)
+                    phrases.append({"words": rng.choice([words, words.upper(), words + "!"]), "does": "in"})
+                else:
+                    made_up = [rng.choice(vocabulary) for _ in range(rng.randint(1, 4))]
+                    phrases.append({"words": " ".join(made_up), "does": "out"})
+            if spoken and rng.random() < 0.6:
+                heard = rng.choice(spoken)
+                heard = rng.choice([heard, heard.upper(), heard + "."])
+            else:
+                heard = rng.choice(vocabulary + ["", "  ", "nobody", "?"])
+            expected = phrase_by_checking_each(heard, phrases, transcript)
+            assert _worksheet_phrase(heard, phrases, transcript) is expected
+            found += expected is not None
+        # The cases are not all of one kind.
+        assert 50 < found < 350
 
 
 # =============================================================================
