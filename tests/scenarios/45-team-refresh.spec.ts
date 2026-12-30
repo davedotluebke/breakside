@@ -619,6 +619,45 @@ test.describe('a refresh of the teams', () => {
       expect((await storedTeam(page, teamId)).iconUrl).toBeNull();
     });
 
+    test('leaves a new icon to be saved after a look at the email lists', async ({ page }) => {
+      const teamId = await teamWithAlice(page);
+      await openTeamSettings(page);
+      await loadIcon(page, RED);
+      await page.click('#openTeamMailBtn');
+      await page.click('#backFromTeamMailBtn');
+      await expect(page.locator('#iconPreview')).toHaveAttribute('src', RED);
+      await makeStoredTeamNewer(page, teamId);
+
+      await refresh(page);
+      await saveIdentity(page);
+      expect((await storedTeam(page, teamId)).iconUrl).toBe(RED);
+    });
+
+    // A picture can take a while to load, and the coach goes on meanwhile.
+    test('does not have an icon saved for another team than it was loaded for', async ({ page }) => {
+      await teamWithAlice(page);
+      const picture = gate();
+      await page.route('**/api/proxy-image', async route => {
+        await picture.opened;
+        await route.fulfill({ json: { dataUrl: RED } });
+      });
+      await openTeamSettings(page);
+      await page.fill('#teamIconUrlInput', 'https://icons.example/team.png');
+      await page.click('#fetchIconBtn');
+      await page.click('#backFromSettingsBtn');
+      await page.click('#backFromStartGameBtn');
+      const uploaded = page.waitForRequest(r => TEAM_UPLOADS.test(r.url()) && r.method() === 'POST');
+      await createTeam(page, 'Another Team');
+      const otherId = (await uploaded).postDataJSON().id as string;
+      await openTeamSettings(page);
+
+      picture.open();
+      await expect(page.locator('#fetchIconBtn')).toBeEnabled();
+      await expect(page.locator('#iconPreviewContainer')).toBeHidden();
+      await saveIdentity(page);
+      expect((await storedTeam(page, otherId)).iconUrl).toBeNull();
+    });
+
     // An icon is saved once. After that the stored one counts again.
     test("does not put a saved icon over another coach's with the next save", async ({ page }) => {
       const teamId = await teamWithAlice(page);
