@@ -2179,7 +2179,7 @@ def _shares_of_no_known_team(games: Iterable[str]) -> List[str]:
     if not silent:
         return []
     stored = {("game", game_id) for game_id in games}
-    stored |= {("event", event.get("id")) for event in event_storage.list_events()}
+    stored |= {("event", event["id"]) for event in event_storage.list_events()}
     return [share.id for share in silent if not share.opens & stored]
 
 
@@ -2296,8 +2296,7 @@ def _delete_stored_under_team(team_id: str, held: Dict[str, Any]) -> None:
     # The links first. If a link's record cannot be read, only the game or the
     # event it opens says whose it is, and an erase that stops in between has
     # to find it again.
-    for share_id in sorted(held["shares"]):
-        share_storage.delete_share(share_id)
+    share_storage.delete_shares(held["shares"])
     # A game and an event take their links with them, so also one that was
     # made since the list was.
     for game_id in held["games"]:
@@ -2349,11 +2348,13 @@ def erase_team(team_id: str, *, dry_run: bool = False,
             left on no team by the second one, not by neither.
 
     Returns:
-        ``{"teamId", "dryRun", "counts", "orphanedPlayerIds", "warnings"}``.
-        Here ``games`` counts games *deleted* and ``versions`` the backups
-        destroyed with them. ``orphanedPlayerIds`` lists the players this
-        leaves on no roster: all of them in a preview, and after an erasure
-        the ones that were not erased with the team.
+        ``{"teamId", "dryRun", "counts", "orphanedPlayerIds",
+        "unmatchedShares", "warnings"}``. Here ``games`` counts games
+        *deleted* and ``versions`` the backups destroyed with them.
+        ``orphanedPlayerIds`` lists the players this leaves on no roster: all
+        of them in a preview, and after an erasure the ones that were not
+        erased with the team. ``unmatchedShares`` counts the damaged share
+        links that are left because they could be any team's.
     """
     counts = _empty_counts()
     warnings: List[str] = []
@@ -2474,6 +2475,7 @@ def erase_team(team_id: str, *, dry_run: bool = False,
             "dryRun": True,
             "counts": counts,
             "orphanedPlayerIds": orphans,
+            "unmatchedShares": len(unmatched_shares),
             "warnings": warnings,
         }
 
@@ -2549,5 +2551,6 @@ def erase_team(team_id: str, *, dry_run: bool = False,
         "dryRun": False,
         "counts": counts,
         "orphanedPlayerIds": survivors,
+        "unmatchedShares": len(unmatched_shares),
         "warnings": warnings,
     }

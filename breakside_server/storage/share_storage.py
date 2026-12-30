@@ -286,18 +286,19 @@ def _read_record(share_file: Path) -> Dict[str, Any]:
 
 def _records_of(share_ids: Iterable[Any]) -> List[Dict[str, Any]]:
     """The records of the shares the index names, newest first. One that does
-    not read is left out, and the log names it by its ID, which is random: one
-    such file must not take the whole list down (``JsonEntityStore.list``)."""
+    not read, or lacks the hash its link is made of, is left out, and the log
+    names it by its ID, which is random: one such file must not take the whole
+    list down (``JsonEntityStore.list``)."""
     shares = []
     for share_id in share_ids:
         try:
             share = _read_record(_share_file(share_id))
         except FileNotFoundError:
             continue  # An entry of the index with no record behind it
-        if share:
+        if share.get("hash"):
             shares.append(share)
         else:
-            logger.warning("Share record %s cannot be read: left out of a list", share_id)
+            logger.warning("Share record %s is damaged: left out of a list", share_id)
 
     def made(share: Dict[str, Any]) -> str:
         created_at = share.get("createdAt")
@@ -366,8 +367,7 @@ def revoke_share(share_id: str, revoked_by: str) -> bool:
 
 def delete_share(share_id: str) -> bool:
     """
-    Permanently delete a share link: the record, whatever is in it, and then
-    its entries in the index.
+    Permanently delete a share link.
 
     Note: Prefer revoke_share() to maintain audit trail.
 
@@ -377,14 +377,37 @@ def delete_share(share_id: str) -> bool:
     Returns:
         True if deleted, False if not found
     """
-    with records_lock():
-        try:
-            _share_file(share_id).unlink()
-        except FileNotFoundError:
-            return False
-        _keep_entries(lambda entry: entry != share_id)
+    return delete_shares([share_id]) == 1
 
-    return True
+
+def delete_shares(share_ids: Iterable[str]) -> int:
+    """
+    Permanently delete share links: the records, whatever is in them, and
+    then their entries in the index.
+
+    In one step, however many there are. The index is written to disk once,
+    and whoever makes a link or turns one off meanwhile waits for that long,
+    with every other request behind them. Link by link, they could wait until
+    the last one is gone: whoever lets go of the lock and asks for it again
+    mostly gets it before those who wait.
+
+    Args:
+        share_ids: The share IDs; one that no record has is passed over
+
+    Returns:
+        How many share records were deleted
+    """
+    gone = set(share_ids)
+    deleted = 0
+    with records_lock():
+        for share_id in sorted(gone):
+            try:
+                _share_file(share_id).unlink()
+            except FileNotFoundError:
+                continue
+            deleted += 1
+        _keep_entries(lambda entry: not isinstance(entry, str) or entry not in gone)
+    return deleted
 
 
 def _load_index() -> Any:
@@ -582,10 +605,20 @@ def drop_entries_without_record() -> None:
     more. Nothing says whose they were, so all of them go. What has a record
     behind it stays, also if the record does not read: the index is then all
     that says what it opens.
+
+    An index file that does not hold an index is left for whoever runs the
+    server, and the log says so.
     """
     with records_lock():
         stored = {share_file.stem for share_file in _record_files()}
         _keep_entries(lambda entry: isinstance(entry, str) and entry in stored)
+        try:
+            damaged = not _read_record(INDEX_FILE)
+        except FileNotFoundError:
+            damaged = False  # There is none: no link was made yet
+    if damaged:
+        logger.warning("The index file of the share links does not hold an index. "
+                       "It is left as it was, and can still name what was erased.")
 
 
 def rebuild_share_index() -> Dict[str, Any]:

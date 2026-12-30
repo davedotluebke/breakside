@@ -158,8 +158,13 @@ class JsonEntityStore:
             # A file that holds something other than a record (a list, a
             # number) is passed over like one that does not parse: one such
             # file must not take the whole list down.
-            if isinstance(entity, dict):
-                entities.append(entity)
+            if not isinstance(entity, dict):
+                continue
+            # A record is read, written and deleted by the name of its file,
+            # so one that lacks its ID (``save`` always writes it) has that.
+            if not isinstance(entity.get("id"), str):
+                entity["id"] = entity_file.stem
+            entities.append(entity)
 
         entities.sort(key=self._order, reverse=self._sort_reverse)
         return entities
