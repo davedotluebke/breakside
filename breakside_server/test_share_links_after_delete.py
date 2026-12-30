@@ -408,15 +408,24 @@ class TestANewGameStartsWithNoLink:
 
         assert answer(client, links["a1"]) == 200
 
-    def test_a_save_that_is_refused_takes_nothing(self, world, links, document):
-        from storage import game_storage
+    @pytest.mark.parametrize("why", ["its writer may not", "its team is being deleted"])
+    def test_a_save_that_is_refused_takes_nothing(self, world, links, document, why):
+        from storage import game_storage, tombstones
         shutil.rmtree(world["root"] / "games" / GAME_A1)
         before = tree(world["root"] / "shares")
 
         def refuse(incoming, existing):
             raise PermissionError("not this writer's team")
-        with pytest.raises(PermissionError):
-            game_storage.save_game_version(GAME_A1, document, guard=refuse)
+        if why == "its writer may not":
+            with pytest.raises(PermissionError):
+                game_storage.save_game_version(GAME_A1, document, guard=refuse)
+        else:
+            tombstones.close_team_for_delete(TEAM_A)
+            try:
+                with pytest.raises(tombstones.TeamClosed):
+                    game_storage.save_game_version(GAME_A1, document)
+            finally:
+                tombstones.reopen_team(TEAM_A)
 
         assert tree(world["root"] / "shares") == before
 
