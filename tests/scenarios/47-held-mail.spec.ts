@@ -323,3 +323,17 @@ test('an address typed into the search box is asked about in a request\'s body, 
   ]);
   expect(asked.filter(r => /@|morgan|nora/i.test(decodeURIComponent(r.url))).map(r => r.url)).toEqual([]);
 });
+
+test('a long address in the search box breaks in the lines that say nobody matches it', async ({ page }) => {
+  await teamWithLists(page);
+  await openEmailLists(page);
+  await page.locator('[data-search]').fill(`${'morgan'.repeat(10)}@${'practice'.repeat(7)}.example.com`);
+  const lines = page.locator('.mail-search-count');
+  await expect(lines).toHaveText([/^No people match/, /^No players match/]);
+  for (const width of [320, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), `the page at ${width}`).toBeLessThanOrEqual(width);
+    const cutOff = await lines.evaluateAll(all => all.filter(line => line.scrollWidth > line.clientWidth).length);
+    expect(cutOff, `lines with text beside their box at ${width}`).toBe(0);
+  }
+});

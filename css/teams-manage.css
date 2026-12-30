@@ -1874,6 +1874,7 @@
     margin: 0 0 8px;
     font-size: 0.85rem;
     color: var(--text-muted);
+    overflow-wrap: anywhere;   /* it repeats what was typed, an address of any length */
 }
 
 .mail-note-hit {
