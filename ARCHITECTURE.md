@@ -3887,8 +3887,8 @@ environment variables listed in `breakside_server/config.py`.
 1. Triggers on push to `main` branch
 2. Stamps the deploy-time build number into the checkout (`increment-version.py stamp` — see *Version stamping* below); nothing is committed or pushed back
 3. Syncs PWA files to S3 (`breakside.pro`) using the shared exclude list `scripts/deploy-excludes.txt`
-4. Uploads the stamped `version.json` and `service-worker.js` with no-cache headers
-5. Syncs viewer to S3
+4. Sends the files of `scripts/deploy-revalidate.txt` a second time, with `Cache-Control: no-cache` (*Browser caching* below)
+5. Uploads the stamped `version.json` and `service-worker.js` with no-cache headers
 6. Invalidates the CloudFront cache
 
 **Version stamping** — Build numbers are **never committed**. The committed `version.json` carries the placeholder `build: "dev"` (and `service-worker.js` the cacheName `'build-dev'`); the committed semver `version` string is bumped manually via `python3 increment-version.py major|minor|patch`. At deploy time, both the production workflow and `deploy-staging.sh` run `increment-version.py stamp`, which:
@@ -3900,14 +3900,22 @@ The client (`main.js` `checkForAppUpdate`) compares builds and deploy stamps by 
 
 **S3 exclude list** — `scripts/deploy-excludes.txt` is the single source of truth for what the PWA syncs exclude, shared by production CI and the staging script (backend, data, scripts, tests, docs, dot-directories, gitignored local secrets). Note `aws s3 sync --delete` never deletes bucket objects matching an exclude, so files published before a pattern was added must be removed once with `aws s3 rm`.
 
+**Browser caching** — The bucket sends no `Cache-Control` unless a deploy sets one, and a browser told nothing keeps a file by its own rule of thumb (commonly a tenth of the time since the file was last uploaded: hours when deploys are days apart, days when they are weeks apart). After a deploy such a browser can show an old page, or a new page with an old script. Three things stand against that:
+
+- `version.json` and `service-worker.js` are uploaded with `no-cache, no-store, must-revalidate`.
+- Where the app's service worker is in control, it fetches every file of the site with `cache: 'reload'`, past the browser's cache (`reloadRequest()` in `service-worker.js`). That covers the app once it has been opened, and the other pages of the site in the same browser.
+- Every page, script and stylesheet is sent with `Cache-Control: no-cache`: the browser may keep its copy and must ask before it uses it, so an unchanged file costs one short answer. This is for a browser in which no worker is in control: a first visit, an invite link or a link from a sign-in mail opened in a browser that has never had the app, a private window, another app's built-in browser. Pages, scripts and stylesheets are what must fit together, so all of them are listed and not the pages alone: a page that is asked about while its scripts are not would come up new with old scripts after a deploy. Under a worker the header changes nothing, since `cache: 'reload'` fetches each file whole whatever the header says. The list is `scripts/deploy-revalidate.txt`, shared by both deploys. Each sends the listed files a second time after the sync (`aws s3 cp --recursive`, with the exclude list applied after the list, so nothing is sent that the sync does not publish), because one `sync` puts the same headers on everything it uploads, and skips a file it takes to be unchanged, which would then stay without. The second upload has to follow the sync, which replaces a file together with its headers. If it fails, the deploy carries on with a warning: the files are up, without the header.
+
+`tests/unit/deployRevalidate.test.mjs` fails when a published page, script or stylesheet is not covered by the list, when a page loads something from this site that is not, and when the two deploys differ in how they send it. Pictures, fonts and video are left to the browser's rule of thumb: an old copy of one of those breaks nothing. Both deploys look for the two shared lists before they upload anything and stop if one is missing. A change to either list alone deploys nothing (`scripts/` is among the paths a push may touch without a deploy), so it takes effect with the next deploy.
+
 **Staging** — Manual deploy via `./scripts/deploy-staging.sh "<short version description>"`:
 
 Always pass a short version description (e.g. `"test audio narration v2"`) so testers can visually verify which build they're running. The deploy:
 
 1. Stamps build number + `deployStamp` + `deployLabel` into temp copies of `version.json`/`service-worker.js` (working tree untouched)
 2. Syncs the working directory to `staging.breakside.pro` (same shared exclude list as prod)
-3. Uploads the stamped `version.json` and service worker with no-cache headers
-4. Syncs viewer to S3
+3. Sends the files of `scripts/deploy-revalidate.txt` a second time, with `Cache-Control: no-cache`
+4. Uploads the stamped `version.json` and service worker with no-cache headers
 5. Invalidates the CloudFront cache
 
 Staging has a purple header (vs production orange) via the `staging` class that `/boot.js` sets on `<html>` (css: `html.staging`). The deploy stamp lets the PWA detect redeploys without a commit — tap Online/About to check for updates. The label appears in the version toast as `[label]`, making it the easiest way to confirm "am I actually on the build I just deployed?"

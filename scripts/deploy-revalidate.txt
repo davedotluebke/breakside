@@ -1,0 +1,26 @@
+# Files a browser must ask the server about before it uses the copy it holds:
+# both PWA deploys send them with "Cache-Control: no-cache".
+#   production: .github/workflows/main.yml
+#   staging:    scripts/deploy-staging.sh
+# Blank lines and lines starting with # are ignored. The patterns are the AWS
+# CLI's: * also matches "/", and a pattern is read from the top of the site.
+# A line is used as written, so no blanks before or after a pattern.
+#
+# Why these: told nothing, a browser keeps a file by its own rule of thumb,
+# for hours or days, so after a deploy it can show an old page, or a new page
+# with an old script. Pages, scripts and stylesheets are what must fit
+# together, so every one of them is listed. Where the app's service worker is
+# in control it fetches every file of the site past the browser's cache
+# anyway, and the header changes nothing; it is for a browser without one: a
+# first visit, an invite link, a link in a sign-in mail, a private window or
+# another app's built-in browser. Pictures, fonts and video are left to the
+# browser: an old copy of one of those breaks nothing.
+#
+# The shared exclude list (deploy-excludes.txt) is applied after this one, so
+# nothing is sent that the deploy does not publish. A unit test
+# (tests/unit/deployRevalidate.test.mjs) fails when a published page, or
+# anything a page loads from this site, is not covered.
+
+*.html
+*.js
+*.css
