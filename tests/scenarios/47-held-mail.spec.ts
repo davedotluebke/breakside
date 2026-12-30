@@ -83,6 +83,9 @@ test.describe('held messages', () => {
   test('each says why it waits, and offers to add its sender only where the server would', async ({ page, request }) => {
     const slug = await teamWithLists(page);
     expect(await receive(request, `${slug}@${DOMAIN}`, 'Practice')).toMatchObject([{ action: 'quarantine', reason: 'unknown-sender' }]);
+    for (const [name, kind, status] of [['Omar', 'other', 'paused'], ['Sam', 'other', 'paused'], ['Sam', 'manager', 'active']]) {
+      expect(await mailRequest(page, '/contacts', 'POST', { kind, name, status, email: `${name.toLowerCase()}@example.com` })).toBe(200);
+    }
 
     // The message the server holds, several times over: each with a reason of
     // its own and with what the checks made of its sender.
@@ -90,6 +93,15 @@ test.describe('held messages', () => {
       { held: { senderCheck: null }, why: 'Sender not in the directory', add: true },
       { held: { senderCheck: 'pass' }, why: 'Sender not in the directory', add: true },
       { held: { senderCheck: 'pass', from: null }, why: 'Sender not in the directory' },
+      // Nora is in the directory, and so is Omar, who is paused. Sam is there twice, paused as one of them.
+      { held: { senderCheck: 'pass', from: 'nora@example.com' }, why: 'Sender was not active in the directory when it came' },
+      { held: { senderCheck: 'pass', from: 'sam@example.com' }, why: 'Sender was not active in the directory when it came' },
+      { held: { senderCheck: 'pass', from: 'Omar@Example.com' }, why: 'Sender is in the directory, but not active' },
+      {
+        held: { senderCheck: 'unverified', from: 'omar@example.com' },
+        why: 'Sender is in the directory, but not active',
+        advice: 'It could not be confirmed who sent it.',
+      },
       {
         held: { senderCheck: 'unverified' },
         why: 'Sender not in the directory',
@@ -103,8 +115,8 @@ test.describe('held messages', () => {
       { held: { reason: 'not-allowed-to-post', senderCheck: 'pass', knownSender: true }, why: 'Sender may not post to this list' },
       {
         held: { senderCheck: 'unverified', oddHeaders: true },
-        why: 'Sender not in the directory',
-        advice: 'It could not be confirmed who sent it. The technical lines at its top are not written the way mail programs write them. '
+        why: 'Could not confirm who sent it (it may still be genuine)',
+        advice: 'The technical lines at its top are not written the way mail programs write them. '
           + 'Unless you expect it, ask the person it names before you deliver it.',
       },
       {
@@ -122,7 +134,7 @@ test.describe('held messages', () => {
       {
         held: { reason: 'list-disabled', senderCheck: 'pass' },
         why: 'List is turned off',
-        advice: 'The sender is not in the directory. The message can be delivered once the list is turned on.',
+        advice: 'Sender not in the directory. The message can be delivered once the list is turned on.',
       },
       {
         held: { reason: 'team-hourly-limit', senderCheck: 'pass', knownSender: true },
@@ -210,15 +222,23 @@ test.describe('held messages', () => {
 
   test('Add & deliver puts a stranger in the directory and sends the message on', async ({ page, request }) => {
     const slug = await teamWithLists(page);
+    await receive(request, `${slug}@${DOMAIN}`, 'A second question');
     await receive(request, `${slug}@${DOMAIN}`, 'Practice');
     await openEmailLists(page);
+    await expect(page.locator('.mail-held [data-action="release-add"]')).toHaveCount(2);
     await expect(page.locator('[data-section="directory"]')).not.toContainText(STRANGER.email);
 
     const answers = ['other', STRANGER.name];
     page.on('dialog', dialog => dialog.accept(answers.shift()));
-    await page.locator('.mail-held [data-action="release-add"]').click();
-    await expect(page.locator('#mailQuarantineList')).toHaveText('Nothing held.');
+    await page.locator('.mail-held', { hasText: 'Practice' }).locator('[data-action="release-add"]').click();
+    const other = page.locator('.mail-held');
+    await expect(other).toHaveCount(1);
     await expect(page.locator('[data-section="directory"]')).toContainText(STRANGER.email);
+    // Their other message is not to add them a second time.
+    await expect(other.locator('.member-name')).toHaveText('A second question');
+    await expect(other.locator('.mail-reason')).toHaveText('Sender was not active in the directory when it came');
+    await expect(other.locator('[data-action="release-add"]')).toHaveCount(0);
+    await expect(other.locator('[data-action="release"]')).toHaveCount(1);
     const latest = page.locator('.mail-log tr').first();
     await expect(latest).toContainText('Practice');
     await expect(latest).toContainText('to 2 recipients');       // Nora, and the sender
@@ -305,7 +325,7 @@ test('the activity log says in words why a message did not go out', async ({ pag
 
   const what = page.locator('.mail-log tr td:last-child');
   // The server's own row for the held message comes first.
-  await expect(what).toHaveText(['Sender not in the directory', ...rows.map(row => row.words)]);
+  await expect(what).toHaveText(['Sender not in the directory, or not active', ...rows.map(row => row.words)]);
   await expect(page.locator('.mail-log i')).toHaveCount(0);
 });
 

@@ -19,7 +19,7 @@ import { toIdTable } from '../utils/idTable.js';
 // held message the rest goes into the advice below.
 const REASON_LABELS = toIdTable({
     // Held for a coach.
-    'unknown-sender': 'Sender not in the directory',
+    'unknown-sender': 'Sender not in the directory, or not active',
     'not-allowed-to-post': 'Sender may not post to this list',
     'not-on-event': 'Sender is not on this event\'s list',
     'unverified-sender': 'Could not confirm who sent it (it may still be genuine)',
@@ -70,57 +70,81 @@ export function reasonLabel(reason) {
 }
 
 /**
- * Whether the checks made when a message arrived leave the address it gives
- * as its sender open to doubt. `senderCheck` is 'pass' when they tie the
- * message to that address, null when there were none to go by, and absent on
- * a message held before the server kept the result.
+ * How the sender of a message that was held as a stranger's stands in the
+ * directory, as it is now. `contact` is whoever has the address there, null
+ * for nobody. The server takes mail only from active contacts, so that of a
+ * paused one is held like a stranger's; and somebody who is active now has
+ * been added, or taken up again, since the message came.
+ */
+function senderStanding(contact) {
+    if (!contact) return 'Sender not in the directory';
+    if ((contact.status || 'active') !== 'active') return 'Sender is in the directory, but not active';
+    return 'Sender was not active in the directory when it came';
+}
+
+/**
+ * Whether it is open to doubt that a message comes from the address it gives
+ * as its sender. `senderCheck` is what the checks made on its arrival came
+ * to: 'pass' when they tie the message to that address, null when there were
+ * none to go by, and absent on a message held before the server kept it.
+ * `oddHeaders` is set where the lines that say who sent it can be read in
+ * more than one way.
  */
 function senderInDoubt(item) {
-    return item.reason === 'unverified-sender' || (item.senderCheck != null && item.senderCheck !== 'pass');
+    return item.reason === 'unverified-sender' || Boolean(item.oddHeaders)
+        || (item.senderCheck != null && item.senderCheck !== 'pass');
 }
 
 /**
  * Whether "Add & deliver" is offered for a held message: for one from an
- * address that is not in the directory, and only while nothing puts that
+ * address that nobody in the directory has, and only while nothing puts that
  * address in doubt. A From line is what a message says about itself, and an
  * address in the directory may post from then on, so the server refuses to
  * add one on that word alone. A coach who knows the address adds it by hand.
  */
-export function mayAddSender(item) {
-    return item.reason === 'unknown-sender' && Boolean(item.from) && !senderInDoubt(item);
+export function mayAddSender(item, contact = null) {
+    return item.reason === 'unknown-sender' && Boolean(item.from) && !contact && !senderInDoubt(item);
 }
 
 // These say themselves that it is not certain who sent the message.
 const ABOUT_WHO_SENT_IT = new Set(['unverified-sender', 'dmarc-fail', 'auth-fail']);
 
 /** What a coach can do about a message that nothing ties to its sender. */
-function doubtAdvice(item) {
-    // Before the other two: the address on such a message's row may not be
-    // its writer's. One that names no address shows the sending server's.
+function doubtAdvice(item, contact) {
     if (item.oddHeaders) {
         return 'The technical lines at its top are not written the way mail programs write them. '
             + 'Unless you expect it, ask the person it names before you deliver it.';
     }
     if (item.reason === 'unverified-sender') return 'If you are sure that it is from the person it names, deliver it.';
-    if (item.reason === 'unknown-sender') return 'If you know the address, add it with the form below.';
+    if (item.reason === 'unknown-sender' && !contact) return 'If you know the address, add it with the form below.';
     return '';
 }
 
 /**
  * For a message's row among the held ones: `label`, why it is held, and
  * `advice`, what else a coach should know before delivering it ('' where the
- * label says enough). A message is held for the first reason that applies.
- * One that waits because its list is turned off can also be from somebody
- * the team does not know, or one that nothing ties to the person it names,
- * and then the row says so: Deliver takes the coach's word for it.
+ * label says enough). `contact` is who has the sender's address in the
+ * directory now, as for `mayAddSender`.
+ *
+ * A message is held for the first reason that applies. One that waits
+ * because its list is turned off can also be from somebody the team does not
+ * know, or one that nothing ties to the person it names, and then the row
+ * says so: Deliver takes the coach's word for it.
  */
-export function heldReason(item) {
+export function heldReason(item, contact = null) {
+    // Where the headers are odd, the address on the row may not be its
+    // writer's (a message that names none shows the sending server's), so
+    // nothing is said of how that address stands in the directory.
+    const reason = item.oddHeaders && item.reason === 'unknown-sender' ? 'unverified-sender' : item.reason;
     const advice = [];
-    if (item.knownSender === false && item.reason !== 'unknown-sender') advice.push('The sender is not in the directory.');
+    if (item.knownSender === false && !item.oddHeaders && reason !== 'unknown-sender') advice.push(`${senderStanding(contact)}.`);
     if (senderInDoubt(item)) {
-        if (!ABOUT_WHO_SENT_IT.has(item.reason)) advice.push('It could not be confirmed who sent it.');
-        advice.push(doubtAdvice(item));
+        if (!ABOUT_WHO_SENT_IT.has(reason)) advice.push('It could not be confirmed who sent it.');
+        advice.push(doubtAdvice(item, contact));
     }
-    advice.push(HELD_ADVICE[item.reason]);
-    return { label: reasonLabel(item.reason), advice: advice.filter(Boolean).join(' ') };
+    advice.push(HELD_ADVICE[reason]);
+    return {
+        label: reason === 'unknown-sender' ? senderStanding(contact) : reasonLabel(reason),
+        advice: advice.filter(Boolean).join(' '),
+    };
 }

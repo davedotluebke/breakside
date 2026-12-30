@@ -962,8 +962,17 @@ async function loadLog() {
     }
 }
 
+/** Who has an address in the directory as it is now, somebody active first; null when nobody has. */
+function contactWith(email) {
+    const address = String(email || '').trim().toLowerCase();
+    if (!address) return null;
+    const found = (state.contacts || []).filter(c => contactEmails(c).some(e => e.toLowerCase() === address));
+    return found.find(c => (c.status || 'active') === 'active') || found[0] || null;
+}
+
 function renderHeld(item) {
-    const why = heldReason(item);
+    const contact = contactWith(item.from);
+    const why = heldReason(item, contact);
     return `
         <div class="member-item mail-held" data-held-id="${escAttr(item.id)}">
             <div class="member-info">
@@ -977,7 +986,7 @@ function renderHeld(item) {
             </div>
             <div class="mail-contact-actions">
                 <button class="icon-button" data-action="preview-held" data-id="${escAttr(item.id)}" title="Show the message"><i class="fas fa-eye"></i></button>
-                ${mayAddSender(item) ? `<button class="invite-btn viewer-invite" data-action="release-add" data-id="${escAttr(item.id)}" data-from="${escAttr(item.from)}" data-name="${escAttr(item.fromName || '')}" title="Add the sender to the directory, then deliver"><i class="fas fa-user-plus"></i> Add &amp; deliver</button>` : ''}
+                ${mayAddSender(item, contact) ? `<button class="invite-btn viewer-invite" data-action="release-add" data-id="${escAttr(item.id)}" data-from="${escAttr(item.from)}" data-name="${escAttr(item.fromName || '')}" title="Add the sender to the directory, then deliver"><i class="fas fa-user-plus"></i> Add &amp; deliver</button>` : ''}
                 <button class="invite-btn coach-invite" data-action="release" data-id="${escAttr(item.id)}" title="Deliver this message"><i class="fas fa-paper-plane"></i> Deliver</button>
                 <button class="icon-button remove-member-btn" data-action="discard" data-id="${escAttr(item.id)}" title="Discard"><i class="fas fa-trash"></i></button>
             </div>

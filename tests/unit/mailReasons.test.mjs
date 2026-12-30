@@ -129,16 +129,6 @@ test('a message held for something else says so when it could not be confirmed w
         assert.equal(advice('list-disabled'), `${doubt} The message can be delivered once the list is turned on.`);
         assert.equal(advice('team-hourly-limit'), `${doubt} The message can be delivered once an hour has passed.`);
     }
-    // One whose headers are out of the ordinary, too: the address on its row
-    // may not be its writer's, so the form is not where to put it.
-    const odd = 'The technical lines at its top are not written the way mail programs write them. '
-        + 'Unless you expect it, ask the person it names before you deliver it.';
-    const advice = (reason, senderCheck = 'unverified') => heldReason({ reason, from: 'morgan@example.com', senderCheck, oddHeaders: true }).advice;
-    assert.equal(advice('unknown-sender'), `${doubt} ${odd}`);
-    assert.equal(advice('not-allowed-to-post'), `${doubt} ${odd}`);
-    assert.equal(advice('team-daily-limit'), `${doubt} ${odd} The message can be delivered once a day has passed.`);
-    assert.equal(advice('unverified-sender'), odd);
-    assert.equal(advice('dmarc-fail', 'fail'), odd);
     // Whatever it is held for: the row says it, and says it once.
     const said = item => Object.values(heldReason(item)).join(' ')
         .match(/could not be confirmed who sent it|Could not confirm who sent it|Possible spoof/g) || [];
@@ -152,16 +142,56 @@ test('a message held for something else says so when it could not be confirmed w
     }
 });
 
-test('a message held for something else says so when its sender is not in the directory', () => {
-    const stranger = 'The sender is not in the directory.';
-    assert.equal(heldReason({ reason: 'list-disabled', knownSender: false, senderCheck: 'pass' }).advice,
-        `${stranger} The message can be delivered once the list is turned on.`);
-    assert.equal(heldReason({ reason: 'list-disabled', knownSender: false, senderCheck: 'unverified' }).advice,
-        `${stranger} It could not be confirmed who sent it. The message can be delivered once the list is turned on.`);
-    for (const reason of [...serverReasons(), 'something-new']) {
-        const says = knownSender => heldReason({ reason, knownSender, senderCheck: 'pass' }).advice.includes(stranger);
-        assert.equal(says(false), reason !== 'unknown-sender', `${reason}: its label says it, or the line below`);
-        for (const knownSender of [true, null, undefined]) assert.equal(says(knownSender), false, `${reason}, ${knownSender}`);
+test('a stranger\'s message says how its sender stands in the directory now', () => {
+    const held = { reason: 'unknown-sender', from: 'morgan@example.com', senderCheck: 'pass', knownSender: false };
+    const listOff = 'The message can be delivered once the list is turned on.';
+    const standings = [
+        // [who has the address there now, what the row says]
+        [null, 'Sender not in the directory'],
+        [{ status: 'paused' }, 'Sender is in the directory, but not active'],
+        [{ status: 'alumni' }, 'Sender is in the directory, but not active'],
+        [{ status: 'active' }, 'Sender was not active in the directory when it came'],
+        [{}, 'Sender was not active in the directory when it came'],
+    ];
+    for (const [contact, words] of standings) {
+        assert.deepEqual(heldReason(held, contact), { label: words, advice: '' });
+        assert.equal(mayAddSender(held, contact), contact === null, `added once, and not beside somebody who is there: ${words}`);
+        // In doubt: somebody who is there already is not to be added by hand.
+        assert.deepEqual(heldReason({ ...held, senderCheck: 'unverified' }, contact), {
+            label: words,
+            advice: `It could not be confirmed who sent it.${contact ? '' : ' If you know the address, add it with the form below.'}`,
+        });
+        // Held for something else: that is the label, and this the line below.
+        assert.deepEqual(heldReason({ ...held, reason: 'list-disabled' }, contact), { label: 'List is turned off', advice: `${words}. ${listOff}` });
+        assert.equal(heldReason({ ...held, reason: 'list-disabled', senderCheck: 'unverified' }, contact).advice,
+            `${words}. It could not be confirmed who sent it. ${listOff}`);
+    }
+    // Not of a sender the server knew, nor where it did not say.
+    for (const knownSender of [true, null, undefined]) {
+        assert.equal(heldReason({ ...held, reason: 'list-disabled', knownSender }).advice, listOff, String(knownSender));
+    }
+});
+
+test('where the headers are odd, nothing is said of the address on the row', () => {
+    // It may not be the writer's: a message that names no address shows the
+    // sending server's, and that can be somebody's in the directory.
+    const odd = 'The technical lines at its top are not written the way mail programs write them. '
+        + 'Unless you expect it, ask the person it names before you deliver it.';
+    const held = { from: 'morgan@example.com', senderCheck: 'unverified', knownSender: false, oddHeaders: true };
+    for (const contact of [null, { status: 'active' }, { status: 'paused' }]) {
+        const row = reason => heldReason({ ...held, reason }, contact);
+        for (const reason of ['unknown-sender', 'unverified-sender']) {
+            assert.deepEqual(row(reason), { label: 'Could not confirm who sent it (it may still be genuine)', advice: odd });
+        }
+        assert.deepEqual(row('list-disabled'), {
+            label: 'List is turned off',
+            advice: `It could not be confirmed who sent it. ${odd} The message can be delivered once the list is turned on.`,
+        });
+        assert.deepEqual(heldReason({ ...held, reason: 'dmarc-fail', senderCheck: 'fail' }, contact),
+            { label: 'Possible spoof (sender domain check failed)', advice: odd });
+        for (const senderCheck of ['unverified', null, undefined]) {
+            assert.equal(mayAddSender({ ...held, reason: 'unknown-sender', senderCheck }, contact), false);
+        }
     }
 });
 

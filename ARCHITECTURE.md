@@ -1561,19 +1561,25 @@ activity log share, and for a held message a second line with what a coach
 should know before delivering it. A message is held for the first reason
 that applies: one that waits because its list is turned off can also be a
 stranger's, or one that nothing ties to the person it names. So that line
-says, whatever the reason, when the sender is not in the directory
-(`knownSender`) and when it could not be confirmed who sent the message
-(`senderCheck`).
+says, whatever the reason, how a sender whom the server did not know
+(`knownSender`) stands in the directory, and when it could not be confirmed
+who sent the message (`senderCheck`). How the sender stands is looked up in
+the directory as it is now (`contactWith` in `teamMail.js`): the server
+takes mail only from active contacts, so that of a paused one is held like a
+stranger's, and a stranger may have been added since. Where the headers can
+be read in more than one way (`oddHeaders`), the address on the row need not
+be the writer's, and nothing is said of how it stands.
+
 The unit test reads the keys out of `policy.py`, `relay.py` and `limits.py`,
 so one that is added there without words here fails it; a key the app does
 not know, from a server newer than the page, is shown as it is. "Add &
 deliver" is offered for a message held because its sender is not in the
-directory, when it gives an address as its sender and the sender check
-passed or there was none to go by (`mayAddSender`). The server has the last
-word: a message held before the result of the check was kept is judged again
-when it is delivered, and the coach then gets the server's sentence. On a
-phone the words have the row's whole width, with the buttons below them; in
-the activity log a long reason wraps in its own column.
+directory, when it gives an address that nobody there has by now, and the
+sender check passed or there was none to go by (`mayAddSender`). The server
+has the last word: a message held before the result of the check was kept is
+judged again when it is delivered, and the coach then gets the server's
+sentence. On a phone the words have the row's whole width, with the buttons
+below them; in the activity log a long reason wraps in its own column.
 
 **The same message twice.** The queue hands a message over again when an
 attempt at it failed or the process stopped part-way, and now and then for
