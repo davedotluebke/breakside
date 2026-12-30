@@ -208,10 +208,13 @@ NARRATION_MAX_ROSTER_PLAYERS = _int_setting("NARRATION_MAX_ROSTER_PLAYERS", 40, 
 NARRATION_MAX_SQUAD_ROSTER_PLAYERS = _int_setting(
     "NARRATION_MAX_SQUAD_ROSTER_PLAYERS", 60, minimum=1)
 # A player's name or nickname, wherever a request names a player: on the
-# roster, in the previous lineup, in the current selection, on a squad.
-NARRATION_MAX_NAME_CHARS = _int_setting("NARRATION_MAX_NAME_CHARS", 80, minimum=1)
+# roster, in the previous lineup, in the current selection, on a squad. A
+# lineup or squads request carries the whole roster, so one player over a
+# bound stops both for the team: this one and the next are far past any real
+# name and number, and leave room for a remark typed into the field.
+NARRATION_MAX_NAME_CHARS = _int_setting("NARRATION_MAX_NAME_CHARS", 100, minimum=1)
 # A jersey number as the roster holds it ("7", "00", "12/21").
-NARRATION_MAX_NUMBER_CHARS = _int_setting("NARRATION_MAX_NUMBER_CHARS", 16, minimum=1)
+NARRATION_MAX_NUMBER_CHARS = _int_setting("NARRATION_MAX_NUMBER_CHARS", 20, minimum=1)
 # What the coach calls a squad. The picker's own field stops at 20.
 NARRATION_MAX_SQUAD_NAME_CHARS = _int_setting("NARRATION_MAX_SQUAD_NAME_CHARS", 40, minimum=1)
 # Events the live pass already recorded for the possession under review, and

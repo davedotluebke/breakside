@@ -283,6 +283,12 @@ class TestFieldBounds:
     """Oversize input is refused, not cut to fit, and refused before any of
     it is sent anywhere."""
 
+    def test_a_name_and_a_number_have_room_for_a_remark(self):
+        """A lineup or squads request carries the whole roster, so a player
+        over one of these bounds stops both for the team."""
+        assert config.NARRATION_MAX_NAME_CHARS == 100
+        assert config.NARRATION_MAX_NUMBER_CHARS == 20
+
     @pytest.mark.parametrize("route,path,setting", TEXT_BOUNDS, ids=_case_id)
     def test_text_one_past_its_bound_is_422(self, client, narration_data, model,
                                             route, path, setting):
