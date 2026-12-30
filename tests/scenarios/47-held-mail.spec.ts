@@ -144,6 +144,7 @@ test.describe('held messages', () => {
       reason: 'unknown-sender', from: STRANGER.email, fromName: STRANGER.name, senderCheck: null, knownSender: false,
     });
     await expect(page.locator('#mailQuarantineSection .section-description')).toContainText('sooner when there is no room for more');
+    await expect(page.locator('#teamMailContent')).toContainText('and so is mail when it cannot be confirmed who sent it');
 
     // On a phone the words have the row's width, and the buttons are below them.
     await page.setViewportSize({ width: 375, height: 812 });
