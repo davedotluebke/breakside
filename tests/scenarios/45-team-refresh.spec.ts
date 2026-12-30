@@ -2,17 +2,16 @@
  * A refresh of the teams never undoes a change made on this device
  * (store/sync.js syncUserTeams, changedHereSince).
  *
- * The app asks for the account's teams every few seconds and takes over what
- * looks newer. Two answers look newer and are not: one that comes while an
- * upload of the team is still waiting, and one that was on its way while the
- * upload went through. Both list the team as it was before. Taken over, a
- * player just added was off the team on this device, and the next upload,
- * for the next player, took them off the stored team as well.
+ * The app asks for the account's teams and their players every few seconds,
+ * and takes over what looks newer. Two answers look newer and are not: one
+ * that comes while a change made here is still waiting to be stored, and one
+ * that was on its way while the change was stored. Both show how things were
+ * before. Taken over, a player just added was off the team on this device, and
+ * the next upload, for the next player, took them off the stored team as well;
+ * a player just taken off was back.
  *
- * Each test puts a refresh into one of these gaps and then adds one more
- * player, as a coach would. The players' own list, which the refresh asks for
- * next and which mends the team when it arrives, is out of reach throughout:
- * on a slow connection it is, for a while.
+ * Each test puts a refresh into one of these gaps. What another coach changed
+ * is still taken over.
  */
 import { test, expect, Page } from '@playwright/test';
 import { TEST_PARAMS, BACKEND_URL } from '../helpers/constants';
@@ -43,8 +42,32 @@ async function teamWithAlice(page: Page) {
   await addPlayer(page, 'Alice', '7', 'FMP');
   await everythingStored(page);
   expect(await storedNames(page, teamId)).toEqual(['Alice']);
-  await page.route(/\/api\/teams\/[^/]+\/players$/, route => route.fulfill({ status: 503, body: '' }));
   return teamId;
+}
+
+/**
+ * The players' list, which the refresh asks for after the team, does not come.
+ * When it does, it mends who is on the team; on a slow connection that takes a
+ * while, and what the coach does meanwhile is what these tests are about.
+ */
+function withoutThePlayersList(page: Page) {
+  return page.route(/\/api\/teams\/[^/]+\/players$/, route => route.fulfill({ status: 503, body: '' }));
+}
+
+/** Uploads to this address wait until the gate is opened. */
+async function holdUploads(page: Page, address: RegExp) {
+  const upload = gate();
+  await page.route(address, async route => {
+    if (route.request().method() === 'POST') await upload.opened;
+    await route.continue();
+  });
+  return upload;
+}
+
+/** Name and number of everyone on the team, as this device has it. */
+function rosterHere(page: Page, teamId: string): Promise<string[]> {
+  return page.evaluate(id => (window as any).teams.find((t: any) => t.id === id)
+    .teamRoster.map((p: any) => `${p.name} ${p.number}`).sort(), teamId);
 }
 
 async function storedNames(page: Page, teamId: string) {
@@ -65,11 +88,8 @@ const refresh = (page: Page) => page.evaluate(() => (window as any).syncUserTeam
 test.describe('a refresh of the teams', () => {
   test('leaves a team alone while an upload of it is waiting', async ({ page }) => {
     const teamId = await teamWithAlice(page);
-    const upload = gate();
-    await page.route(/\/api\/teams$/, async route => {
-      if (route.request().method() === 'POST') await upload.opened;
-      await route.continue();
-    });
+    await withoutThePlayersList(page);
+    const upload = await holdUploads(page, /\/api\/teams$/);
 
     await addPlayer(page, 'Bob', '11', 'MMP');
     expect((await refresh(page)).success).toBe(true);
@@ -82,6 +102,7 @@ test.describe('a refresh of the teams', () => {
 
   test('does not take over an answer from before an upload that has arrived since', async ({ page }) => {
     const teamId = await teamWithAlice(page);
+    await withoutThePlayersList(page);
     const asked = gate();
     const answer = gate();
     await page.route(/\/api\/auth\/teams$/, async route => {
@@ -104,17 +125,44 @@ test.describe('a refresh of the teams', () => {
     expect(await storedNames(page, teamId)).toEqual(['Alice', 'Bob', 'Charlie']);
   });
 
-  test("still takes over another coach's change", async ({ page }) => {
+  test('does not put back a player who was just taken off', async ({ page }) => {
     const teamId = await teamWithAlice(page);
-    const stored = await (await page.request.get(`${BACKEND_URL}/api/teams/${teamId}`, { headers: coachHeaders(COACH) })).json();
-    const renamed = await page.request.post(`${BACKEND_URL}/api/teams`, {
-      headers: coachHeaders(COACH),
-      data: { ...stored, name: `${stored.name} B`, updatedAt: new Date().toISOString() },
-    });
-    expect(renamed.ok()).toBeTruthy();
+    await addPlayer(page, 'Bob', '11', 'MMP');
+    await everythingStored(page);
+    const upload = await holdUploads(page, /\/api\/teams$/);
+
+    page.on('dialog', dialog => dialog.accept());
+    await page.locator('#rosterList').getByText('Bob').click();
+    await page.click('#editPlayerDeleteBtn');
+    expect((await refresh(page)).success).toBe(true);
+    expect(await rosterHere(page, teamId)).toEqual(['Alice 7']);
+    upload.open();
+    await everythingStored(page);
+
+    // The upload for the next player would have brought him back there, too.
+    await addPlayer(page, 'Charlie', '3', 'MMP');
+    await everythingStored(page);
+    expect(await storedNames(page, teamId)).toEqual(['Alice', 'Charlie']);
+  });
+
+  test('still takes over what another coach changed', async ({ page }) => {
+    const teamId = await teamWithAlice(page);
+    const asCoach = { headers: coachHeaders(COACH) };
+    const team = await (await page.request.get(`${BACKEND_URL}/api/teams/${teamId}`, asCoach)).json();
+    const [alice] = (await (await page.request.get(`${BACKEND_URL}/api/teams/${teamId}/players`, asCoach)).json()).players;
+    const now = new Date().toISOString();
+    const bob = { id: 'Bob-b0b0', name: 'Bob', gender: 'MMP', number: 11, teamId, updatedAt: now };
+    for (const [address, data] of [
+      ['players', { ...alice, number: 8, updatedAt: now }],
+      ['players', bob],
+      ['teams', { ...team, name: `${team.name} B`, playerIds: [alice.id, bob.id], updatedAt: now }],
+    ] as const) {
+      expect((await page.request.post(`${BACKEND_URL}/api/${address}`, { ...asCoach, data })).ok(), address).toBeTruthy();
+    }
 
     expect((await refresh(page)).success).toBe(true);
-    const here = await page.evaluate(id => (window as any).teams.find((t: any) => t.id === id).name, teamId);
-    expect(here).toBe(`${stored.name} B`);
+    expect(await rosterHere(page, teamId)).toEqual(['Alice 8', 'Bob 11']);
+    const name = await page.evaluate(id => (window as any).teams.find((t: any) => t.id === id).name, teamId);
+    expect(name).toBe(`${team.name} B`);
   });
 });

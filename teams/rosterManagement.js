@@ -47,8 +47,8 @@ import {
 import { renderFunStats, clearFunStats } from '../ui/funStatsView.js';
 import {
     createPlayerOffline, syncPlayerToCloud, syncTeamToCloud, syncEventToCloud,
-    checkForUpdates, syncUserTeams, listServerGames, listTeamEvents,
-    loadGameFromCloud,
+    notePlayerTakenOff, checkForUpdates, syncUserTeams, listServerGames,
+    listTeamEvents, loadGameFromCloud,
 } from '../store/sync.js';
 import { buildTeamWorkbook, buildEventWorkbook, buildGameWorkbook } from '../utils/exportWorkbook.js';
 import { openExportDialog } from '../ui/exportDialog.js';
@@ -1623,6 +1623,7 @@ function deletePlayer() {
     // Phase 4: Sync team update to cloud (player removed from team)
     // Note: We don't delete the player entity itself - they may be on other teams
     if (typeof syncTeamToCloud === 'function' && currentTeam.id) {
+        notePlayerTakenOff(currentTeam.id, playerId);
         syncTeamToCloud(currentTeam);
     }
 

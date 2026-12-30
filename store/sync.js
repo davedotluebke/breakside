@@ -225,6 +225,9 @@ let syncQueue = loadSyncQueue();
 // performance.now() clock. The queue forgets a change once it is stored; this
 // does not (changedHereSince).
 const lastQueuedAt = new Map();
+// Players taken off a team on this device, as `{teamId}:{playerId}`
+// (notePlayerTakenOff).
+const takenOffHere = new Set();
 
 // The queue sends nothing before this moment, on the performance.now() clock.
 // Set when a server asks for a wait (holdSyncQueueAsAsked); 0, or in the
@@ -331,11 +334,20 @@ function hasPendingSync(type, id) {
  * Whether what the server answers to a question asked at `askedAt`
  * (performance.now()) can be from before a change to the entity made on this
  * device: the change is still waiting to be stored, or was made after the
- * question. The `updatedAt` in the answer does not tell, because a change
- * leaves the one on this device at its old value (syncTeamToCloud).
+ * question. For a team the `updatedAt` in the answer does not tell, because a
+ * change leaves the one on this device at its old value (syncTeamToCloud).
  */
 function changedHereSince(type, id, askedAt) {
     return hasPendingSync(type, id) || (lastQueuedAt.get(`${type}:${id}`) ?? -Infinity) >= askedAt;
+}
+
+/**
+ * Note that a player was taken off a team on this device. An answer from
+ * before that still lists them, and without this note syncUserTeams could not
+ * tell them from a player another coach has just added.
+ */
+function notePlayerTakenOff(teamId, playerId) {
+    takenOffHere.add(`${teamId}:${playerId}`);
 }
 
 // After this many failed attempts a queue item is assumed to be permanently
@@ -2302,7 +2314,8 @@ async function deleteGameFromCloud(gameId) {
 /**
  * Sync teams the user has access to from the server.
  * Called after login to pull down any teams the user is a member of.
- * Also syncs players for each team.
+ * Also syncs players for each team. What this device changed on a team is not
+ * undone by an answer from before the change (changedHereSince).
  * @returns {Promise<object>} Result with synced teams count
  */
 async function syncUserTeams() {
@@ -2457,6 +2470,7 @@ async function syncUserTeams() {
             // Always fetch players for this team to check for updates
             if (localTeam) {
                 try {
+                    const playersAskedAt = performance.now();
                     const playersResponse = await authFetch(`${API_BASE_URL}/api/teams/${serverTeam.id}/players`);
                     if (playersResponse.ok) {
                         const playersData = await playersResponse.json();
@@ -2488,6 +2502,14 @@ async function syncUserTeams() {
                                         candidates[0].id = serverPlayer.id;
                                         teamPlayersUpdated++;
                                     }
+                                }
+
+                                if (existingIndex === -1
+                                        && takenOffHere.has(`${serverTeam.id}:${serverPlayer.id}`)
+                                        && changedHereSince('team', serverTeam.id, playersAskedAt)) {
+                                    // Not a new player: taken off here, and
+                                    // the answer can be from before that.
+                                    continue;
                                 }
 
                                 if (existingIndex === -1) {
@@ -2950,7 +2972,8 @@ export {
     clearLocalOnlyFlag,
     createPlayerOffline, syncPlayerToCloud, loadPlayerFromCloud,
     listCloudPlayers, deletePlayerFromCloud,
-    createTeamOffline, syncTeamToCloud, loadTeamFromCloud, listCloudTeams,
+    createTeamOffline, syncTeamToCloud, notePlayerTakenOff, loadTeamFromCloud,
+    listCloudTeams,
     deleteTeamFromCloud,
     syncEventToCloud, createEventOnCloud, updateEventOnCloud,
     deleteEventFromCloud, listTeamEvents, getEventFromCloud, updateGamePhase,
