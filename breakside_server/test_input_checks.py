@@ -1116,9 +1116,12 @@ class TestEvents:
         assert response.status_code == 200, response.text
         assert world["event_a"] in [e.get("id") for e in response.json()["events"]]
 
-    @pytest.mark.parametrize("record", [{}, {"id": None}, {"id": 7}, {"id": ["Odd-0000"]}])
-    def test_a_record_that_lacks_its_id_is_listed_under_the_name_of_its_file(self, world, record):
-        """The name is what it is read, written and deleted by."""
+    @pytest.mark.parametrize("record", [
+        {}, {"id": None}, {"id": 7}, {"id": ["Odd-0000"]}, {"id": ""}, {"id": "Other-0000"},
+    ])
+    def test_a_record_is_listed_under_the_name_of_its_file(self, world, record):
+        """The name is what it is read, written and deleted by, whatever ID
+        the file itself gives."""
         from storage import event_storage
         write_record("events", "Odd-0000", {"teamId": TEAM_A, **record})
 

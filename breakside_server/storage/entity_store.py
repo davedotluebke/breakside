@@ -161,9 +161,10 @@ class JsonEntityStore:
             if not isinstance(entity, dict):
                 continue
             # A record is read, written and deleted by the name of its file,
-            # so one that lacks its ID (``save`` always writes it) has that.
-            if not isinstance(entity.get("id"), str):
-                entity["id"] = entity_file.stem
+            # so that is its ID, whatever the file itself gives (``save``
+            # writes the same). What deletes a listed record then reaches
+            # this file and no other.
+            entity["id"] = entity_file.stem
             entities.append(entity)
 
         entities.sort(key=self._order, reverse=self._sort_reverse)

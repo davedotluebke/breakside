@@ -604,6 +604,30 @@ class TestATeamErasedWithItsPlayers:
         assert any("another team" in w and "left as they are" in w
                    for w in preview["warnings"])
 
+    @pytest.mark.parametrize("given", [None, "", "Spring-Cup-b2b2"],
+                             ids=["no ID", "empty", "team B's"])
+    def test_an_event_goes_by_the_name_of_its_file(self, client, world, given):
+        """Team A has an event whose file gives no ID, or the one of team B's
+        event. It goes with team A, and team B's event and its link stay."""
+        from storage import event_storage, share_storage
+        team_b_event = event_storage.save_event(
+            {"name": "Spring Cup", "teamId": TEAM_B}, "Spring-Cup-b2b2")
+        link = share_storage.create_event_share_link(team_b_event, TEAM_B, COACH_B["id"])
+        kept = tree(world["root"] / "shares")
+        (world["root"] / "events" / "Odd-0000.json").write_text(
+            json.dumps({"name": "Odd", "teamId": TEAM_A, "id": given}))
+
+        act_as(COACH_A)
+        preview = client.get(f"/api/teams/{TEAM_A}/erase-preview")
+        response = client.post(f"/api/teams/{TEAM_A}/erase")
+
+        assert response.status_code == 200
+        assert preview.json()["willErase"]["events"] == 2
+        assert response.json()["erased"]["events"] == 2
+        assert event_storage.list_events() == [event_storage.get_event(team_b_event)]
+        assert share_storage.get_share_by_hash(link["hash"])["id"] == link["id"]
+        assert tree(world["root"] / "shares") == kept
+
     def test_a_player_another_roster_lists_stays(self, client, world):
         act_as(COACH_A)
         response = client.post(f"/api/teams/{TEAM_A}/erase?erase_orphaned_players=true")
