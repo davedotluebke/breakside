@@ -25,6 +25,7 @@ import { makeSignOutBackup } from './signOutBackup.js';
 import { makeDeviceData, endSession, onArrival, takeOverQuestion, NOBODY, OWNER_KEY } from './deviceData.js';
 import { log } from '../utils/logger.js';
 import { leaveForLanding } from '../utils/landingHop.js';
+import { noteSignInStarted } from '../utils/signInReturn.js';
 
 // =============================================================================
 // State
@@ -82,8 +83,14 @@ function inPlainWords(error) {
 /**
  * Initialize the Supabase client and check for existing session.
  * Call this on app startup.
+ *
+ * @param {object} [options]
+ * @param {boolean} [options.sessionFromAddress] - let the sign-in library
+ *        read a session from the page's address. Only main.js knows whether
+ *        this browser asked for one (utils/signInReturn.js); unless it says
+ *        so, the library does not look at the address at all.
  */
-async function initializeAuth() {
+async function initializeAuth({ sessionFromAddress = false } = {}) {
     if (authInitialized) return;
 
     // Boot sweep: a sign-out snapshot past its retention window is a copy of
@@ -121,6 +128,11 @@ async function initializeAuth() {
             {
                 auth: {
                     lock: noOpLock,
+                    // Off unless the caller settled that the address
+                    // answers a sign-in this browser started. A plain
+                    // true or false, on purpose: the library's long-standing
+                    // switch, which nothing can mistake for "on".
+                    detectSessionInUrl: sessionFromAddress === true,
                 }
             }
         );
@@ -403,6 +415,15 @@ async function turnAway(session) {
     turnedAwayToken = session.access_token || null;
     const { ended, error } = await endSession(supabaseClient.auth, { scope: 'local' });
     if (!ended || error) console.warn('Signing out again did not go smoothly:', error);
+}
+
+/**
+ * Whether this page signed an arriving account out again because its visitor
+ * chose that (settleStoredSession). main.js then has nothing to explain.
+ * @returns {boolean}
+ */
+function signedOutAgain() {
+    return turnedAwayToken !== null;
 }
 
 /**
@@ -1217,6 +1238,11 @@ async function signInWithGoogle() {
     }
     
     try {
+        // Google takes the visitor away and brings them back to a fresh load
+        // of the app with a session in the address. That load takes it only
+        // because of this note (utils/signInReturn.js).
+        noteSignInStarted(window.localStorage, Date.now());
+
         const { error } = await supabaseClient.auth.signInWithOAuth({
             provider: 'google',
             options: {
@@ -1254,6 +1280,7 @@ const breaksideAuth = {
     // State queries
     isAuthenticated,
     isLoggedIn: isAuthenticated,  // alias for consistency
+    signedOutAgain,
     canActOffline,
     getCurrentUser,
     getCurrentSession,

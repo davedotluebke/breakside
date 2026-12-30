@@ -21,7 +21,7 @@
  *   - Where the visitor goes afterwards is `next`, which mailLink.js has
  *     already cut down to one of this site's own pages.
  *
- * Afterwards the page carries on as the older kind of link did: a new
+ * Afterwards the page carries on to what the mail was asked for: a new
  * account is signed in and sent to the page that asked for the mail (the
  * app, or the invite it was joining); a reset gets the set-new-password
  * form, here, so that nothing between the press and the new password
@@ -112,8 +112,7 @@
 
     // The app shows a visitor who has just signed in how to install it, and
     // knows that from this mark in the tab's session storage (main.js reads
-    // it and takes it off). A link of the older kind came back to the app
-    // itself and needed no mark.
+    // it and takes it off).
     const JUST_SIGNED_IN_KEY = 'breakside_just_signed_in';
 
     // =========================================================================

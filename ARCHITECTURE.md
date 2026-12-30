@@ -2777,30 +2777,16 @@ the testing recipe are in [docs/dev-notes/password-change.md](docs/dev-notes/pas
   (`signOut({ scope: 'others' })`, which keeps this one). Google-only accounts
   (no `email` identity) see a note instead of the link.
 - **Reset (signed out)**: *Forgot password?* on either sign-in form sends
-  `resetPasswordForEmail`. The link signs the user in with a recovery session
-  and lands on `/` (from the app: `#access_token=…&type=recovery`) or
-  `/landing/?reset=true#…` (from the landing page). Both pages read the
-  address as they open (`utils/signInReturn.js`; `landing/signInReturn.js`
-  is its classic twin, loaded in the landing page's head), before
-  supabase-js takes its part of the address away. Once supabase-js holds a
-  session, `main.js` opens the same dialog in recovery mode (no
-  current-password field) and `landing/landing.js` shows its own
-  new-password form, but only when that session is the one the address
-  carried with the `type=recovery` tag. supabase-js takes a session from an
-  address only after the sign-in service has confirmed it; the tag by
-  itself, next to whoever is signed in already, opens nothing, because an
-  address is text that anyone can write into a link and that form asks for
-  no current password. Both pages also listen for supabase-js's
-  `PASSWORD_RECOVERY` event as a backstop. A link that has run out arrives
-  as `#error=…&error_code=otp_expired&error_description=…`. Both pages say
-  so in a sentence of their own, chosen by the code, and never show the
-  address's words, for the same reason
-  (`tests/scenarios/40-sign-in-return.spec.ts`). That is the link Supabase's
-  own mail templates make. With
-  the templates in `docs/sign-in-mail-templates.md` the link comes back as
-  `#token_hash=…&type=recovery` instead and is finished on
-  `/landing/confirm.html`, which has the new-password form itself
-  (§ Sign-in mail links). Both kinds work.
+  `resetPasswordForEmail`. The link in the mail comes back as
+  `#token_hash=…&type=recovery` and is finished on `/landing/confirm.html`,
+  which has the form for the new password itself (§ Sign-in mail links).
+  supabase-js announces a finished reset to every open tab as
+  `PASSWORD_RECOVERY`, and a tab that shows the app or the landing page then
+  opens its own form without a current-password field: `main.js` the same
+  dialog in recovery mode, `landing/landing.js` the landing page's. That
+  event is the only thing that opens either. Nothing an address says does,
+  because an address is text that anyone can write into a link (§ Coming
+  back from a sign-in).
 - **Supabase dashboard dependencies.** A `redirectTo` is honoured only if it
   is on *Authentication → URL Configuration → Redirect URLs*; anything else
   falls back to the Site URL, i.e. the production root. Staging needs its own
@@ -2870,6 +2856,17 @@ In the app the session goes before the data, and the page's own listeners are to
 **Narration clips.** `forgetClips()` deletes the IndexedDB database by name and turns `narration.recordClips` off, since the switch is a consent the next person has not given. The used-marker goes only once the database is gone, so a deletion that could not finish is tried again at the next leave. `narration/clipStore.js` closes its connection when told the database is being deleted and counts it, so that a start-up trim already under way does not open the database again and leave an empty one.
 
 **Not done here.** Service-worker caches are not cleared at sign-out: pages are stored by path and API answers are never stored (§ Offline Support), and clearing them would take the offline start away. Signing out works with no network, and with one that stalls, for the reason above: the session is gone from the device, though the service may not have been told.
+
+### Coming back from a sign-in
+
+A sign-in with Google leaves the site and comes back to one of its pages with the result in the address: a session in the fragment (`#access_token=…&refresh_token=…`), or the reason there is none (`error`, `error_code`, `error_description`, in the query and in the fragment). A link from Supabase's own mail templates brings a session back the same way, tagged with the kind of mail (`type=recovery`, `type=signup`). Left to itself, supabase-js takes any session it finds there that the sign-in service confirms. That confirms whose session it is, not that the person at this browser meant to sign in as them. So the site settles first whether the library may look at the address at all. `utils/signInReturn.js` has the rule for the app; `landing/signInReturn.js` is its classic twin, loaded in the head of the landing page and of the invite page.
+
+- **A session is taken only as the answer to a sign-in this browser started.** Each of the three Google buttons (the app's sign-in screen, the landing page, an invite's join page) leaves a note in local storage right before it sends the visitor away: `breakside_signin_started`, the time and nothing else. The load that comes back finds it no older than ten minutes and makes its supabase-js client with `detectSessionInUrl: true`. Every other load makes it with `false`, and the library does not read the address.
+- **One note, one answer.** The first address that could be the answer uses the note up: a session, or a failure, which ends the sign-in too. Any other page of the site opened meanwhile leaves it alone.
+- **A session with a mail link's tag is never taken**, note or no note. The links in this site's own mails bring a one-time token to the confirm page instead (§ Sign-in mail links), so a Supabase project behind this site needs the templates in [docs/sign-in-mail-templates.md](docs/sign-in-mail-templates.md).
+- **What happens to a result that is not taken.** Whoever was signed in stays signed in and is told nothing, since nothing has changed for them. With nobody signed in, the page shows its sign-in forms with a sentence of the site's own, chosen by what the address carried: a link that has run out, a sign-in that was not finished, one that took too long or was not started in this browser, a link of a kind no longer taken. The address's own words are never shown. The app does this on its own sign-in screen rather than leaving for the landing page.
+- **Off the address either way.** Once the library has read what it was given, the page removes the result from the fragment and the query with `history.replaceState`, so that a reload does not tell it again and a session is not left in the address bar. The rest of the query stays in the app and on the invite page, whose code is in it.
+- **Tests.** `tests/unit/signInReturn.test.mjs` runs both copies through the same cases and holds each page to the rule: which file it reads the address with, when, and what it makes its client with. `tests/scenarios/40-sign-in-return.spec.ts` drives the app, the landing page, the invite page and the confirm page, signed in and signed out; `39-invite-page.spec.ts` has the way back from Google to an invite. The stand-in for the sign-in service sends a visitor back as the real one does. Google's own part, and an installed app on a phone, need a person.
 
 ### Sign-in check
 
@@ -2992,7 +2989,8 @@ Supabase sends the mails that go with signing in: the one that confirms a new
 account's address and the one that resets a password. With Supabase's own
 templates the link in such a mail goes to the Supabase project's address,
 which uses the link up and redirects to the site with the sign-in in the
-fragment (`#access_token=…`). The templates in
+fragment (`#access_token=…`), and the site does not take a session from there
+(§ Coming back from a sign-in). The templates in
 [docs/sign-in-mail-templates.md](docs/sign-in-mail-templates.md) link to the
 site itself instead, and the site finishes the link:
 
@@ -3032,8 +3030,8 @@ off can copy it.
   the app sees the token and the app's own start-up cannot send the page
   elsewhere while the browser is on its way) and `landing/mailLink.js`, the
   first script in the `<head>` of every landing page. The rule is one test on
-  the fragment, `/(?:^#|&)token_hash=/`; the older kind of link does not
-  match it. `landing.js` and `join.js` start nothing on a page that is
+  the fragment, `/(?:^#|&)token_hash=/`; a link made by Supabase's own
+  templates does not match it. `landing.js` and `join.js` start nothing on a page that is
   leaving (`window.BREAKSIDE_MAIL_LINK.leaving`). `/boot.js` and
   `mailLink.js` also listen for a change of fragment: an address pasted into
   a tab that already shows its page loads nothing, and is treated as an
@@ -3060,13 +3058,13 @@ off can copy it.
 
   | `type` | Then |
   |---|---|
-  | `signup`, `magiclink`, `email` | signed in; on to `next`. For the app, a mark in the tab's session storage (`breakside_just_signed_in`, the one `main.js` already reads) so that the install prompt shows as it did after the older kind of link |
+  | `signup`, `magiclink`, `email` | signed in; on to `next`. For the app, a mark in the tab's session storage (`breakside_just_signed_in`, the one `main.js` already reads) so that the install prompt shows as it does after a sign-in with Google |
   | `recovery` | signed in; the new-password form on the confirm page itself (`updateUser({ password })`, with the option to sign out other devices) |
   | `invite` | the same form, worded for a first password |
   | `email_change` | done, or "one more step" for the first of two links |
 
   A new account that began on an invite is back on that invite, signed in,
-  with *Join Team* to press, which is where the older kind of link left it.
+  with *Join Team* to press.
 - **A link the service refuses.** A 4xx answer other than 429 means the link
   was used, has run out or was never good (`otp_expired`): the page says so
   in a sentence and, for `signup` and `recovery`, offers a form that asks for
@@ -3082,19 +3080,21 @@ off can copy it.
   its challenge switch (§ Sign-in check). The two requests that ask for a new
   mail are behind it, and take a token from `landing/captcha.js` like every
   other form.
-- **The older kind of link still works**, and is handled where it always was
-  (§ Password management): `main.js` for the app, `landing/landing.js` and
-  `landing/join.js` for the landing pages. Mails already sent keep working,
-  and so the frontend and the templates do not have to change at the same
-  moment. The order is frontend first: a link from the new templates that
-  lands on a copy of the site from before this section does nothing there.
-  Going back is pasting the earlier templates in again.
+- **The templates and the frontend belong together.** A link made by
+  Supabase's own templates signs nobody in here: its reader gets the sign-in
+  forms and is told that the link is of a kind the site no longer takes. The
+  sign-in service has done its own part by then, so a new account is
+  confirmed and can sign in by hand; a reset has to be asked for again, and
+  leads somewhere only once the templates are in place. The order is frontend
+  first and templates right after it, since a link from the new templates
+  that lands on a copy of the site without the confirm page does nothing
+  there. Going back to the earlier templates takes an earlier frontend too.
 - **Staging and production share one Supabase project**, so one set of
   templates serves both, and a template cannot be tried on staging alone.
   What makes a trial possible is `{{ .RedirectTo }}`: a mail asked for from
   staging comes back to staging, provided staging's origin and its paths are
-  on *Redirect URLs*. So the frontend can be on staging and production with
-  the old templates in place, and the moment the templates are switched both
+  on *Redirect URLs*. So the confirm page has to be on staging and on
+  production before the templates are switched, and from that moment both
   sites handle the new links.
 - **What the Supabase project has to have.** *Site URL* is the site's own
   `https://` address; *Redirect URLs* lists every other copy with its paths;
@@ -3108,8 +3108,8 @@ off can copy it.
   `tests/scenarios/38-mail-links.spec.ts` drives the page in a browser
   against the stand-in sign-in service: nothing sent before the press, the
   token in the body of one request and nowhere else, each kind's ending, a
-  refused link, a press that did not get through, the check on, the older
-  kind of link, and a pasted address.
+  refused link, a press that did not get through, the check on, a link made
+  by Supabase's own templates, and a pasted address.
 
 ### User Roles
 
@@ -3753,8 +3753,10 @@ To self-host, everything needed is here: `breakside_server/` (the API),
 `scripts/deploy-backend.sh` (assumes a root-owned clone at `/opt/breakside`
 and a systemd unit named `breakside`), `scripts/deploy-staging.sh`
 (parameterised by `STAGING_BUCKET`, `STAGING_CF_DIST`, `AWS_PROFILE`),
-`scripts/backup-data.sh`, `scripts/cloudfront-csp-function.js`, and the
-environment variables listed in `breakside_server/config.py`.
+`scripts/backup-data.sh`, `scripts/cloudfront-csp-function.js`, the
+environment variables listed in `breakside_server/config.py`, and the sign-in
+mails for the Supabase project in `docs/sign-in-mail-templates.md`, without
+which a password-reset link does not work (§ Sign-in mail links).
 
 ### CI/CD
 

@@ -473,6 +473,12 @@ googleSignInBtn?.addEventListener('click', async () => {
         if (inviteCode && window.BREAKSIDE_INVITE_CODE) {
             window.BREAKSIDE_INVITE_CODE.keepForReturn(localStorage, inviteCode, Date.now());
         }
+        // And one that they are away signing in at all: the session Google
+        // sends them back with is in the address, and the fresh load takes
+        // it only because of this (signInReturn.js).
+        if (window.BREAKSIDE_SIGNIN_RETURN) {
+            window.BREAKSIDE_SIGNIN_RETURN.noteStarted(localStorage, Date.now());
+        }
 
         const { error } = await supabaseClient.auth.signInWithOAuth({
             provider: 'google',
@@ -542,6 +548,14 @@ async function initialize() {
     // Get invite code from URL
     inviteCode = getInviteCodeFromURL();
 
+    // What a sign-in left in this page's address was read, and settled, as
+    // the page was opened (signInReturn.js, in the head). A failure, or a
+    // session this browser did not ask for, is not for the sign-in library:
+    // off the address with it now. The invite code stays.
+    const signInReturn = window.BREAKSIDE_SIGNIN_RETURN || null;
+    const fromAddress = signInReturn ? signInReturn.fromAddress : null;
+    if (fromAddress && fromAddress.answered && !fromAddress.take) signInReturn.clearAddress();
+
     // This page joins a team only when its visitor asks: by pressing Join
     // Team, or by signing in or creating an account here, which the forms
     // below finish themselves. Choosing Google is asking too, but it comes
@@ -564,6 +578,9 @@ async function initialize() {
         
         // Check if user is already logged in (session already hydrated by now).
         const { data: { session } } = await supabaseClient.auth.getSession();
+        // The sign-in library has read the address by now, where it was
+        // given it; what it leaves behind goes too.
+        if (fromAddress && fromAddress.take) signInReturn.clearAddress();
         if (session?.user) {
             updateUIForUser(session.user);
 
@@ -576,6 +593,9 @@ async function initialize() {
         } else {
             // The sign-in forms are what this visitor sees.
             prepareSignInCheck();
+            // With the reason, when a sign-in came back to this page and
+            // signed nobody in: in the site's own words (signInReturn.js).
+            if (fromAddress && fromAddress.message) showAuthMessage(fromAddress.message);
         }
 
         // Listen for auth changes, to show who is signed in, and for nothing

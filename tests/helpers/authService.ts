@@ -27,14 +27,16 @@
  *                                    otp_expired for any other, and for the
  *                                    same one again
  *   POST /logout                     204
- *   GET, PUT /user                   the sample user; with `knownTokens`,
- *                                    403 bad_jwt for a session that is not
- *                                    one of them
+ *   GET, PUT /user                   the user the session is for; with
+ *                                    `knownTokens`, 403 bad_jwt for a session
+ *                                    that is not one of them
  *   GET /authorize                   with `google`: straight back to the page
  *                                    the request names, with a session in
  *                                    the fragment, as the real service sends
  *                                    a visitor back once Google has let them
- *                                    in; without it, 404
+ *                                    in; with `googleSaysNo`, back with the
+ *                                    reason instead, in the query and in the
+ *                                    fragment; with neither, 404
  *   anything else                    404, so a call nobody expected shows up
  *
  * Every address is one account, with one id and one session, except
@@ -81,6 +83,8 @@ export interface AuthServiceOptions {
    * visitor to Google; the stand-in sends them straight back.
    */
   google?: string;
+  /** The visitor did not go through with it at Google: they come back with an error. */
+  googleSaysNo?: boolean;
 }
 
 /** The challenge token a recorded call carried, or undefined. */
@@ -225,7 +229,18 @@ export async function stubAuthService(page: Page, options: AuthServiceOptions = 
           msg: 'invalid JWT: unable to parse or verify signature',
         });
       }
-      return json(route, 200, sampleUser('sam@example.org'));
+      return json(route, 200, sampleUser(
+        bearer === sessionFor(SECOND_ACCOUNT).access_token ? SECOND_ACCOUNT : 'sam@example.org'));
+    }
+    if (call.method === 'GET' && call.path === '/authorize' && options.googleSaysNo) {
+      const reason = new URLSearchParams({
+        error: 'access_denied',
+        error_code: 'access_denied',
+        error_description: 'words written into the address',
+      });
+      const back = new URL(url.searchParams.get('redirect_to')!);
+      reason.forEach((value, name) => back.searchParams.set(name, value));
+      return route.fulfill({ status: 302, headers: { location: `${back}#${reason}&sb=` } });
     }
     if (call.method === 'GET' && call.path === '/authorize' && options.google) {
       const session = sessionFor(options.google);
@@ -233,7 +248,9 @@ export async function stubAuthService(page: Page, options: AuthServiceOptions = 
         access_token: session.access_token,
         expires_at: String(session.expires_at),
         expires_in: String(session.expires_in),
+        provider_token: 'stub-google-token',
         refresh_token: session.refresh_token,
+        sb: '',
         token_type: session.token_type,
       });
       return route.fulfill({

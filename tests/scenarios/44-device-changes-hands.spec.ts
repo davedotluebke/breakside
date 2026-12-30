@@ -539,6 +539,27 @@ test.describe('The app, opened by the account whose copy the device holds', () =
     expect(now.settings).toEqual({ 'narration.recordClips': true, 'display.showPlayerNumbers': false });
   });
 
+  test('keeps it when the address carries another account\'s session, and is not asked about it', async ({ page }) => {
+    // Such an address signs nobody in (40-sign-in-return.spec.ts), so the
+    // device has not changed hands.
+    const { api } = await setUp(page);
+    const dialogs = captureDialogs(page);
+    await aUsedDevice(page, { owner: idOf(SAM), session: SAM, unsent: true, personal: true });
+
+    const { access_token, refresh_token } = sessionFor(TARA);
+    await page.goto(`/?${API}#access_token=${access_token}&expires_in=3600&refresh_token=${refresh_token}&token_type=bearer`);
+    await theTeamsScreen(page);
+    await aMoment(page);
+
+    expect(dialogs).toEqual([]);
+    const now = await device(page);
+    expect(now.teams).toContain('Omar');
+    expect(now.queue).toContain('Nora');
+    expect(now.draft).toBe(PERSONAL.breakside_feedback_draft);
+    expect(now.owner).toBe(idOf(SAM));
+    expect(api.filter(c => c.bearer === access_token)).toEqual([]);
+  });
+
   test('a copy from before copies were stamped becomes the account\'s that finds it', async ({ page }) => {
     await setUp(page, { reachable: false });
     const dialogs = captureDialogs(page);

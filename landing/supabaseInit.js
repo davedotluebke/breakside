@@ -34,6 +34,15 @@ const TURNSTILE_SITE_KEY = '';
 const MIN_PASSWORD_LENGTH = 8;
 
 const noOpLock = async (name, acquireTimeout, fn) => fn();
+
+// The sign-in library reads a session from this page's address only when
+// this browser asked for one: signInReturn.js, in the page's head, has
+// settled that as the page was opened. A page that does not load that file
+// takes nothing from its address. auth/auth.js does the same for the app.
+const SESSION_FROM_ADDRESS = !!(window.BREAKSIDE_SIGNIN_RETURN
+    && window.BREAKSIDE_SIGNIN_RETURN.fromAddress
+    && window.BREAKSIDE_SIGNIN_RETURN.fromAddress.take === true);
+
 const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-    auth: { lock: noOpLock }
+    auth: { lock: noOpLock, detectSessionInUrl: SESSION_FROM_ADDRESS }
 });

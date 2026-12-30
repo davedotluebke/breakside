@@ -1,10 +1,12 @@
 # Sign-in mail templates
 
-Status: written 2026-12-28 with the frontend that handles these links (`landing/confirm.html`), which shipped in 2.34.0 on 2026-12-29. Checked against Supabase's documentation and the source of its Auth server as they stood on 2026-12-28. Last verified 2026-12-29: a reset mail from the template below arrived with its link as written here, in the link and in the line under it, and a reset link was finished end to end on the confirm page. A confirmation mail for a new account has not been tried end to end. Whether your project uses them is a setting in your Supabase project, not something this repository can tell.
+Status: written 2026-12-28 with the frontend that handles these links (`landing/confirm.html`), which shipped in 2.34.0 on 2026-12-29. Checked against Supabase's documentation and the source of its Auth server as they stood on 2026-12-28. Last verified 2026-12-29: a reset mail from the template below arrived with its link as written here, in the link and in the line under it, and a reset link was finished end to end on the confirm page. A confirmation mail for a new account has not been tried end to end. That the site no longer takes the links of Supabase's own templates is from the same day, checked against a stand-in for the sign-in service. Whether your project uses the templates below is a setting in your Supabase project, not something this repository can tell.
 
 Breakside signs people in through Supabase Auth, and Supabase sends the mails: the one that confirms a new account's address, the one that resets a password, and four more. Out of the box they carry Supabase's wording and a link to the Supabase project's own address, which then redirects to your site. This page has a subject and a body for each of the six, in Breakside's wording, with a link that points straight at your own site.
 
-How the site handles the link is in [ARCHITECTURE.md](../ARCHITECTURE.md) § Sign-in mail links.
+**The site needs the first two of them.** A link from Supabase's own templates comes back to the site with a session in its address, and the site takes a session from an address only for a sign-in with Google that was started in the same browser. With Supabase's templates in place a new account is still confirmed, but its owner has to sign in by hand, and a password-reset link leads nowhere.
+
+How the site handles the link is in [ARCHITECTURE.md](../ARCHITECTURE.md) § Sign-in mail links; what it takes from an address, in § Coming back from a sign-in.
 
 ## The link
 
@@ -22,7 +24,7 @@ The token works once and runs out after the project's **Email OTP expiration** (
 
 ## Before you paste
 
-1. **The frontend first.** The site must already serve `landing/confirm.html` and the scripts that go with it. A link from these templates that lands on an older copy of the site does nothing there. The older kind of link keeps working after the frontend is updated, so the two changes do not have to happen at the same moment: frontend, then templates.
+1. **The frontend first, the templates right after it.** The site must already serve `landing/confirm.html` and the scripts that go with it: a link from these templates that lands on an older copy of the site does nothing there. Between the two steps a reset link does not work (see above), so do them on the same day.
 
    The page can be tried before any template is changed. The link in a mail from Supabase's own template carries the same token, as `token=` in its address. Ask for a reset, copy that link's address without opening it, and open `https://<your site>/#token_hash=<the value of token=>&type=recovery` instead.
 2. **Site URL** (Authentication → URL Configuration) is your site's own `https://` address. A page on the same scheme and host as the Site URL is always accepted as `{{ .RedirectTo }}`.
@@ -186,9 +188,9 @@ Body:
 - Supabase runs each subject and body through Go's `html/template`, which escapes what it inserts by where it stands. In the `href`, `{{ .RedirectTo }}` is left as an address and `{{ .TokenHash }}` is percent-encoded; in the written-out line both are escaped as text. The two come out as the same address. Keep the attribute in double quotes, and keep `&amp;` for the `&` between the two parts.
 - A subject is escaped as text too. An apostrophe, a quotation mark, `&`, `<`, `>` or `+` in a subject arrives as a character code (`&#39;`), so the subjects here have none.
 - `{{ .RedirectTo }}` must come first in the link, and the fragment must be `token_hash=...` and `type=...`. The `type` must be one of `signup`, `recovery`, `invite`, `magiclink`, `email` or `email_change`, and must be the one the token was made for: a reset token sent with `type=signup` is refused as expired.
-- `{{ .ConfirmationURL }}`, the variable the default templates use, is the link through the Supabase project's own address. The site still handles it, so a template that uses it keeps working; it is what these templates replace.
+- `{{ .ConfirmationURL }}`, the variable the default templates use, is the link through the Supabase project's own address. Do not use it: it comes back with a session in the address, which the site does not take from a mail link.
 - `tests/unit/mailLink.test.mjs` reads this file and holds each body to the points above.
 
 ## Going back
 
-Paste the earlier subjects and bodies back. Nothing on the site has to change: it handles both kinds of link, and a mail of either kind that is already in someone's inbox keeps working until its token runs out.
+Paste the earlier subjects and bodies back, and deploy an earlier version of the site with them, from before it stopped taking the links those templates make (`git log -- utils/signInReturn.js` shows the commit). That version handles both kinds of link, so a mail that is already in someone's inbox keeps working until its token runs out. The site as it is now, with the earlier templates, cannot finish a password reset.

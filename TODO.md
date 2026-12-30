@@ -283,8 +283,14 @@ docs/sign-in-mail-templates.md.
 
 - [x] A link in a confirmation or reset mail opens a page on the site itself
       (`/landing/confirm.html`) and is finished there on the press of a
-      button. The older kind of link still works. A real reset link was
-      finished end to end on staging on 2026-12-29.
+      button. A real reset link was finished end to end on staging on
+      2026-12-29.
+- [ ] A session in an address is taken only as the answer to a Google
+      sign-in started in the same browser, so links from Supabase's own mail
+      templates are no longer taken (ARCHITECTURE.md § Coming back from a
+      sign-in). To try with a real Google account, on staging first: the
+      landing page's button, an invite's, the app's own sign-in screen, and
+      each from an app installed on an iPhone's home screen.
 - [ ] Still to try with a real mail: confirming a new account (asked for
       from the landing page, from the app, and from an invite's join page),
       and a link opened from a phone's mail app, which shows it in a browser

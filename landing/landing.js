@@ -21,8 +21,7 @@ if (window.location.hash === '#from-app') {
 // A link from a sign-in mail (…#token_hash=…&type=…) that came back to this
 // page is finished on the confirm page, and mailLink.js, the first script of
 // this page, has already asked the browser to go there. In the moment before
-// it does, nothing below may take the address for a link of the older kind
-// (a reset link of either kind says type=recovery) or start anything.
+// it does, nothing below may start anything.
 const leavingForMailLink = !!(window.BREAKSIDE_MAIL_LINK && window.BREAKSIDE_MAIL_LINK.leaving);
 
 // =============================================================================
@@ -644,26 +643,31 @@ document.getElementById('changePasswordForgotBtn')?.addEventListener('click', as
 });
 
 // =============================================================================
-// Set New Password (the emailed reset link lands here)
+// What a sign-in left in this page's address
 // =============================================================================
 
-// A reset link of the older kind (one that goes through the sign-in service
-// first) arrives as /landing/?reset=true#access_token=…&type=recovery.
-// supabase-js takes that session when the client is created, once the
-// sign-in service has confirmed it, and later fires PASSWORD_RECOVERY. The
-// address was read before that, as the page was opened (signInReturn.js, in
-// the page's head); initializeAuth() below compares the session the library
-// then holds with the one the address carried, which is the belt to that
-// event's braces. The tag alone opens nothing: the form it would open sets a
-// password without asking for the current one. A link that has run out
-// arrives with an error code instead of a session, and is told in a sentence
-// of the site's own, never in the address's words. A link that points
-// straight at this site (#token_hash=…&type=recovery) is not one of these:
-// it is on its way to the confirm page, which has a form of its own.
-const signInReturn = (!leavingForMailLink && window.BREAKSIDE_SIGNIN_RETURN)
-    ? window.BREAKSIDE_SIGNIN_RETURN.atLoad
+// A sign-in that failed, or a link of the older kind that has run out, comes
+// back here with the reason in the address. So can a session, which is taken
+// only as the answer to a sign-in this browser started; the landing page's
+// own Google button comes back to the app, so here that is the exception. All
+// of it was read and settled as the page was opened (signInReturn.js, in the
+// page's head, before the sign-in library had a client). What is told is a
+// sentence of the site's own, never the address's words. A link that points
+// straight at this site (#token_hash=…) is not one of these: it is on its way
+// to the confirm page.
+const fromAddress = (!leavingForMailLink && window.BREAKSIDE_SIGNIN_RETURN)
+    ? window.BREAKSIDE_SIGNIN_RETURN.fromAddress
     : null;
-let pendingCallbackMessage = signInReturn ? signInReturn.message : null;
+let pendingCallbackMessage = fromAddress ? fromAddress.message : null;
+
+// =============================================================================
+// Set New Password
+// =============================================================================
+
+// This form sets a password without asking for the current one, so nothing an
+// address says opens it: it opens for the sign-in library's PASSWORD_RECOVERY
+// event (initializeAuth() below), which it announces to every open tab when a
+// reset link has been finished on the confirm page.
 
 const authSubtitle = document.querySelector('.auth-subtitle');
 const defaultAuthSubtitle = authSubtitle?.textContent || '';
@@ -740,6 +744,13 @@ newPasswordForm?.addEventListener('submit', async (e) => {
 
 googleSignInBtn?.addEventListener('click', async () => {
     try {
+        // Google takes the visitor away and brings them back to the app
+        // with a session in the address. The app takes it only because of
+        // this note (signInReturn.js).
+        if (window.BREAKSIDE_SIGNIN_RETURN) {
+            window.BREAKSIDE_SIGNIN_RETURN.noteStarted(localStorage, Date.now());
+        }
+
         const { error } = await supabaseClient.auth.signInWithOAuth({
             provider: 'google',
             options: {
@@ -841,22 +852,19 @@ async function initializeAuth() {
     if (leavingForMailLink) return;
 
     try {
-        // Get current session. A reset link's hash has already become a
-        // recovery session by now (supabase-js does that on client creation).
+        // Get current session. The sign-in library has read the address by
+        // now, where it was given it (supabaseInit.js).
         const { data: { session } } = await supabaseClient.auth.getSession();
 
-        if (session?.user) {
-            // A reset only if this session is the one the address carried as
-            // a reset (see signInReturn above).
-            if (signInReturn && window.BREAKSIDE_SIGNIN_RETURN.isRecoverySession(signInReturn, session)) {
-                showNewPasswordForm();
-            } else {
-                updateUIForUser(session.user);
-            }
-        } else if (signInReturn && signInReturn.failed) {
-            // Typically an expired reset link; the message itself is shown
-            // from the listener below. Keep the error out of history now.
+        // Off the address, and out of history, whatever became of it.
+        if (fromAddress && fromAddress.answered) {
             history.replaceState(null, '', window.location.pathname);
+        }
+
+        if (session?.user) {
+            updateUIForUser(session.user);
+            // Somebody is signed in, so there is nothing to explain.
+            pendingCallbackMessage = null;
         }
 
         // Listen for auth changes
@@ -864,10 +872,9 @@ async function initializeAuth() {
             console.log('Auth state changed:', event);
 
             if (event === 'PASSWORD_RECOVERY') {
-                // The reset link's session, confirmed by the sign-in
-                // service: ask for the new password rather than showing the
-                // signed-in view. Usually the check above got here first;
-                // this is the backstop.
+                // A reset link finished on the confirm page, in another tab:
+                // ask for the new password rather than showing the signed-in
+                // view.
                 if (!inRecoveryMode()) showNewPasswordForm();
                 return;
             }
@@ -879,8 +886,8 @@ async function initializeAuth() {
             updateUIForUser(session?.user || null);
 
             if (pendingCallbackMessage && !session) {
-                // That the link failed, shown where a fresh one can be
-                // requested. Done here rather than before subscribing
+                // Why nobody is signed in, shown where one can sign in or
+                // ask for a new mail. Done here rather than before subscribing
                 // because the INITIAL_SESSION event that subscribing emits
                 // resets the modal (updateUIForUser(null)) and would wipe it.
                 openAuthModal();
