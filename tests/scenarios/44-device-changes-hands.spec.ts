@@ -396,6 +396,15 @@ test.describe('The app, opened by another account than the one whose copy the de
     expect(now.owner).toBe(idOf(SAM));
     expect(dialogs).toEqual([]);
     expectNothingOfTheirsSentAs(api, SAM);
+
+    // From here on it is Sam's, and what Sam records is kept.
+    await page.evaluate(async () => {
+      const { teams, saveAllTeamsData } = await import('/store/storage.js' as string);
+      const { Team } = await import('/store/models.js' as string);
+      teams.push(new Team('Team B', []));
+      saveAllTeamsData();
+    });
+    expect((await device(page)).teams).toContain('Team B');
   });
 });
 
@@ -1142,6 +1151,47 @@ test.describe('Sign Out in the app', () => {
     await page.waitForURL(/\/landing\//, { timeout: 10_000 });
     const heard = await page.evaluate(() => JSON.parse(sessionStorage.getItem('test-heard') || '[]'));
     expect(heard).toEqual([{ event: 'SIGNED_OUT', teams: null, owner: 'nobody', session: null }]);
+  });
+
+  test('is not undone by an answer that was still on its way', async ({ page, context }) => {
+    await setUp(page);
+    await aUsedDevice(page, { owner: idOf(SAM), session: SAM });
+    await page.goto(`/?${API}`);
+    await theTeamsScreen(page);
+    await expect(page.locator('#splashScreen')).toHaveCount(0, { timeout: 10_000 });
+
+    // On a slow network, both the answer to a refresh and the landing page
+    // take their time. Sam signs out in between.
+    const teamsList = `${BACKEND_URL}/api/auth/teams`;
+    let answer = () => {};
+    const answered = new Promise<void>(resolve => { answer = resolve; });
+    await page.route(teamsList, async (route) => {
+      await answered;
+      const body = JSON.stringify({ teams: [{ role: 'coach', team: JSON.parse(TEAMS)[0] }] });
+      await route.fulfill({ status: 200, contentType: 'application/json', headers: CORS, body });
+    });
+    let land = () => {};
+    const landed = new Promise<void>(resolve => { land = resolve; });
+    await page.route(/\/landing\/(\?.*)?$/, async (route) => { await landed; await route.continue(); });
+    const asked = page.waitForRequest(teamsList);
+    await page.evaluate(() => { (window as any).syncUserTeams(); });
+    await asked;
+
+    // A page that is leaving cannot be asked what is stored. Another one can.
+    const witness = await context.newPage();
+    await keepToThisMachine(witness);
+    await witness.goto('/privacy.html');
+    await page.click('#signOutBtn', { noWaitAfter: true });
+    await expect.poll(async () => (await device(witness)).owner).toBe('nobody');
+    const arrived = page.waitForResponse(teamsList);
+    answer();
+    await arrived;
+    await aMoment(witness);
+    expect((await device(witness)).teams).toBeNull();
+
+    land();
+    await page.waitForURL(/\/landing\//, { timeout: 10_000 });
+    expect((await device(page)).teams).toBeNull();
   });
 
   /**
