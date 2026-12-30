@@ -820,6 +820,24 @@ class TestApi:
         assert client.get(f"/api/teams/{tid}/mail/lookup").status_code == 422
         assert client.get(f"/api/teams/{env['other_team']}/mail/lookup?email=mom@x.test").status_code in (403, 404)
 
+    def test_lookup_takes_the_address_in_the_body(self, client, configured, env):
+        """Asked about in the request's body, the address stands in no log of
+        requests. The answer is the one the query string gives."""
+        tid = configured["team_id"]
+        url = f"/api/teams/{tid}/mail/lookup"
+        _as(VIEWER)
+        assert client.post(url, json={"email": "mom@x.test"}).status_code == 403
+        _as(COACH)
+        r = client.post(url, json={"email": "mom@x.test"})
+        assert r.status_code == 200 and r.json()["contacts"][0]["name"] == "Mom Smith"
+        assert r.json() == client.get(f"{url}?email=mom@x.test").json()
+        for body in ({}, {"email": None}, {"email": "x"}, {"email": "x" * 255}, "mom@x.test"):
+            assert client.post(url, json=body).status_code == 422
+        # the body is where it is read from: not the query string of a POST
+        assert client.post(f"{url}?email=mom@x.test", json={}).status_code == 422
+        r = client.post(f"/api/teams/{env['other_team']}/mail/lookup", json={"email": "mom@x.test"})
+        assert r.status_code in (403, 404)
+
     def test_dev_inbound_gated(self, client, configured, monkeypatch):
         import config
         raw = raw_mail("mom@x.test", f"parents-cudo@{DOMAIN}")
