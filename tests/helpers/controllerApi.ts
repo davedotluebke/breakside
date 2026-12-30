@@ -114,10 +114,10 @@ export async function waitForRolesVacant(
  *
  * Wait for this before another coach arrives. The page sends that ping 5 s
  * after the game opens, and the backend under test forgets a coach after
- * STALE_TIMEOUT_S, which is 5 s too. A coach B who pings once before it is a
- * few milliseconds from being forgotten when the page asks who is there, and
- * waitForMultiCoachSeen then waits for somebody who is gone. Once it has its
- * roles the page pings at least every two seconds, and one ping from B is
+ * STALE_TIMEOUT_S, which is 5 s too. A coach B who has pinged just once by
+ * then is about to be forgotten, or already is, when the page asks who is
+ * there, and waitForMultiCoachSeen waits for somebody who is gone. Once it has
+ * its roles the page pings at least every two seconds, and one ping from B is
  * enough.
  */
 export async function waitForPageRoles(page: Page, timeout = 15_000) {
