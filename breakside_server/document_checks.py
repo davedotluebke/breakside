@@ -499,7 +499,8 @@ def check_event(event: Any, stored: Optional[dict] = None) -> List[str]:
 
     The name follows ``_name_field``. ``phases`` is a list of text or null:
     each phase follows ``clean_phase``, empty ones and repeats are left out,
-    and a list over the limit keeps its first entries.
+    and a list over the limit keeps its first entries. A record still larger
+    than ``config.MAX_EVENT_BYTES`` after that is refused, as a player's is.
     """
     if not isinstance(event, dict):
         raise Refused("An event must be an object")
@@ -519,4 +520,7 @@ def check_event(event: Any, stored: Optional[dict] = None) -> List[str]:
         if len(kept) < len([p for p in cleaned if p]):
             notes.append("a phase listed more than once is kept once")
         event["phases"] = kept
+
+    if len(json.dumps(event)) > config.MAX_EVENT_BYTES:
+        raise Refused(f"An event record holds at most {config.MAX_EVENT_BYTES} bytes")
     return notes

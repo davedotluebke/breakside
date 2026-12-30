@@ -207,17 +207,16 @@ def _unlink(path: Path) -> int:
     return size
 
 
-def _leave_room(directory: Path) -> None:
-    """Raise OSError when the disk has less free space than backups have to
-    leave (``config.KEEP_FREE_DISK_BYTES``).
+def room_for_versions() -> bool:
+    """Whether the disk has the free space that versions have to leave
+    (``config.KEEP_FREE_DISK_BYTES``).
 
-    A version or a conflict backup is an extra; the game itself is not, and
-    the room that is left is for it. Both callers answer an OSError from a
-    backup by logging it and saving the game without one.
+    A version of a game that is saved again in a moment is an extra; the game
+    itself is not, nor is the losing copy of a conflict, which is nowhere
+    else. The room that is left is for those.
     """
     keep = config.KEEP_FREE_DISK_BYTES
-    if keep > 0 and shutil.disk_usage(directory).free < keep:
-        raise OSError(errno.ENOSPC, "The disk is nearly full; what is left is kept for the games")
+    return keep <= 0 or shutil.disk_usage(GAMES_DIR).free >= keep
 
 
 def _iso_ms(timestamp: float) -> str:
@@ -440,7 +439,6 @@ def _record_divergence(game_dir: Path, game_id: str, existing: dict,
     grew = 0
     try:
         conflicts_dir.mkdir(exist_ok=True)
-        _leave_room(conflicts_dir)
         stem = _unique_version_file(conflicts_dir)
         backup_name = f"{stem}-{'server' if kept == 'incoming' else 'incoming'}.json"
         atomic_write_json(conflicts_dir / backup_name, loser)
@@ -550,23 +548,33 @@ def _write_game_version(game_dir: Path, versions_dir: Path, current_file: Path,
     backup_ok = True
     grew = -_size(current_file)
     try:
-        _leave_room(versions_dir)
+        if not room_for_versions():
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
         atomic_write_json(version_file, game_data)
         grew += _size(version_file)
-    except OSError:
+    except OSError as failure:
         # Filesystem-level failure only (OSError): permissions/ownership,
         # missing dir, disk full. Anything else (e.g. unserializable data)
         # would fail the current.json write too and should surface there.
         backup_ok = False
-        logger.error(
-            "VERSION BACKUP FAILED for game %s: could not write %s. "
-            "The sync continues (current.json is still updated) but NO "
-            "restore point was created for this sync. Check ownership/"
-            "permissions on %s — a root-owned dir breaks the service "
-            "user's writes; never run servers/scripts touching the data "
-            "dir as root.",
-            game_id, version_file, versions_dir, exc_info=True,
-        )
+        if failure.errno == errno.ENOSPC:
+            logger.error(
+                "VERSION BACKUP FAILED for game %s: the disk is nearly full. The "
+                "sync continues (current.json is still updated) but NO restore "
+                "point was created for this sync. Versions are stored again when "
+                "%d bytes are free (BREAKSIDE_KEEP_FREE_DISK_BYTES).",
+                game_id, config.KEEP_FREE_DISK_BYTES,
+            )
+        else:
+            logger.error(
+                "VERSION BACKUP FAILED for game %s: could not write %s. "
+                "The sync continues (current.json is still updated) but NO "
+                "restore point was created for this sync. Check ownership/"
+                "permissions on %s — a root-owned dir breaks the service "
+                "user's writes; never run servers/scripts touching the data "
+                "dir as root.",
+                game_id, version_file, versions_dir, exc_info=True,
+            )
     atomic_write_json(current_file, game_data)
     grew += _size(current_file)
 
@@ -752,7 +760,8 @@ def _stored_for_change(current_file: Path) -> dict:
 
 
 def update_squad_definition(game_id: str, updates: dict, *,
-                            guard: Optional[Callable[[dict, dict], None]] = None) -> dict:
+                            guard: Optional[Callable[[dict, dict], None]] = None,
+                            outcome: Optional[Dict[str, Any]] = None) -> dict:
     """
     Replace the squad definition of an intrasquad scrimmage half: any of
     rosterSnapshot (the squad), team / opponent (the squad names) and
@@ -772,6 +781,8 @@ def update_squad_definition(game_id: str, updates: dict, *,
             held, before anything is written: as for ``save_game_version``,
             the place to take out of ``updates`` whoever has been erased by
             now. It may change ``updates`` in place, or raise.
+        outcome: When given, ``grew`` is set in it: the bytes by which the
+            stored game grew.
 
     Returns:
         The stored squad definition: rosterSnapshot, team, opponent,
@@ -799,7 +810,10 @@ def update_squad_definition(game_id: str, updates: dict, *,
             updates = dict(updates, rosterSnapshot=snapshot)
 
         game_data.update(updates)
+        before = _size(current_file)
         atomic_write_json(current_file, game_data)
+        if outcome is not None:
+            outcome["grew"] = max(0, _size(current_file) - before)
         update_index_for_game(game_id, game_data)
 
     return {key: game_data.get(key) for key in ("rosterSnapshot",) + _SQUAD_NAME_KEYS}

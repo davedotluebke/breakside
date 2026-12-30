@@ -41,6 +41,7 @@ from ._shared import (
     require_game_sync_recorder,
     require_game_team_access,
     require_game_team_coach,
+    room_for_versions,
     save_game_version,
     scrub_erased_from_game,
     team_closed_error,
@@ -509,10 +510,13 @@ async def patch_scrimmage_squad(
     def at_the_write(incoming: Dict[str, Any], stored_now: Dict[str, Any]) -> None:
         scrub_erased_from_game(incoming, stored_now.get("teamId"))
 
+    outcome: Dict[str, Any] = {}
     try:
-        stored = update_squad_definition(game_id, updates, guard=at_the_write)
+        stored = update_squad_definition(game_id, updates, guard=at_the_write, outcome=outcome)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"Game {game_id} not found")
+    # Counted like a save, and never refused: it stores no version.
+    quotas.wrote_game(user.get("id"), outcome.get("grew", 0))
     return {"status": "updated", "game_id": game_id, **stored}
 
 
@@ -633,7 +637,9 @@ async def restore_version(game_id: str, timestamp: str, user: dict = Depends(req
     This is a FAITHFUL rollback: the restored snapshot becomes the new
     current state verbatim — no pendingNextLine re-merge against the state
     being rolled back (merge_pending_lines=False). The restore itself is
-    versioned, so nothing is lost and a restore can be undone.
+    versioned, as the state it replaces was when it was saved, so a restore
+    can be undone. While the disk has no room for versions there is none
+    (503): what it replaces might be nowhere else.
 
     Requires: Coach access to the game's team.
     """
@@ -643,6 +649,11 @@ async def restore_version(game_id: str, timestamp: str, user: dict = Depends(req
 
     # A restore stores a version like a sync does, and counts like one.
     quotas.may_write_game(user.get("id"))
+    if not room_for_versions():
+        raise HTTPException(
+            status_code=503,
+            detail="The server is nearly out of space, so no version can be restored just now",
+        )
 
     try:
         game_data = get_game_version(game_id, timestamp)

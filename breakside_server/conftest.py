@@ -79,6 +79,8 @@ def isolated_data(tmp_path, monkeypatch):
     }
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "INDEX_FILE", tmp_path / "index.json")
+    # Versions of games are stored however full the machine's own disk is.
+    monkeypatch.setattr(config, "KEEP_FREE_DISK_BYTES", 0)
     for name, path in directories.items():
         path.mkdir(parents=True, exist_ok=True)
         monkeypatch.setattr(config, name, path)

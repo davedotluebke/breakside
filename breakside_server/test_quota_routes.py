@@ -15,6 +15,7 @@ The numbers here are small on purpose; the real ones are in config.py.
 Run: pytest breakside_server/test_quota_routes.py
 """
 import functools
+import json
 import time
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
@@ -434,6 +435,25 @@ class TestGameDataAnAccountAdds:
         assert game_storage.get_game_current(game_id(1))["phase"] == "Pool A"
         assert len(self.versions()) == 1
 
+    def test_a_squad_edit_counts_what_it_adds_and_is_never_refused(self, client, monkeypatch):
+        """It stores no version either, but a squad can be long."""
+        def edit(hour, players):
+            squad = {"players": [{"id": f"Bob-p{n:03d}", "name": "Bob"} for n in range(players)],
+                     "capturedAt": f"2026-10-03T{hour}:00:00Z"}
+            return client.patch(f"/api/games/{game_id(1)}/scrimmage", json={"rosterSnapshot": squad})
+
+        assert sync(client, 1, scrimmageId="Practice-1a2b").status_code == 200
+        before = used()
+        assert edit(11, players=60).status_code == 200
+        assert used() == on_the_disk() > before + 1500
+        # One that makes the game smaller gives nothing back.
+        most = used()
+        assert edit(12, players=1).status_code == 200
+        assert used() == most > on_the_disk()
+        limit(monkeypatch, GAME_BYTES_PER_USER_PER_DAY=1)
+        assert edit(13, players=60).status_code == 200
+        refused_for_the_day(sync(client, 1))
+
 
 # =============================================================================
 # Events
@@ -459,6 +479,21 @@ class TestEventsOfATeam:
         assert changed.status_code == 200
         assert client.delete(f"/api/events/{event_id}").status_code == 200
         assert new_event(client, "Spring Cup").status_code == 200
+
+    def test_an_event_record_has_a_size(self, client, monkeypatch):
+        """When it is created and when it is changed."""
+        from storage import event_storage
+        limit(monkeypatch, MAX_EVENT_BYTES=2000)
+        def event(notes):
+            return {"name": "Fall Cup", "teamId": TEAM_A, "notes": "x" * notes}
+        too_large = client.post("/api/events", json=event(2000))
+        assert too_large.status_code == 400 and "2000 bytes" in too_large.json()["detail"]
+        assert event_storage.list_team_events(TEAM_A) == []
+        made = client.post("/api/events", json=event(1000))
+        assert made.status_code == 200
+        made = f"/api/events/{made.json()['event_id']}"
+        assert client.put(made, json=event(2000)).status_code == 400
+        assert len(client.get(made).json()["notes"]) == 1000
 
     def test_the_count_is_each_teams_own(self, client, monkeypatch):
         limit(monkeypatch, MAX_EVENTS_PER_TEAM=1)
@@ -790,30 +825,60 @@ class TestRoomOnTheDisk:
         assert saved.status_code == 200
         assert game_storage.get_game_current(game_id(1))["scores"]["team"] == 7
         assert len(self.folder("versions")) == 1
-        # Whoever runs the server can read why.
-        assert "VERSION BACKUP FAILED" in caplog.text and "nearly full" in caplog.text
+        # Whoever runs the server can read why, and is not sent looking for
+        # a folder with the wrong owner.
+        [said] = [r.getMessage() for r in caplog.records if "VERSION BACKUP FAILED" in r.getMessage()]
+        assert "the disk is nearly full" in said and "when 1000 bytes are free" in said
+        assert "permissions" not in said
         assert used() == on_the_disk()
         # With room again, the next save stores a version again.
         free["free"] = 1000
         assert sync(client, 1).status_code == 200
         assert len(self.folder("versions")) == 2
 
-    def test_nor_is_a_losing_copy_backed_up(self, client, free, monkeypatch):
+    @pytest.mark.parametrize("minutes,kept,lost", [((0, 11), "incoming", 10), ((0, 9), "server", 9)],
+                             ids=["the server's copy loses", "the device's copy loses"])
+    def test_a_losing_copy_is_backed_up_all_the_same(
+            self, client, free, monkeypatch, minutes, kept, lost):
+        """It is nowhere else: the server's copy may have been saved without
+        a version, and the device takes over the copy that was kept."""
         limit(monkeypatch, KEEP_FREE_DISK_BYTES=1000)
         base = sync(client, 1, points=[point_at(0)]).json()["play"]
-        assert sync(client, 1, points=[point_at(0), point_at(10)]).status_code == 200
         free["free"] = 999
-        answer = sync_a_copy_that_diverged(client, base, 0, 11)
-        assert answer.status_code == 200
-        assert answer.json()["kept"] == "incoming"
-        assert answer.json()["conflict"]["backup"] is None
-        assert self.folder("conflicts") == []
+        assert sync(client, 1, points=[point_at(0), point_at(10)]).status_code == 200
+        answer = sync_a_copy_that_diverged(client, base, *minutes)
+        assert answer.status_code == 200, answer.text
+        assert answer.json()["kept"] == kept
+        [backup] = self.folder("conflicts")
+        assert answer.json()["conflict"]["backup"] == backup.name
+        assert json.loads(backup.read_text())["points"] == [point_at(0), point_at(lost)]
+        assert used() == on_the_disk()
+
+    def test_no_version_is_restored_with_little_room(self, client, free, monkeypatch):
+        """What it would replace may have been saved without a version."""
+        from storage import game_storage
+        limit(monkeypatch, KEEP_FREE_DISK_BYTES=1000)
+        assert sync(client, 1).status_code == 200
+        [version] = self.folder("versions")
+        free["free"] = 999
+        assert sync(client, 1, scores={"team": 7, "opponent": 1}).status_code == 200
+        restore = f"/api/games/{game_id(1)}/restore/{version.stem}"
+        refused = client.post(restore)
+        assert refused.status_code == 503 and "out of space" in refused.json()["detail"]
+        assert game_storage.get_game_current(game_id(1))["scores"]["team"] == 7
+        free["free"] = 1000
+        assert client.post(restore).status_code == 200
+        assert game_storage.get_game_current(game_id(1))["scores"]["team"] != 7
 
     def test_nothing_switches_it_off(self, client, free, monkeypatch):
         limit(monkeypatch, KEEP_FREE_DISK_BYTES=0)
         free["free"] = 0
         assert sync(client, 1).status_code == 200
-        assert len(self.folder("versions")) == 1
+        [version] = self.folder("versions")
+        assert client.post(f"/api/games/{game_id(1)}/restore/{version.stem}").status_code == 200
+
+    def test_a_test_does_not_depend_on_the_machines_own_disk(self, client):
+        assert config.KEEP_FREE_DISK_BYTES == 0
 
 
 # =============================================================================

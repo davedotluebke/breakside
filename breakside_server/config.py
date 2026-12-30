@@ -172,6 +172,9 @@ MAX_PLAYER_BYTES = _int_setting("BREAKSIDE_MAX_PLAYER_BYTES", 16 * 1024, minimum
 # A team's icon is an image inlined in the team document. The app keeps
 # them under 256 KB of image, which is about 350,000 characters here.
 MAX_ICON_CHARS = _int_setting("BREAKSIDE_MAX_ICON_CHARS", 400_000, minimum=1)
+# A whole event record. The app's are a few thousand bytes; one with 500
+# players and as many games on its lists would be some 60,000.
+MAX_EVENT_BYTES = _int_setting("BREAKSIDE_MAX_EVENT_BYTES", 256 * 1024, minimum=1024)
 # An event's phases ("Pool play", "Bracket"): how many, and how long each.
 MAX_EVENT_PHASES = _int_setting("BREAKSIDE_MAX_EVENT_PHASES", 50, minimum=1)
 MAX_PHASE_CHARS = _int_setting("BREAKSIDE_MAX_PHASE_CHARS", 40, minimum=1)
@@ -248,9 +251,10 @@ IMAGE_FETCHES_PER_USER_PER_MINUTE = _int_setting(
 IMAGE_FETCHES_PER_USER_PER_DAY = _int_setting(
     "BREAKSIDE_IMAGE_FETCHES_PER_USER_PER_DAY", 200, minimum=0)
 #
-# And one for the whole server: free space, in bytes, that backups of games
+# And one for the whole server: free space, in bytes, that versions of games
 # leave on the disk. With less than this free, a save stores the game but no
-# version of it (and no conflict backup), and logs that. 0 switches it off.
+# version of it, and logs that; the losing copy of a conflict is still backed
+# up, and no version can be restored. 0 switches it off.
 KEEP_FREE_DISK_BYTES = _int_setting(
     "BREAKSIDE_KEEP_FREE_DISK_BYTES", 500 * 1024 * 1024, minimum=0)
 
