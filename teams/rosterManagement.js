@@ -1016,8 +1016,9 @@ function addNewLine() {
         return;
     }
     
-    // Get selected players
-    const selectedPlayers = Array.from(document.querySelectorAll('.active-checkbox:checked'))
+    // Get selected players. Only those on the roster: a game's lineup has
+    // boxes of the same kind.
+    const selectedPlayers = Array.from(document.querySelectorAll('#rosterList .active-checkbox:checked'))
         .map(checkbox => {
             const row = checkbox.closest('tr');
             const displayText = row ? row.querySelector('.roster-name-column').textContent : null;
