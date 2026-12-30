@@ -75,7 +75,7 @@ try:
         _REMOVAL_RE,
         _anthropic_key, _auto_evidence_ok, _clear_evidence_ok, _evidence_in_transcript,
         _exact_roster_name, _gender_of, _has_removal_words, _is_auto_word, _light_normalize, _lineup_model, _normalize_name, _quote_names_player,
-        _resolve_roster_name, _shape_groups, _shape_out_entries, _shape_phrases,
+        _resolve_roster_name, _shape_groups, _shape_out_entries, _shape_phrases, _shape_unmatched,
         _verified_group, _worksheet_phrase,
         prompt_roster, prompt_transcript, prompt_worksheet, rule_closed_roster, rule_gender_words,
     )
@@ -86,7 +86,7 @@ except ImportError:
         _REMOVAL_RE,
         _anthropic_key, _auto_evidence_ok, _clear_evidence_ok, _evidence_in_transcript,
         _exact_roster_name, _gender_of, _has_removal_words, _is_auto_word, _light_normalize, _lineup_model, _normalize_name, _quote_names_player,
-        _resolve_roster_name, _shape_groups, _shape_out_entries, _shape_phrases,
+        _resolve_roster_name, _shape_groups, _shape_out_entries, _shape_phrases, _shape_unmatched,
         _verified_group, _worksheet_phrase,
         prompt_roster, prompt_transcript, prompt_worksheet, rule_closed_roster, rule_gender_words,
     )
@@ -555,4 +555,5 @@ def _parse_lineup_reply(parsed: Dict[str, Any]) -> Dict[str, Any]:
     parsed["out"] = _shape_out_entries(parsed.get("out"))
     parsed["groups"] = _shape_groups(parsed.get("groups"), "does")
     parsed["phrases"] = _shape_phrases(parsed.get("phrases"), "does")
+    parsed["unmatched"] = _shape_unmatched(parsed.get("unmatched"))
     return parsed

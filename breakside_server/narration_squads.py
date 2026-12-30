@@ -76,7 +76,7 @@ try:
         _REMOVAL_RE, _REST_LEXICON_RE,
         _anthropic_key, _auto_evidence_ok, _clear_evidence_ok, _evidence_in_transcript, _gender_of,
         _group_in_quote, _has_removal_words, _is_auto_word, _light_normalize, _normalize_name, _quote_names_player, _resolve_roster_name,
-        _rest_evidence_ok, _shape_groups, _shape_out_entries, _shape_phrases,
+        _rest_evidence_ok, _shape_groups, _shape_out_entries, _shape_phrases, _shape_unmatched,
         _verified_group, _worksheet_phrase,
         prompt_roster, prompt_transcript, prompt_worksheet, rule_closed_roster, rule_gender_words,
     )
@@ -87,7 +87,7 @@ except ImportError:
         _REMOVAL_RE, _REST_LEXICON_RE,
         _anthropic_key, _auto_evidence_ok, _clear_evidence_ok, _evidence_in_transcript, _gender_of,
         _group_in_quote, _has_removal_words, _is_auto_word, _light_normalize, _normalize_name, _quote_names_player, _resolve_roster_name,
-        _rest_evidence_ok, _shape_groups, _shape_out_entries, _shape_phrases,
+        _rest_evidence_ok, _shape_groups, _shape_out_entries, _shape_phrases, _shape_unmatched,
         _verified_group, _worksheet_phrase,
         prompt_roster, prompt_transcript, prompt_worksheet, rule_closed_roster, rule_gender_words,
     )
@@ -678,4 +678,5 @@ def _parse_squads_reply(parsed: Dict[str, Any]) -> Dict[str, Any]:
     parsed["out"] = _shape_out_entries(parsed.get("out"))
     parsed["groups"] = _shape_groups(parsed.get("groups"), "squad")
     parsed["phrases"] = _shape_phrases(parsed.get("phrases"), "squad")
+    parsed["unmatched"] = _shape_unmatched(parsed.get("unmatched"))
     return parsed

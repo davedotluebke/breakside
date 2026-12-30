@@ -354,6 +354,32 @@ class TestTheModelRoutes:
         assert str(request.url) == "https://api.anthropic.com/v1/messages"
         assert request.headers["x-api-key"] == ANTHROPIC_KEY
 
+    @pytest.mark.parametrize("unmatched", [None, "Zork", 7, True, {"name": "Zork"}, [None], [[], {}]],
+                             ids=json.dumps)
+    @pytest.mark.parametrize("route", ["lineup", "squads"])
+    def test_an_unmatched_that_is_not_a_list_of_names_holds_none(self, client, narration_data,
+                                                                 model, route, unmatched):
+        """A model with nothing to report may write null. The rest of its
+        reply is applied."""
+        model.reply = said(json.dumps(
+            dict(json.loads(ROUTES[route].good_reply), unmatched=unmatched)))
+        resp = send(client, narration_data, route)
+        assert resp.status_code == 200
+        data = resp.json()
+        assert not data["error"]
+        assert data["unmatched"] == []
+        assert "Alice" in (data["players"] if route == "lineup" else data["squads"]["X"])
+
+    @pytest.mark.parametrize("route", ["lineup", "squads"])
+    def test_the_names_in_an_unmatched_list_are_reported(self, client, narration_data, model,
+                                                         route):
+        """A jersey number may come as a number."""
+        model.reply = said(json.dumps(
+            dict(json.loads(ROUTES[route].good_reply), unmatched=["Zork", None, 42])))
+        data = send(client, narration_data, route).json()
+        assert not data["error"]
+        assert data["unmatched"] == ["Zork", "42"]
+
     @pytest.mark.parametrize("route", ROUTES)
     def test_what_the_provider_said_is_in_the_log_for_the_operator(self, client, narration_data,
                                                                    model, route, caplog):

@@ -654,6 +654,13 @@ def _shape_phrases(raw, extra_key: str) -> List[Dict[str, str]]:
     return phrases
 
 
+def _shape_unmatched(raw) -> List[str]:
+    """"unmatched" as a list of spoken references; anything but a list (a
+    model with nothing to report may write null) holds none."""
+    return [str(entry) for entry in (raw if isinstance(raw, list) else [])
+            if isinstance(entry, (str, int)) and not isinstance(entry, bool)]
+
+
 def _verified_group(entry: Dict[str, Any], transcript: str):
     """(group, count) for a "groups" entry that passes its evidence checks,
     else (None, reason). The gender group is read from the QUOTE when the
