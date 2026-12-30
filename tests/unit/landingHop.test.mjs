@@ -305,7 +305,7 @@ test('main.js reads the mark once, takes it off, and stays when it was there', (
     // Read before anything can change the address, and taken off at once.
     assert.match(main, /const backFromLanding = cameBackFromLanding\(window\.location\);\s*if \(backFromLanding\) \{\s*history\.replaceState\(history\.state, '', addressWithoutHopMark\(window\.location\)\);/);
     // The one place the start-up leaves for the landing page.
-    assert.match(main, /if \(!hasAuthCallback && !backFromLanding\) \{[^}]*leaveForLanding\(window\.location\);\s*return;\s*\}/);
+    assert.match(main, /if \(!fromAddress\.answered && !backFromLanding\) \{[^}]*leaveForLanding\(window\.location\);\s*return;\s*\}/);
     assert.equal(main.split('leaveForLanding(window.location)').length - 1, 2, 'start-up and sign-out, and no third');
 });
 

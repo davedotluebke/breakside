@@ -473,12 +473,15 @@ googleSignInBtn?.addEventListener('click', async () => {
         if (inviteCode && window.BREAKSIDE_INVITE_CODE) {
             window.BREAKSIDE_INVITE_CODE.keepForReturn(localStorage, inviteCode, Date.now());
         }
+        // And one that they are away signing in at all: the session Google
+        // sends them back with is in the address, and the fresh load takes
+        // it only because of this, and of its value in the address
+        // (signInReturn.js).
+        const redirectTo = window.BREAKSIDE_SIGNIN_RETURN.noteStarted(window.location.href, localStorage, Date.now());
 
         const { error } = await supabaseClient.auth.signInWithOAuth({
             provider: 'google',
-            options: {
-                redirectTo: window.location.href,
-            }
+            options: { redirectTo },
         });
         
         if (error) throw error;
@@ -542,15 +545,22 @@ async function initialize() {
     // Get invite code from URL
     inviteCode = getInviteCodeFromURL();
 
+    // What a sign-in left in this page's address was read, and settled, as
+    // the page was opened (signInReturn.js, in the head), and is off the
+    // address by now (supabaseInit.js).
+    const fromAddress = window.BREAKSIDE_SIGNIN_RETURN?.fromAddress;
+
     // This page joins a team only when its visitor asks: by pressing Join
     // Team, or by signing in or creating an account here, which the forms
     // below finish themselves. Choosing Google is asking too, but it comes
     // back as a fresh load, so the page left itself a note before the
     // visitor went (landing/inviteCode.js). The note is taken here, on every
     // load and whatever it says: it counts only for the invite this address
-    // names, only for a few minutes, and only once.
-    const backFromGoogle = !!window.BREAKSIDE_INVITE_CODE
+    // names, only for a few minutes, only once, and only when this load
+    // brought Google's answer with it.
+    const noted = !!window.BREAKSIDE_INVITE_CODE
         && window.BREAKSIDE_INVITE_CODE.takeReturn(localStorage, inviteCode, Date.now());
+    const backFromGoogle = noted && fromAddress?.take === true;
 
     if (!inviteCode) {
         showError('No Invite Code', 'Please use the invite link shared with you.');
@@ -576,6 +586,13 @@ async function initialize() {
         } else {
             // The sign-in forms are what this visitor sees.
             prepareSignInCheck();
+            // With the reason, when a sign-in came back to this page and
+            // signed nobody in: in the site's own words (signInReturn.js).
+            // Its place is below the forms, which on a phone is out of view.
+            if (fromAddress?.message) {
+                showAuthMessage(fromAddress.message);
+                authMessage.scrollIntoView({ block: 'center' });
+            }
         }
 
         // Listen for auth changes, to show who is signed in, and for nothing

@@ -14,7 +14,7 @@
  *   ├── utils/                   # Utility functions
  *   │   ├── appAddress.js       # The app runs only at the root of its site (the first import)
  *   │   ├── landingHop.js       # Leaving for the landing page, and noticing a hop that came straight back
- *   │   ├── signInReturn.js     # What a sign-in link left in the address: a reset to finish, or a failure to tell
+ *   │   ├── signInReturn.js     # What a sign-in left in the address: a session to take or not, or a failure to tell
  *   │   ├── helpers.js          # Pure utility functions and current state accessors
  *   │   ├── eventStats.js       # Player/team stats from game events (id-keyed)
  *   │   ├── gameFlow.js         # Score margin by point, runs, leads, halves (pure)
@@ -181,7 +181,7 @@ import { matchShareRoute, startShareGuest } from './teams/shareGuest.js';
 // Deep links into the signed-in app (/?open=mail&team=<id>, from the held-mail notice).
 import { parseDeepLink, stripDeepLink } from './utils/deepLink.js';
 import { leaveForLanding, cameBackFromLanding, addressWithoutHopMark } from './utils/landingHop.js';
-import { readSignInReturn, isRecoverySession } from './utils/signInReturn.js';
+import { readSignInReturn, settleSignInReturn, addressWithoutSignInResult } from './utils/signInReturn.js';
 import './game/genderRatioDropdown.js';
 import './game/pointStats.js';
 import './game/undoLogic.js';
@@ -513,16 +513,15 @@ async function initializeApp() {
         return;
     }
 
-    // Check if we're returning from Supabase auth (has hash params like #access_token)
-    const hasAuthCallback = window.location.hash.includes('access_token') ||
-                           window.location.hash.includes('refresh_token') ||
-                           window.location.hash.includes('error_description');
-    // What that link left in the address, read now: the sign-in library
-    // takes its part of the address away once it has read it. An emailed
-    // password reset of the older kind is one of these, tagged
-    // type=recovery; whether this load really is one is settled further
-    // down, once the library has taken a session (utils/signInReturn.js).
-    const signInReturn = readSignInReturn(window.location.hash, window.location.search);
+    // What a sign-in left in this page's address, and whether a session it
+    // carries is taken: only as the answer to a sign-in this browser started,
+    // which the Google button noted before the visitor left, and whose value
+    // the answer brings back (utils/signInReturn.js). Settled once, here,
+    // before the sign-in library has a client; the note is used up by it.
+    let noteStorage = null;
+    try { noteStorage = window.localStorage; } catch (_) { /* storage off: no note, nothing taken */ }
+    const fromAddress = settleSignInReturn(
+        readSignInReturn(window.location.hash, window.location.search), noteStorage, Date.now());
     // The mark of a hop to the landing page that did not arrive there
     // (utils/landingHop.js). Read once and taken off the address at once, so
     // that it describes this load only: the next one may try again.
@@ -534,8 +533,20 @@ async function initializeApp() {
     // Initialize auth module
     if (window.breakside?.auth?.initializeAuth) {
         try {
+            const authStarting = window.breakside.auth.initializeAuth({ sessionFromAddress: fromAddress.take });
+
+            // The sign-in library has its client by now, and has read the
+            // address, where it was given it (auth/auth.js). So what a
+            // sign-in left there comes off it at once, taken or not, and not
+            // after the wait: the library is asking the sign-in service about
+            // the session, which can take long and can fail. The rest of the
+            // query stays.
+            if (fromAddress.answered) {
+                history.replaceState(history.state, '', addressWithoutSignInResult(window.location.pathname, window.location.search));
+            }
+
             // Wait for auth to initialize (async function)
-            await window.breakside.auth.initializeAuth();
+            await authStarting;
             
             // Listen for auth state changes
             window.breakside.auth.onAuthStateChange(handleAuthStateChange);
@@ -548,35 +559,22 @@ async function initializeApp() {
                 log('User is authenticated, showing app');
                 hideAuthScreenAndShowApp();
                 
-                // Show PWA install prompt for newly authenticated users
-                if (hasAuthCallback || sessionStorage.getItem('breakside_just_signed_in')) {
+                // Show PWA install prompt for newly authenticated users: just
+                // back from Google, or from the page that finishes a link
+                // from a sign-in mail. A session in the address that was not
+                // taken is no sign-in, and changes nothing here.
+                if (fromAddress.take || sessionStorage.getItem('breakside_just_signed_in')) {
                     sessionStorage.removeItem('breakside_just_signed_in');
-                    // Clean up the URL hash
-                    if (hasAuthCallback) {
-                        history.replaceState(null, '', window.location.pathname);
-                    }
-                    // A reset only if the session now held is the one the
-                    // address carried as a reset. The tag alone, next to
-                    // whoever was signed in already, opens nothing: that
-                    // dialog does not ask for the current password
-                    // (teams/accountPassword.js).
-                    if (isRecoverySession(signInReturn, window.breakside.auth.getCurrentSession())) {
-                        // Finish the reset before anything else asks for
-                        // attention; the install prompt can wait for a
-                        // later sign-in.
-                        showChangePasswordDialog({ recovery: true });
-                    } else {
-                        showPwaInstallPrompt();
-                    }
+                    showPwaInstallPrompt();
                 }
             } else {
                 // User is not logged in
                 // The landing page is where a visitor signs in, so go
-                // there: unless this page is a sign-in link coming back, or
-                // is what came back from that very hop because the landing
+                // there: unless this page is a sign-in coming back, or is
+                // what came back from that very hop because the landing
                 // page could not be had (utils/landingHop.js). Leaving again
                 // then would only come back here again, without end.
-                if (!hasAuthCallback && !backFromLanding) {
+                if (!fromAddress.answered && !backFromLanding) {
                     log('User not authenticated, redirecting to landing page');
                     leaveForLanding(window.location);
                     return;
@@ -589,13 +587,14 @@ async function initializeApp() {
                 if (window.breakside?.loginScreen?.showAuthScreen) {
                     window.breakside.loginScreen.showAuthScreen();
                 }
-                // Say why, when the link said that it failed (a reset link
-                // that has run out comes back with error_code=otp_expired):
-                // in a sentence of the app's own, chosen by that code. The
-                // address's own words are never shown.
+                // Say why, when a sign-in came back and signed nobody in: it
+                // failed, or it was not one this browser had started. In a
+                // sentence of the app's own; the address's own words are
+                // never shown. A visitor who was asked about the data on
+                // this device, and chose to sign out again, knows why.
                 const why = backFromLanding
                     ? LANDING_UNREACHABLE_MESSAGE
-                    : signInReturn.message;
+                    : (window.breakside.auth.signedOutAgain() ? null : fromAddress.message);
                 const authError = document.getElementById('authError');
                 if (why && authError) {
                     authError.textContent = why;
@@ -644,10 +643,10 @@ function handleAuthStateChange(event, user) {
             // Token was refreshed, no action needed
             break;
         case 'PASSWORD_RECOVERY':
-            // supabase-js fires this instead of SIGNED_IN for a reset-link
-            // session, once the sign-in service has confirmed it. The boot
-            // path normally opens the dialog first, for the session the
-            // address carried; this is the backstop, and a no-op if it is up.
+            // supabase-js announces this, to every open tab, when a reset
+            // link has been finished on the confirm page. Nothing an address
+            // says opens this dialog: in this mode it does not ask for the
+            // current password (teams/accountPassword.js).
             showChangePasswordDialog({ recovery: true });
             break;
     }

@@ -156,15 +156,38 @@ test.describe('A visitor who signs in on the page', () => {
     await page.click('#googleSignInBtn');
 
     await expect(page.locator('#successState')).toBeVisible();
+    // The page's own address again, with nothing of the sign-in on it.
     const here = new URL(page.url());
     expect(here.pathname).toBe('/landing/join.html');
     expect(here.searchParams.get('code')).toBe('ABCD1234');
+    expect([...here.searchParams.keys()]).toEqual(['code', 'api']);
+    expect(here.hash).toBe('');
     await aMoment(page);
     await backIntoView(page);
     await aMoment(page);
     expect(joined).toEqual(['/api/invites/ABCD1234/redeem']);
     // What the page kept while the visitor was away is used up.
     expect(await page.evaluate(() => localStorage.getItem('pendingInviteCode'))).toBeNull();
+  });
+
+  test('with Google, on a connection that drops on the way back: the address keeps the invite and nothing else', async ({ page }) => {
+    // Whoever copies the address of a page that did not work must not pass
+    // their session on with it.
+    const { joined } = await setUp(page, { google: 'sam@example.org' });
+    const ready = settled(page);
+    await page.goto(`/landing/join.html?code=ABCD1234&${API}`);
+    await ready;
+    await page.route('**/api/invites/*/info', route => route.abort());
+    await page.route(/\/auth\/v1\/user$/, route => route.abort());
+    await page.click('#googleSignInBtn');
+
+    await expect(page.locator('#errorTitle')).toHaveText('Error Loading Invite');
+    const here = new URL(page.url());
+    expect(here.pathname).toBe('/landing/join.html');
+    expect(here.searchParams.get('code')).toBe('ABCD1234');
+    expect([...here.searchParams.keys()]).toEqual(['code', 'api']);
+    expect(here.hash).toBe('');
+    expect(joined).toEqual([]);
   });
 
   test('with Google, and comes back without an account: a sign-in elsewhere afterwards joins nothing', async ({ page, context }) => {
@@ -189,6 +212,32 @@ test.describe('A visitor who signs in on the page', () => {
     await expect(page.locator('#joinTeamBtn')).toBeEnabled();
     await aMoment(page);
     expect(joined).toEqual([]);
+  });
+
+  test('with Google, and comes back some other way: is shown the invite, and joins nothing', async ({ page }) => {
+    // They left for Google, went back, signed in without it, and opened the
+    // invite again: the page has its note that Google was chosen for this
+    // invite, and somebody is signed in, but there is no answer from Google.
+    const { joined } = await setUp(page, { accept: ['correct horse battery'] });
+    const ready = settled(page);
+    await page.goto(`/landing/join.html?code=ABCD1234&${API}`);
+    await ready;
+    const note = () => page.evaluate(() => localStorage.getItem('pendingInviteCode'));
+    await page.route('**/auth/v1/authorize?**', route => route.abort('aborted'));
+    const left = page.waitForRequest('**/auth/v1/authorize?**');
+    await page.click('#googleSignInBtn');
+    await left;
+    await signInInThisTab(page, 'sam@example.org', 'correct horse battery');
+    expect(await note()).not.toBeNull();
+
+    const again = settled(page);
+    await page.goto(`/landing/join.html?code=ABCD1234&${API}`);
+    await again;
+    await expect(page.locator('#userEmailDisplay')).toHaveText('sam@example.org');
+    await expect(page.locator('#joinTeamBtn')).toBeEnabled();
+    await aMoment(page);
+    expect(joined).toEqual([]);
+    expect(await note()).toBeNull();
   });
 
   test('with Google, for one invite: does not join another opened afterwards', async ({ page }) => {

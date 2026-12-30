@@ -163,12 +163,12 @@ async function stubApi(page: Page, { reachable = true } = {}): Promise<ApiCall[]
 
 const PASSWORD = 'correct horse battery';
 
-async function setUp(page: Page, { reachable = true } = {}) {
+async function setUp(page: Page, { reachable = true, google }: { reachable?: boolean, google?: string } = {}) {
   await keepToThisMachine(page);
   // Without an override a localhost page talks to port 8000; nothing from a
   // test should reach whatever may be listening there.
   await page.route('http://localhost:8000/**', route => route.abort());
-  const auth = await stubAuthService(page, { accept: [PASSWORD] });
+  const auth = await stubAuthService(page, { accept: [PASSWORD], google });
   const api = await stubApi(page, { reachable });
   return { auth, api };
 }
@@ -358,6 +358,28 @@ test.describe('The app, opened by another account than the one whose copy the de
     expect(api.filter(c => c.bearer === tokenOf(TARA))).toEqual([]);
   });
 
+  test('back from Google, is asked the same; and after Cancel is not told that the sign-in failed', async ({ page }) => {
+    // It did not fail: the visitor chose to sign out again, and knows why.
+    await setUp(page, { google: TARA });
+    const dialogs = captureDialogs(page, { ok: false });
+    await aUsedDevice(page, { owner: idOf(SAM), unsent: true });
+    await openLandingPage(page);
+    await page.click('#loginBtn');
+    await page.click('#googleSignInBtn');
+
+    await expect(page.locator('#authScreen')).toBeVisible({ timeout: 10_000 });
+    expect(dialogs).toHaveLength(1);
+    expect(dialogs[0]).toContain(`If you continue as ${TARA}, it is erased from this device.`);
+    await aMoment(page);
+    await expect(page.locator('#authError')).toBeHidden();
+    await expect(page.locator('#authError')).toHaveText('');
+    expect(await stored(page, await sessionStorageKey(page))).toBeNull();
+    const now = await device(page);
+    expect(now.teams).toBe(TEAMS);
+    expect(now.queue).toBe(QUEUE);
+    expect(now.owner).toBe(idOf(SAM));
+  });
+
   test('a device left as nobody\'s is cleared for whoever signs in next', async ({ page }) => {
     // As a second tab leaves it when it writes its copy back after a sign-out.
     const { api } = await setUp(page, { reachable: false });
@@ -537,6 +559,29 @@ test.describe('The app, opened by the account whose copy the device holds', () =
     expect(now.owner).toBe(idOf(SAM));
     expect(now.draft).toBe(PERSONAL.breakside_feedback_draft);
     expect(now.settings).toEqual({ 'narration.recordClips': true, 'display.showPlayerNumbers': false });
+  });
+
+  test('keeps it when the address carries another account\'s session, and is not asked about it', async ({ page }) => {
+    // Such an address signs nobody in (40-sign-in-return.spec.ts), so the
+    // device has not changed hands. The server is out of reach: with it there
+    // the app sends the unsent change, as it should, and nothing is left to
+    // find on the device.
+    const { api } = await setUp(page, { reachable: false });
+    const dialogs = captureDialogs(page);
+    await aUsedDevice(page, { owner: idOf(SAM), session: SAM, unsent: true, personal: true });
+
+    const { access_token, refresh_token } = sessionFor(TARA);
+    await page.goto(`/?${API}#access_token=${access_token}&expires_in=3600&refresh_token=${refresh_token}&token_type=bearer`);
+    await theTeamsScreen(page);
+    await aMoment(page);
+
+    expect(dialogs).toEqual([]);
+    const now = await device(page);
+    expect(now.teams).toContain('Omar');
+    expect(now.queue).toContain('Nora');
+    expect(now.draft).toBe(PERSONAL.breakside_feedback_draft);
+    expect(now.owner).toBe(idOf(SAM));
+    expect(api.filter(c => c.bearer === access_token)).toEqual([]);
   });
 
   test('a copy from before copies were stamped becomes the account\'s that finds it', async ({ page }) => {

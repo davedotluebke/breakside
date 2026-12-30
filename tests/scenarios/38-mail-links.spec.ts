@@ -14,12 +14,13 @@
  *     A mail program that opens the link, and runs the page, uses nothing up.
  *   - The token is off the address by the time the page can be seen, and
  *     goes to one place: the body of the one request that finishes the link.
- *   - After the press the visitor is where the older kind of link took them:
- *     a new account in the app, or back on the invite it was joining; a
- *     reset at the form for the new password.
+ *   - After the press the visitor is where they asked for the mail: a new
+ *     account in the app, or back on the invite it was joining; a reset at
+ *     the form for the new password.
  *   - A link the service refuses gets a plain sentence and a way to ask for
  *     a new mail; a press that never reached the service can be made again.
- *   - The older kind of link (…#access_token=…) is handled as it always was.
+ *   - The older kind of link (…#access_token=…) is no longer taken: it
+ *     signs nobody in and opens no form, and the page says so.
  *
  * The sign-in service is a stand-in (helpers/authService.ts); nothing here
  * leaves the machine.
@@ -211,8 +212,7 @@ test.describe('A link that is pressed', () => {
     expect(verify.query).toBe('');
     expectTokenKeptToTheVerifyCall(watched);
 
-    // As after the older kind of link: the app shows a visitor who has just
-    // signed in how to install it, once.
+    // The app shows a visitor who has just signed in how to install it, once.
     await expect(page.locator('#pwaInstallModal')).toBeVisible();
     expect(await page.evaluate(() => sessionStorage.getItem('breakside_just_signed_in'))).toBeNull();
   });
@@ -555,53 +555,63 @@ test.describe('With the sign-in check switched on', () => {
 
 test.describe('The older kind of link, from a mail sent before', () => {
   // It went to the sign-in service first and came back with the sign-in
-  // itself in the fragment. Mails of that kind are still in inboxes.
+  // itself in the fragment, tagged by the kind of mail. A page takes a
+  // sign-in from its address only when this browser started one, and a mail
+  // link is not that (utils/signInReturn.js; 40-sign-in-return.spec.ts has
+  // the rest of the rule). The service has done its part by then: the address
+  // of a new account is confirmed, so signing in works.
   const OLDER = '#access_token=stub-access-token&expires_in=3600&refresh_token=stub-refresh-token&token_type=bearer';
+  const NO_LONGER_TAKEN = 'That link is of a kind this site no longer takes. Sign in, or ask for a new mail.';
 
-  test('a reset that comes back to the app opens its new-password dialog', async ({ page }) => {
-    const { calls } = await setUp(page);
-    await page.goto(`/?${API}${OLDER}&type=recovery`);
-    await expect(page.locator('#changePasswordDialog')).toBeVisible({ timeout: 10_000 });
-    await expect(page.locator('#changePasswordTitle')).toHaveText('Set a new password');
-    expect(new URL(page.url()).pathname).toBe('/');
-    expect(callsTo(calls, '/verify')).toEqual([]);
-  });
+  const nobodyIsSignedIn = async (page: Page) =>
+    expect(await page.evaluate(() => Object.keys(localStorage).filter(key => key.endsWith('-auth-token')))).toEqual([]);
 
-  test('a new account that comes back to the app is signed in, and shown how to install it', async ({ page }) => {
-    await setUp(page);
-    await page.goto(`/?${API}${OLDER}&type=signup`);
-    await expect(page.locator('#selectTeamScreen')).toBeVisible({ timeout: 10_000 });
-    await expect(page.locator('#pwaInstallModal')).toBeVisible();
-    expect(new URL(page.url()).hash).toBe('');
-  });
+  for (const [what, type] of [['a reset', 'recovery'], ['a new account', 'signup']]) {
+    test(`${what} that comes back to the app is told so on its sign-in screen, and signs nobody in`, async ({ page }) => {
+      const { calls } = await setUp(page);
+      await page.goto(`/?${API}${OLDER}&type=${type}`);
+      await expect(page.locator('#authScreen')).toBeVisible({ timeout: 10_000 });
+      await expect(page.locator('#authError')).toHaveText(NO_LONGER_TAKEN);
+      await expect(page.locator('#changePasswordDialog')).toBeHidden();
+      await nobodyIsSignedIn(page);
+      const here = new URL(page.url());
+      expect(here.pathname).toBe('/');
+      expect(here.hash).toBe('');
+      expect(calls).toEqual([]);
+    });
+  }
 
-  test('a reset that comes back to the landing page opens its new-password form', async ({ page }) => {
+  test('a reset that comes back to the landing page is told so, over the forms to sign in or ask again', async ({ page }) => {
     const { calls } = await setUp(page);
     await page.goto(`/landing/?reset=true${OLDER}&type=recovery`);
-    await expect(page.locator('#newPasswordForm')).toBeVisible();
-    expect(new URL(page.url()).pathname).toBe('/landing/');
-    expect(callsTo(calls, '/verify')).toEqual([]);
+    await expect(page.locator('#authModal')).toBeVisible();
+    await expect(page.locator('#authMessage')).toHaveText(NO_LONGER_TAKEN);
+    await expect(page.locator('#signinForm')).toBeVisible();
+    await expect(page.locator('#newPasswordForm')).toBeHidden();
+    await nobodyIsSignedIn(page);
+    const here = new URL(page.url());
+    expect(here.pathname).toBe('/landing/');
+    expect(here.hash).toBe('');
+    expect(calls).toEqual([]);
   });
 
-  test('a new account that comes back to its invite is signed in there, with the team still to join', async ({ page }) => {
-    // The same place the newer kind of link ends ("back on that invite,
-    // signed in", above): the two kinds leave a new member one press from
-    // the team.
+  test('a new account that comes back to its invite is told so there, with the invite kept', async ({ page }) => {
     const { calls } = await setUp(page);
     await stubInvite(page);
     await page.goto(`/landing/join.html?code=ABCD1234&${API}${OLDER}&type=signup`);
-    await expect(page.locator('#userEmailDisplay')).toHaveText('sam@example.org');
     await expect(page.locator('#invitePreview')).toBeVisible();
-    await expect(page.locator('#joinSection')).toBeVisible();
-    await expect(page.locator('#joinTeamBtn')).toBeEnabled();
+    await expect(page.locator('#authMessage')).toHaveText(NO_LONGER_TAKEN);
+    await expect(page.locator('#joinSection')).toBeHidden();
+    await nobodyIsSignedIn(page);
+    // The invite is still the one the address names.
     const here = new URL(page.url());
     expect(here.pathname).toBe('/landing/join.html');
     expect(here.searchParams.get('code')).toBe('ABCD1234');
     expect(here.hash).toBe('');
-    expect(callsTo(calls, '/verify')).toEqual([]);
+    expect(calls).toEqual([]);
   });
 
-  test('one that has run out says so on the landing page, and is not taken for the new kind', async ({ page }) => {
+  test('one that has run out is told in place on the landing page, and is not taken for the new kind', async ({ page }) => {
     await setUp(page);
     await page.goto('/landing/?reset=true#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired');
     await expect(page.locator('#authModal')).toBeVisible();

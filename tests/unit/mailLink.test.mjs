@@ -460,9 +460,9 @@ test('the confirm page loads its own script last, after the client and the sign-
 test('the landing and join pages start nothing while the browser is on its way', () => {
     const landing = scriptCode(read('landing/landing.js'));
     assert.match(landing, /const leavingForMailLink = !!\(window\.BREAKSIDE_MAIL_LINK && window\.BREAKSIDE_MAIL_LINK\.leaving\);/);
-    // A link of the new kind for a reset also says type=recovery; it must
-    // not be taken for the older kind, whose form this page has.
-    assert.match(landing, /const signInReturn = \(!leavingForMailLink && window\.BREAKSIDE_SIGNIN_RETURN\)\s*\? window\.BREAKSIDE_SIGNIN_RETURN\.atLoad\s*: null;/);
+    // Nothing is told either: whatever else the address says, the visitor is
+    // about to be on another page.
+    assert.match(landing, /const fromAddress = \(!leavingForMailLink && window\.BREAKSIDE_SIGNIN_RETURN\)\s*\? window\.BREAKSIDE_SIGNIN_RETURN\.fromAddress\s*: null;/);
     assert.match(landing, /async function initializeAuth\(\) \{\s*if \(leavingForMailLink\) return;/);
     const joinPage = scriptCode(read('landing/join.js'));
     assert.match(joinPage, /async function initialize\(\) \{\s*if \(window\.BREAKSIDE_MAIL_LINK && window\.BREAKSIDE_MAIL_LINK\.leaving\) return;/);

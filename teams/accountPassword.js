@@ -1,7 +1,7 @@
 /*
  * Change password — the signed-in half of password handling. (The
- * forgot-password email is sent from auth/loginScreen.js and landing/;
- * this file is where its link lands.)
+ * forgot-password email is sent from auth/loginScreen.js and landing/, and
+ * its link is finished on the confirm page, landing/confirm.html.)
  *
  * Two ways in, one dialog:
  *
@@ -12,11 +12,13 @@
  *              anything is written: a coach's unlocked phone gets handed
  *              around on a sideline, and the session alone should not be
  *              enough to lock its owner out.
- *   recovery — the emailed reset link. Supabase signs the user in with a
- *              recovery session and main.js opens the dialog in this mode:
- *              no current-password field (the link was the proof), just the
- *              new one twice. Cancelling leaves them signed in unchanged,
- *              which is what Supabase's recovery session means anyway.
+ *   recovery — a reset link finished on the confirm page, in another tab.
+ *              Supabase signs the user in with a recovery session and
+ *              announces it to every tab, and main.js opens the dialog in
+ *              this mode: no current-password field (the link was the
+ *              proof), just the new one twice. Cancelling leaves them signed
+ *              in unchanged, which is what Supabase's recovery session means
+ *              anyway. Nothing an address says opens it.
  *
  * A Google-only account has no password; the section shows a note instead
  * of the link (auth/passwordRules.js userHasPasswordIdentity). Letting such
@@ -113,8 +115,8 @@ function setBusy(busy, label = '') {
 /**
  * Open the dialog. `{ recovery: true }` is the reset-link mode (see the
  * header comment). A no-op while a change is in flight or the dialog is
- * already up: the recovery path can arrive twice (URL hash at boot, then
- * the PASSWORD_RECOVERY event) and must not wipe what the user is typing.
+ * already up: the PASSWORD_RECOVERY event can come more than once and must
+ * not wipe what the user is typing.
  */
 function showChangePasswordDialog(options = {}) {
     const dialog = el('changePasswordDialog');
