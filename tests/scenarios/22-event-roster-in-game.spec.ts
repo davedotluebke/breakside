@@ -142,15 +142,17 @@ async function serverGame(page: Page, gameId: string) {
 test.describe('the players a new event starts with', () => {
   // The team list hands the New Event dialog the team as it was last drawn.
   // The upload that carries Dana is held back until the dialog is open, so
-  // that copy is without her in every case.
+  // that copy is without her in every case. `read` is what becomes of the
+  // question for the stored team when the event is made.
   const FIRST_THREE = ['Alice', 'Bob', 'Charlie'];
   const EVERYONE = [...FIRST_THREE, 'Dana'];
   const cases = [
-    { name: 'the team upload is still waiting', landed: false, readable: true },
-    { name: 'the team upload arrived while the dialog was open', landed: true, readable: true },
-    { name: 'the team cannot be read again', landed: true, readable: false },
+    { name: 'her upload is still waiting', landed: false, read: 'answered' },
+    { name: 'her upload arrived while the dialog was open', landed: true, read: 'answered' },
+    { name: 'it arrived, but the team cannot be read', landed: true, read: 'refused' },
+    { name: 'it arrived, but the answer takes too long', landed: true, read: 'left open' },
   ];
-  for (const { name, landed, readable } of cases) {
+  for (const { name, landed, read } of cases) {
     test(`everyone on the team: ${name}`, async ({ page }) => {
       TEAM = uniqueTeamName('New Event Test Team');
       let teamId = '';
@@ -192,9 +194,10 @@ test.describe('the players a new event starts with', () => {
         expect(await teamUploadWaiting(page)).toBe(true);
         expect(await storedNames()).toEqual(FIRST_THREE);
       }
-      if (!readable) {
-        await page.route(new RegExp(`/api/teams/${teamId}$`), route => route.fulfill({ status: 503, body: '' }));
-      }
+      await page.route(new RegExp(`/api/teams/${teamId}$`), async route => {
+        if (read === 'answered') await route.continue();
+        if (read === 'refused') await route.fulfill({ status: 503, body: '' });
+      });
 
       const [created] = await Promise.all([
         page.waitForResponse(r => /\/api\/events$/.test(r.url()) && r.request().method() === 'POST'),
@@ -202,8 +205,7 @@ test.describe('the players a new event starts with', () => {
       ]);
       expect(created.ok()).toBeTruthy();
       const { event } = await created.json();
-      // Out of reach, the list's copy has to do: the event is made all the same.
-      expect(playerNames(event.roster.playerIds)).toEqual(readable ? EVERYONE : FIRST_THREE);
+      expect(playerNames(event.roster.playerIds)).toEqual(EVERYONE);
       await expect(page.locator('#createEventModal')).toHaveCount(0, { timeout: 10_000 });
       letDanaThrough();
     });

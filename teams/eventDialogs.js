@@ -429,23 +429,33 @@ async function freshEvent(event) {
     }
 }
 
+// How long a new event waits for the stored team before it goes by the copy
+// on this device.
+const TEAM_READ_LIMIT_MS = 5000;
+
 /**
  * The ids of everyone on the team, for an event that starts with all of them.
  * The team list hands its buttons the team from its last draw, too: a player
  * added just before it, whose upload had not arrived yet, is not in that copy,
- * and an event made from it went without them for good. While an upload of the
- * team is waiting, this device's copy is what the server is about to have;
- * otherwise the stored team is read again, which also has whoever another
- * coach added. The list's copy has to do when the server is out of reach.
+ * and an event made from it went without them until somebody ticked them.
+ * While an upload of the team is waiting, this device's copy is what the
+ * server is about to have. Otherwise the stored team is read again, which also
+ * has whoever another coach added; if it cannot be read, or not in time, this
+ * device's copy has to do.
  */
 async function freshPlayerIds(team) {
-    const onDevice = teams.find(t => t.id === team.id);
-    if (onDevice && hasPendingSync('team', team.id)) return onDevice.playerIds || [];
+    const onDevice = teams.find(t => t.id === team.id) || team;
+    if (hasPendingSync('team', team.id)) return onDevice.playerIds || [];
     try {
-        return (await loadTeamFromCloud(team.id)).playerIds || [];
+        const stored = await Promise.race([
+            loadTeamFromCloud(team.id),
+            new Promise((_, reject) => setTimeout(
+                () => reject(new Error('No answer in time')), TEAM_READ_LIMIT_MS)),
+        ]);
+        return stored.playerIds || [];
     } catch (error) {
-        console.warn('Could not refresh team; using the team list copy:', error);
-        return team.playerIds || [];
+        console.warn('Could not refresh team; using the copy on this device:', error);
+        return onDevice.playerIds || [];
     }
 }
 
