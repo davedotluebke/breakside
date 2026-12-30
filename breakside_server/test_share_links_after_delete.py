@@ -7,8 +7,8 @@ to a game lasts no longer than the game:
 - deleting a game deletes its share links, whoever deletes it: the share
   records, and their entries in the look-up file of the share links;
 - a link stays gone when a game is stored again under the same ID (a device
-  that still holds a deleted game stores it anew with its next sync): that
-  game has no link until a coach makes one;
+  that still holds a deleted game stores it anew with its next sync): a game
+  that is new to the server has no link until a coach makes one;
 - a link to the game's event is a link to the event, and stays. It shows the
   event's games that are stored, so the deleted game is no longer among them.
 
@@ -18,6 +18,7 @@ Run: pytest breakside_server/test_share_links_after_delete.py
 """
 import json
 import shutil
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -135,6 +136,16 @@ def sync_as(client, user, game_id, document):
     response = client.post(f"/api/games/{game_id}/sync", json=document)
     act_as(None)
     return response
+
+
+def beside(work):
+    """Start ``work`` in a thread of its own and give it time to finish. If
+    it has to wait for a lock that the caller holds, it is still at it when
+    this returns: join the thread once the caller has let go."""
+    thread = threading.Thread(target=work)
+    thread.start()
+    thread.join(timeout=0.5)
+    return thread
 
 
 @pytest.fixture
@@ -357,6 +368,86 @@ class TestAGameStoredAgain:
         assert share_index(stored_again["root"])["byGame"][GAME_A1] == [made["id"]]
 
 
+class TestANewGameStartsWithNoLink:
+    """A link is made for a stored game only. So what is filed under an ID
+    that no stored game has is left of a game that is gone, and goes when a
+    game is stored under the ID: the server may have been stopped after the
+    delete took the game's files and before it took the links."""
+
+    @pytest.fixture
+    def document(self, world):
+        return game_document(GAME_A1, TEAM_A, "Team A", "Team F", [ALICE, BOB], world["event"])
+
+    def test_links_that_outlived_their_game_go_when_it_is_stored_again(
+            self, client, world, links, document):
+        shutil.rmtree(world["root"] / "games" / GAME_A1)
+        assert {links["a1"]["id"], links["a1_off"]["id"]} <= set(share_records(world["root"]))
+
+        assert sync_as(client, COACH_A, GAME_A1, document).status_code == 200
+
+        assert answer(client, links["a1"]) == 404
+        assert answer(client, links["a1_off"]) == 404
+        assert sorted(share_records(world["root"])) == sorted(
+            links[name]["id"] for name in ("a2", "event", "b1"))
+        assert GAME_A1 not in share_index(world["root"])["byGame"]
+        assert [answer(client, links[name]) for name in ("a2", "event", "b1")] == [200, 200, 200]
+
+    def test_the_links_of_a_stored_game_outlast_its_syncs(self, client, world, links, document):
+        for _ in range(2):
+            assert sync_as(client, COACH_A, GAME_A1, document).status_code == 200
+
+        assert answer(client, links["a1"]) == 200
+        assert answer(client, links["a1_off"]) == 410
+
+    def test_a_game_whose_stored_copy_does_not_read_is_not_new(self, client, world, links, document):
+        """Its file is there, so it is a stored game, and a shared one."""
+        from storage import game_storage
+        (world["root"] / "games" / GAME_A1 / "current.json").write_text("{ torn")
+
+        game_storage.save_game_version(GAME_A1, document)
+
+        assert answer(client, links["a1"]) == 200
+
+    def test_a_save_that_is_refused_takes_nothing(self, world, links, document):
+        from storage import game_storage
+        shutil.rmtree(world["root"] / "games" / GAME_A1)
+        before = tree(world["root"] / "shares")
+
+        def refuse(incoming, existing):
+            raise PermissionError("not this writer's team")
+        with pytest.raises(PermissionError):
+            game_storage.save_game_version(GAME_A1, document, guard=refuse)
+
+        assert tree(world["root"] / "shares") == before
+
+    def test_a_game_is_stored_though_the_links_cannot_be_taken(
+            self, world, links, document, monkeypatch, caplog):
+        """...and the log says so without the game's ID, which is made of two
+        teams' names."""
+        from storage import game_storage, share_storage
+        shutil.rmtree(world["root"] / "games" / GAME_A1)
+
+        def refuse(game_id):
+            raise OSError("a folder of share links the server may not write")
+        monkeypatch.setattr(share_storage, "delete_game_shares", refuse)
+
+        game_storage.save_game_version(GAME_A1, document)
+
+        assert game_storage.get_game_current(GAME_A1)["opponent"] == "Team F"
+        assert "a folder of share links the server may not write" in caplog.text
+        assert GAME_A1 not in caplog.text
+
+    def test_a_new_game_with_nothing_under_its_id_costs_no_look_at_the_records(
+            self, world, links, monkeypatch):
+        from storage import game_storage, share_storage
+
+        def not_asked(*args):
+            raise AssertionError("every share record was read")
+        monkeypatch.setattr(share_storage, "_records_of_game", not_asked)
+
+        assert share_storage.delete_leftover_shares(GAME_A1_AND_MORE) == 0
+
+
 # =============================================================================
 # The link to the event the game was in
 # =============================================================================
@@ -506,8 +597,8 @@ class TestTakingAGamesLinks:
 
     def test_the_records_go_before_their_entries(self, client, world, links, monkeypatch):
         """It is a record that opens something. Stopped between the two, the
-        delete leaves entries that lead nowhere, also for a game stored again
-        under the ID."""
+        delete leaves entries that lead nowhere, until a game is stored under
+        the ID again."""
         from storage import game_storage, share_storage
 
         def refuse(index):
@@ -516,11 +607,13 @@ class TestTakingAGamesLinks:
             for_the_delete.setattr(share_storage._index, "save", refuse)
             with pytest.raises(OSError):
                 game_storage.delete_game(GAME_A1)
+        assert entries_naming(share_index(world["root"]), links["a1"]) == ["byHash", "byGame"]
+        assert not {links["a1"]["id"], links["a1_off"]["id"]} & set(share_records(world["root"]))
 
         game_storage.save_game_version(GAME_A1, game_document(
             GAME_A1, TEAM_A, "Team A", "Team F", [ALICE, BOB]))
 
-        assert entries_naming(share_index(world["root"]), links["a1"]) == ["byHash", "byGame"]
+        assert entries_naming(share_index(world["root"]), links["a1"]) == []
         assert answer(client, links["a1"]) == 404
         assert answer(client, links["a1_off"]) == 404
         assert share_storage.list_game_shares(GAME_A1) == []
@@ -600,6 +693,119 @@ class TestTakingAGamesLinks:
         index = json.loads((world["root"] / "index.json").read_text())
         assert GAME_A1 not in index["gameRoster"]
         assert GAME_A1 not in index["teamGames"].get(TEAM_A, [])
+
+
+# =============================================================================
+# While other work is going on
+# =============================================================================
+
+class TestBesideOtherWork:
+    """Team erases and account deletions run in threads, beside the requests.
+    Whatever changes or deletes a stored share record holds one lock from
+    reading it to writing it (``share_storage.records_lock``), so a record
+    that is deleted in between is not written back."""
+
+    @pytest.fixture(params=["turned off", "rid of a deleted account"])
+    def change(self, request, links, monkeypatch):
+        """A change to a link's record, as a function of the link and of the
+        work that is started between its reading and its writing. Returns the
+        thread that work runs in."""
+        import account_deletion
+        from storage import share_storage
+
+        def turn_off(link):
+            share_storage.revoke_share(link["id"], COACH_A["id"])
+
+        def take_the_account_out(link):
+            account_deletion._scrub_user_references(
+                COACH_A["id"], "deleted-user-00000000", dry_run=False)
+
+        module, make_it = {"turned off": (share_storage, turn_off),
+                           "rid of a deleted account": (account_deletion, take_the_account_out),
+                           }[request.param]
+
+        def run(link, work):
+            write, started = module.atomic_write_json, []
+
+            def write_beside_it(path, *args, **kwargs):
+                if Path(path).stem == link["id"] and not started:
+                    started.append(beside(work))
+                write(path, *args, **kwargs)
+            monkeypatch.setattr(module, "atomic_write_json", write_beside_it)
+            make_it(link)
+            assert started, "the record was not written at all"
+            started[0].join(10)
+        return run
+
+    def test_a_link_changed_while_its_game_is_deleted_stays_deleted(self, world, links, change):
+        from storage import share_storage
+
+        change(links["a1"], lambda: share_storage.delete_game_shares(GAME_A1))
+
+        assert not {links["a1"]["id"], links["a1_off"]["id"]} & set(share_records(world["root"]))
+
+    def test_a_link_changed_while_it_is_deleted_by_itself_stays_deleted(self, world, links, change):
+        """The link to an event, in a team erase."""
+        from storage import share_storage
+
+        change(links["event"], lambda: share_storage.delete_share(links["event"]["id"]))
+
+        assert links["event"]["id"] not in share_records(world["root"])
+        assert entries_naming(share_index(world["root"]), links["event"]) == []
+
+    def test_a_link_made_while_a_games_links_are_taken_is_not_lost(
+            self, client, world, links, monkeypatch):
+        from storage import share_storage
+        save, made, started = share_storage._index.save, [], []
+
+        def make_one():
+            made.append(share_storage.create_share_link(GAME_A2, TEAM_A, COACH_A["id"]))
+
+        def save_beside_a_new_link(index):
+            if not started:
+                started.append(None)  # The new link is saved through here too.
+                started[0] = beside(make_one)
+            save(index)
+        monkeypatch.setattr(share_storage._index, "save", save_beside_a_new_link)
+
+        share_storage.delete_game_shares(GAME_A1)
+        started[0].join(10)
+
+        assert answer(client, made[0]) == 200
+        assert GAME_A1 not in share_index(world["root"])["byGame"]
+
+    def test_the_links_are_taken_before_another_save_of_the_game(
+            self, world, links, monkeypatch):
+        """Under the save lock: a save that waits for the delete stores a new
+        game, and must not have the links it gets taken from it."""
+        from storage import game_storage, share_storage
+        take, lock_was_free = share_storage.delete_game_shares, []
+
+        def ask_for_the_save_lock():
+            free = game_storage._SAVE_LOCK.acquire(blocking=False)
+            if free:
+                game_storage._SAVE_LOCK.release()
+            lock_was_free.append(free)
+
+        def take_and_ask(game_id):
+            beside(ask_for_the_save_lock).join(10)
+            return take(game_id)
+        monkeypatch.setattr(share_storage, "delete_game_shares", take_and_ask)
+
+        assert game_storage.delete_game(GAME_A1) is True
+
+        assert lock_was_free == [False]
+
+    def test_a_record_that_goes_while_it_is_looked_up_is_not_found(self, world, links, monkeypatch):
+        from storage import share_storage
+
+        def open_too_late(path, *args, **kwargs):
+            Path(path).unlink()
+            return open(path, *args, **kwargs)
+        monkeypatch.setattr(share_storage, "open", open_too_late, raising=False)
+
+        assert share_storage.get_share(links["a1"]["id"]) is None
+        assert share_storage.get_share_by_hash(links["a2"]["hash"]) is None
 
 
 # =============================================================================
@@ -684,3 +890,77 @@ class TestWhenTheLookUpFileAndTheRecordsDisagree:
         assert odd.read_text() == "{ not a share record"
         assert json.loads(a_list.read_text()) == [GAME_A1]
         assert links["a1"]["id"] not in share_records(world["root"])
+
+    @pytest.mark.parametrize("spoil", [
+        lambda record: record.chmod(0),
+        lambda record: record.write_text("{ not a share record"),
+        lambda record: record.write_text(json.dumps([GAME_A1])),
+    ], ids=["may not be read", "is not JSON", "is no record"])
+    def test_a_record_that_cannot_be_read_goes_by_the_look_up_file(self, client, world, links, spoil):
+        """It cannot say which game it opens; the look-up file has it under
+        this one."""
+        from storage import game_storage
+        record = world["root"] / "shares" / f"{links['a1']['id']}.json"
+        spoil(record)
+
+        assert delete_as(client, COACH_A, GAME_A1).status_code == 200
+
+        assert not record.exists()
+        assert entries_naming(share_index(world["root"]), links["a1"]) == []
+        game_storage.save_game_version(GAME_A1, game_document(
+            GAME_A1, TEAM_A, "Team A", "Team F", [ALICE, BOB]))
+        assert answer(client, links["a1"]) == 404
+
+    def test_an_event_link_that_names_a_game_as_well_is_the_events(self, client, world, links):
+        from storage import game_storage
+        record = world["root"] / "shares" / f"{links['event']['id']}.json"
+        record.write_text(json.dumps(dict(json.loads(record.read_text()), gameId=GAME_A1)))
+
+        assert game_storage.delete_game(GAME_A1) is True
+
+        assert answer(client, links["event"]) == 200
+
+    def test_an_entry_under_the_hash_alone_goes_too(self, client, world, links):
+        from storage import game_storage
+        index = share_index(world["root"])
+        del index["byGame"][GAME_A1]
+        write_share_index(world["root"], index)
+
+        assert game_storage.delete_game(GAME_A1) is True
+
+        assert entries_naming(share_index(world["root"]), links["a1"]) == []
+        assert entries_naming(share_index(world["root"]), links["a1_off"]) == []
+
+    @pytest.mark.parametrize("content", [
+        b"[]", b"null", b"7", b"{ torn", b"\xff\xfe\x00", b"{}",
+        b'{"byHash": null, "byGame": null, "byEvent": null}',
+        b'{"byHash": [], "byGame": [], "byEvent": []}',
+    ])
+    def test_a_look_up_file_that_holds_no_index_does_not_stop_a_delete(
+            self, client, world, links, content):
+        """The records say which links are the game's. The file is left as it
+        is, for whoever puts it right (``rebuild_share_index``)."""
+        from storage import event_storage, share_storage
+        look_up_file = world["root"] / "shares" / "_index.json"
+        look_up_file.write_bytes(content)
+
+        assert delete_as(client, COACH_A, GAME_A1).status_code == 200
+
+        assert look_up_file.read_bytes() == content
+        assert event_storage.get_event(world["event"])["gameIds"] == [GAME_A2]
+        share_storage.rebuild_share_index()
+        assert answer(client, links["a1"]) == 404
+        assert answer(client, links["a2"]) == 200
+
+    def test_an_odd_entry_under_the_game_goes_and_the_others_stay(self, client, world, links):
+        from storage import game_storage
+        index = share_index(world["root"])
+        index["byGame"][GAME_A1] = 7  # Not a list
+        write_share_index(world["root"], index)
+
+        assert game_storage.delete_game(GAME_A1) is True
+
+        assert comparable(share_index(world["root"])) == {
+            "byHash": {links[name]["hash"]: links[name]["id"] for name in ("a2", "event", "b1")},
+            "byGame": {GAME_A2: [links["a2"]["id"]], GAME_B1: [links["b1"]["id"]]},
+            "byEvent": {world["event"]: [links["event"]["id"]]}}

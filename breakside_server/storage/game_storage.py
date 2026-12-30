@@ -222,6 +222,8 @@ def save_game_version(game_id: str, game_data: dict,
 
     Creates a timestamped version file and updates current.json.
     Optionally commits to git if git versioning is enabled.
+    A game stored under an ID that no stored game has starts with no share
+    link (_take_leftover_links).
 
     Incoming state is merged against the existing current.json so that
     concurrent coaches don't clobber each other:
@@ -291,7 +293,8 @@ def save_game_version(game_id: str, game_data: dict,
 
     with _SAVE_LOCK:
         existing = None
-        if current_file.exists():
+        new_game = not current_file.exists()
+        if not new_game:
             try:
                 with open(current_file, 'r') as f:
                     existing = json.load(f)
@@ -350,6 +353,8 @@ def save_game_version(game_id: str, game_data: dict,
             # merge_pending_lines=False restore (snapshot written verbatim).
             final_data = game_data
 
+        if new_game:
+            _take_leftover_links(game_id)
         path = _write_game_version(game_dir, versions_dir, current_file,
                                    game_id, final_data)
 
@@ -361,6 +366,20 @@ def save_game_version(game_id: str, game_data: dict,
             if decision.get("record"):
                 outcome["conflict"] = decision["record"]
     return path
+
+
+def _take_leftover_links(game_id: str) -> None:
+    """A new game starts with no share link: before the first write under an
+    ID, take the links it still has from a game that is gone
+    (``share_storage.delete_leftover_shares``). Called under _SAVE_LOCK, as
+    ``delete_game`` takes a game's links. Storing the game comes first: what
+    goes wrong here is logged, and the game is stored all the same."""
+    try:
+        share_storage.delete_leftover_shares(game_id)
+    except Exception:
+        # Without the ID, which is made of the two teams' names.
+        logger.warning("Could not delete the share links filed under the ID of a new game",
+                       exc_info=True)
 
 
 def _prune_conflict_backups(conflicts_dir: Path,
