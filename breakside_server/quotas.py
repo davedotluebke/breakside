@@ -14,8 +14,11 @@ There are two kinds of limit, and they are answered differently on purpose
   the others on their team need.
 
 Every number is one setting in config.py, far above what the app does in
-ordinary use: the app's offline queue treats a refusal as a failed write, so
-no limit may be one a coach can meet by coaching.
+ordinary use, and has to stay there. The app's offline queue sets a change
+aside for good when a count keeps refusing it, and after a 429 it waits, with
+everything behind that change, until the window is over. (Copies of the app
+from before 2.34.2 give up on that change as well.) So no limit may be one a
+coach can meet by coaching.
 
 Allowances are counted in memory. There is one server process, and a
 restart starts every count again; the limits are a brake on runaway use, not

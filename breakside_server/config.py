@@ -200,9 +200,10 @@ IMAGE_FETCH_CONCURRENCY = _int_setting("BREAKSIDE_IMAGE_FETCH_CONCURRENCY", 2, m
 # may make or use has the table and says what each number was sized from.
 # Every number is one setting, and 0 switches that one limit off. They are
 # sized so that coaching never meets one: the app's offline queue gives up on
-# a write that keeps being refused, so a limit on a route the queue writes to
-# (a game, a team, a player) has to be far above anything a coach, or one
-# account that serves a whole league, does. Nothing is counted on a server
+# a write that a count keeps refusing, and holds everything back after one
+# that an allowance refuses. So a limit on a route the queue writes to
+# (a game, a team, a player, an event) has to be far above anything a coach, or
+# one account that serves a whole league, does. Nothing is counted on a server
 # that runs with authentication off: every request there is the same stand-in
 # user.
 #
