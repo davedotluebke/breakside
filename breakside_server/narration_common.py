@@ -40,8 +40,20 @@ logger = logging.getLogger(__name__)
 # Dual-import pattern, mirroring narration.py / the rest of the backend.
 try:
     from narration import _last_json_object  # type: ignore
+    import narration_limits as limits  # type: ignore
+    from narration_limits import GenderGroup, JerseyNumber, PlayerName  # type: ignore
 except ImportError:
     from breakside_server.narration import _last_json_object  # type: ignore
+    from breakside_server import narration_limits as limits  # type: ignore
+    from breakside_server.narration_limits import (  # type: ignore
+        GenderGroup, JerseyNumber, PlayerName,
+    )
+
+
+# What a request to the model provider goes out on; None is httpx's own
+# transport. The test suite puts one here that refuses every request, and a
+# test of what is sent puts a fake provider (conftest.py).
+_transport: Optional[httpx.AsyncBaseTransport] = None
 
 
 def _anthropic_key() -> Optional[str]:
@@ -58,7 +70,7 @@ def _lineup_model() -> str:
     return (
         os.getenv("NARRATION_LINEUP_MODEL")
         or os.getenv("NARRATION_SLOW_MODEL")
-        or "claude-sonnet-4-5-20250929"
+        or "claude-haiku-4-5"
     )
 
 
@@ -68,12 +80,14 @@ MAX_FILL_COUNT = 30
 
 
 class RosterPlayer(BaseModel):
-    name: str
-    nickname: Optional[str] = None
-    number: Optional[str] = None
+    # Each of these is pasted into the prompt's roster section, so each has a
+    # type that carries a bound (narration_limits.py).
+    name: PlayerName
+    nickname: Optional[PlayerName] = None
+    number: Optional[JerseyNumber] = None
     # "FMP" | "MMP"; anything else (or absent — clients before 2.27 did not
     # send it) is unknown and belongs to neither gender group.
-    gender: Optional[str] = None
+    gender: Optional[GenderGroup] = None
 
 
 def _gender_of(p) -> Optional[str]:
@@ -398,7 +412,9 @@ def _closest_roster_name(heard: str, roster) -> Optional[str]:
     """
     norm = _normalize_name(heard)
     forms = {norm} | {t for t in norm.split() if len(t) >= 3}
-    forms = {f for f in forms if len(f) >= 3}
+    # Nothing longer than a roster name can be is anybody's name, and the
+    # length keeps one comparison small.
+    forms = {f for f in forms if 3 <= len(f) <= limits.MAX_NAME_CHARS}
     if not forms:
         return None
     scored = []
@@ -409,7 +425,14 @@ def _closest_roster_name(heard: str, roster) -> Optional[str]:
             if n:
                 cands.add(n)
                 cands.update(n.split())
-        best = max((_name_similarity(f, c) for f in forms for c in cands), default=0.0)
+        # Measured per request and stopped past either of the request's
+        # bounds (narration_limits.py): how much of this a reply asks for is
+        # the model's doing, not the coach's.
+        limits.count_name_search(forms, cands)
+        best = 0.0
+        for f in forms:
+            limits.check_name_search_time()
+            best = max(best, max((_name_similarity(f, c) for c in cands), default=0.0))
         scored.append((best, p.name))
     scored.sort(key=lambda t: t[0], reverse=True)
     if not scored:
@@ -455,13 +478,19 @@ def _worksheet_phrase(heard: str, phrases, transcript: str) -> Optional[Dict[str
     word = _light_normalize(heard)
     if not word:
         return None
+    # The transcript in the form a quote is looked for in
+    # (_evidence_in_transcript), worked out once for all the phrases and
+    # only when a phrase holds the word: a reply can list many phrases.
+    spoken: Optional[str] = None
     for ph in phrases or []:
         if not isinstance(ph, dict):
             continue
         words = _light_normalize(ph.get("words", ""))
         if not words or f" {word} " not in f" {words} ":
             continue
-        if not _evidence_in_transcript(ph.get("words", ""), transcript):
+        if spoken is None:
+            spoken = _light_normalize(transcript)
+        if words not in spoken:
             continue
         return ph
     return None
@@ -559,7 +588,7 @@ async def _call_claude_json(api_key: str, prompt: str, anchor_key: str) -> Dict[
     an error payload.
     """
     model = _lineup_model()
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, transport=_transport) as client:
         resp = await client.post(
             "https://api.anthropic.com/v1/messages",
             headers={
@@ -623,6 +652,13 @@ def _shape_phrases(raw, extra_key: str) -> List[Dict[str, str]]:
         if isinstance(entry, dict) and entry.get("words"):
             phrases.append({"words": str(entry["words"]), extra_key: str(entry.get(extra_key) or "")})
     return phrases
+
+
+def _shape_unmatched(raw) -> List[str]:
+    """"unmatched" as a list of spoken references; anything but a list (a
+    model with nothing to report may write null) holds none."""
+    return [str(entry) for entry in (raw if isinstance(raw, list) else [])
+            if isinstance(entry, (str, int)) and not isinstance(entry, bool)]
 
 
 def _verified_group(entry: Dict[str, Any], transcript: str):

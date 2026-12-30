@@ -10,7 +10,7 @@ Two endpoints support the two-pass hybrid narration pipeline:
 
   POST /api/narration/finalize
     Accepts the accumulated transcript + provisional events from the client
-    and asks a higher-quality model (Claude Sonnet) to review and issue
+    and asks a Claude model (NARRATION_SLOW_MODEL) to review and issue
     corrections as a list of operations (CONFIRM / AMEND / RETRACT / ADD).
 
 Authorization differs between the two, because only one of them names a game:
@@ -22,17 +22,23 @@ Authorization differs between the two, because only one of them names a game:
     team at all (``require_any_recorder``). Both are strictly narrower than "any
     authenticated user": Supabase self-signup is open, so that was anyone.
 
-Request bodies are also bounded — see the ``Field(max_length=...)`` caps on
-the transcript and list inputs, and the ``Literal`` model allowlists — since
-every one of these fields is forwarded to a metered third-party API on the
-operator's own key.
+Both are also counted (narration_limits.py): /finalize against the budget
+for model calls it shares with /lineup and /squads, /token against the
+budget for speech tokens. A token is good for opening a session for half a
+minute (``speech_token_lifetime``), which is all the app needs it for.
+
+Request bodies are also bounded, since every one of these fields is
+forwarded to a metered third-party API on the operator's own key: each field
+of /finalize has a type from narration_limits.py that carries its bound, the
+prompt they add up to has one too (``check_prompt``), and /token takes only
+the closed sets its ``Literal`` fields name.
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import httpx
 from fastapi import APIRouter, Body, Depends, HTTPException
@@ -54,8 +60,33 @@ except ImportError:
         require_body_game_recorder,
     )
 
+try:
+    import narration_limits as limits  # type: ignore
+    from narration_limits import (  # type: ignore
+        Count, EventRef, EventSummary, JerseyNumber, PlayerName, Transcript,
+    )
+except ImportError:
+    from breakside_server import narration_limits as limits  # type: ignore
+    from breakside_server.narration_limits import (  # type: ignore
+        Count, EventRef, EventSummary, JerseyNumber, PlayerName, Transcript,
+    )
+
 
 router = APIRouter(prefix="/api/narration", tags=["narration"])
+
+# What a request to a provider goes out on; None is httpx's own transport.
+# The test suite puts one here that refuses every request, and a test of
+# what is sent puts a fake provider (conftest.py, test_narration_token.py).
+_transport: Optional[httpx.AsyncBaseTransport] = None
+
+OPENAI_CLIENT_SECRETS_URL = "https://api.openai.com/v1/realtime/client_secrets"
+
+# What a caller is told when a provider fails: fixed text. What the provider
+# answered (its status, its body) and what went wrong on the way to it (the
+# exception) are written to the server's log and are never part of a
+# response.
+SPEECH_FAILED = "The speech service did not answer as expected. Try again in a moment."
+MODEL_FAILED = "The narration model did not answer as expected."
 
 
 # =============================================================================
@@ -146,8 +177,25 @@ async def create_ephemeral_token(
     gpt-realtime session) is kept reachable via
     NARRATION_USE_LEGACY_SESSIONS=1 in case we need to roll back — that env
     flag is the only way to reach it; the request body cannot select it.
+
+    The token can open a session for ``NARRATION_SPEECH_TOKEN_SECONDS`` and
+    no longer, unless that is 0 or the provider will not have it
+    (``_request_client_secret``). Minting is counted per user and for all
+    users (narration_limits.py): past a limit the answer is a 429 with a
+    fixed sentence and a Retry-After, and nothing is asked of the provider.
+
+    When the provider does not hand out a token, whatever the reason, the
+    answer is a 502 with ``SPEECH_FAILED``; the reason is in the log.
     """
     api_key = _openai_key()
+
+    # A recording ends in a model call. When the caller could not make one
+    # now (their own budget, or the day's ceiling for all users), say so
+    # before the microphone opens and not after they have spoken.
+    limits.require_room(limits.model_calls, user)
+    # Last, when nothing else can stop the request: count the token, or
+    # refuse it unminted (429).
+    limits.spend(limits.speech_tokens, user)
 
     use_legacy = os.getenv("NARRATION_USE_LEGACY_SESSIONS", "").strip() in ("1", "true", "yes")
     if use_legacy:
@@ -164,50 +212,16 @@ async def _mint_transcription_session_token(api_key: str, req: TokenRequest) -> 
     refine the session via session.update (e.g. semantic_vad eagerness or
     noise-reduction profile) once connected.
     """
-    payload: Dict[str, Any] = {
-        "session": {
-            "type": "transcription",
-            "audio": {
-                "input": {
-                    "transcription": {"model": req.transcription_model},
-                }
-            },
-        }
+    session: Dict[str, Any] = {
+        "type": "transcription",
+        "audio": {
+            "input": {
+                "transcription": {"model": req.transcription_model},
+            }
+        },
     }
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        try:
-            resp = await client.post(
-                "https://api.openai.com/v1/realtime/client_secrets",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-            )
-        except httpx.HTTPError as e:
-            logger.exception("Transcription token mint failed (network error)")
-            raise HTTPException(status_code=502, detail=f"Upstream OpenAI error: {e}") from e
-
-    if resp.status_code != 200:
-        logger.warning(
-            "OpenAI client_secrets returned %s: %s", resp.status_code, resp.text[:500]
-        )
-        raise HTTPException(status_code=resp.status_code, detail=f"OpenAI: {resp.text}")
-
-    data = resp.json()
-    # Response shape (current GA): { "value": "ek_...", "expires_at": ... , "session": {...} }
-    # Older shape may nest under "client_secret"; tolerate both.
-    token = data.get("value")
-    expires_at = data.get("expires_at")
-    if not token:
-        nested = data.get("client_secret") or {}
-        token = nested.get("value")
-        expires_at = nested.get("expires_at") or expires_at
-    if not token:
-        logger.error("OpenAI client_secrets response missing token value: %s", data)
-        raise HTTPException(status_code=502, detail="OpenAI returned no token")
-
+    token, expires_at = await _request_client_secret(api_key, session)
     return {
         "token": token,
         "expires_at": expires_at,
@@ -227,46 +241,14 @@ async def _mint_legacy_session_token(api_key: str, req: TokenRequest) -> Dict[st
     `modalities`) was disabled by OpenAI; GA renames `modalities` ->
     `output_modalities` and nests everything under `session`.
     """
-    payload: Dict[str, Any] = {
-        "session": {
-            "type": "realtime",
-            "model": req.model,
-            # We only need transcription + function calling back, not audio out.
-            "output_modalities": ["text"],
-        }
+    session: Dict[str, Any] = {
+        "type": "realtime",
+        "model": req.model,
+        # We only need transcription + function calling back, not audio out.
+        "output_modalities": ["text"],
     }
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        try:
-            resp = await client.post(
-                "https://api.openai.com/v1/realtime/client_secrets",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-            )
-        except httpx.HTTPError as e:
-            logger.exception("Ephemeral token creation failed (network error)")
-            raise HTTPException(status_code=502, detail=f"Upstream OpenAI error: {e}") from e
-
-    if resp.status_code != 200:
-        logger.warning("OpenAI token create returned %s: %s", resp.status_code, resp.text[:500])
-        raise HTTPException(status_code=resp.status_code, detail=f"OpenAI: {resp.text}")
-
-    data = resp.json()
-    # GA shape: { "value": "ek_...", "expires_at": ..., "session": {...} }.
-    # Tolerate the older { "client_secret": { value, expires_at } } shape too.
-    token = data.get("value")
-    expires_at = data.get("expires_at")
-    if not token:
-        secret = data.get("client_secret") or {}
-        token = secret.get("value")
-        expires_at = secret.get("expires_at") or expires_at
-    if not token:
-        logger.error("OpenAI token response missing token value: %s", data)
-        raise HTTPException(status_code=502, detail="OpenAI returned no token")
-
+    token, expires_at = await _request_client_secret(api_key, session)
     return {
         "token": token,
         "expires_at": expires_at,
@@ -275,41 +257,158 @@ async def _mint_legacy_session_token(api_key: str, req: TokenRequest) -> Dict[st
     }
 
 
+async def _request_client_secret(api_key: str, session: Dict[str, Any]) -> Tuple[str, Optional[int]]:
+    """Ask the speech provider for a client secret that opens ``session``:
+    the secret, and when it runs out (seconds since the epoch, or None when
+    the answer does not say).
+
+    The request says how long the secret can open a session
+    (``limits.speech_token_lifetime``). A provider that will not have that
+    must not stop narration: when it answers such a request with a 400, the
+    same request is sent once more without it. If that is taken, the log says
+    so once and later requests leave it out, until a restart. If it is not,
+    the lifetime was not what was wrong, and nothing is remembered.
+
+    Raises:
+        HTTPException 502: no secret, whatever the reason (``_read_client_secret``)
+    """
+    lifetime = limits.speech_token_lifetime()
+    if lifetime is None:
+        return _read_client_secret(await _post_client_secret(api_key, {"session": session}))
+
+    # Beside "session", not inside it.
+    resp = await _post_client_secret(api_key, {"expires_after": lifetime, "session": session})
+    if resp.status_code != 400:
+        return _read_client_secret(resp)
+
+    refusal = resp.text[:500]
+    try:
+        secret = _read_client_secret(await _post_client_secret(api_key, {"session": session}))
+    except HTTPException:
+        logger.warning("Speech token: that was the second try, without expires_after. "
+                       "The first, with it, was answered 400: %s", refusal)
+        raise
+    if limits.lifetime_was_refused():
+        logger.warning(
+            "Speech token: the provider refused expires_after (NARRATION_SPEECH_TOKEN_SECONDS "
+            "is %d) and minted a token without it. Until the next restart no token has a "
+            "lifetime of ours; set NARRATION_SPEECH_TOKEN_SECONDS=0 to stop sending one. "
+            "The provider answered 400: %s", lifetime["seconds"], refusal)
+    return secret
+
+
+async def _post_client_secret(api_key: str, payload: Dict[str, Any]) -> httpx.Response:
+    """One request to the speech provider for a client secret.
+
+    Raises:
+        HTTPException 502: the provider could not be reached
+    """
+    try:
+        async with httpx.AsyncClient(timeout=15.0, transport=_transport) as client:
+            return await client.post(
+                OPENAI_CLIENT_SECRETS_URL,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+            )
+    except httpx.HTTPError as e:
+        logger.exception("Speech token: the provider could not be reached")
+        raise HTTPException(status_code=502, detail=SPEECH_FAILED) from e
+
+
+def _read_client_secret(resp: httpx.Response) -> Tuple[str, Optional[int]]:
+    """The secret in the provider's answer, and when it runs out.
+
+    Nothing of the provider's answer reaches the caller but those two. When
+    there is no secret to return (the provider answered with anything but
+    200, or with a 200 that holds no secret) the caller gets a 502 with
+    ``SPEECH_FAILED``, and the log gets the reason. The provider's own status
+    is not passed on: the app reads a 401 as its own sign-in having run out,
+    and a 429 as a limit of ours.
+
+    The body of a 200 answer is never logged, in whole or in part: it is
+    where the secret is.
+
+    Raises:
+        HTTPException 502: no secret, whatever the reason
+    """
+    if resp.status_code != 200:
+        # An error body holds no secret, and it is what the operator needs
+        # to see (a retired model, a refused key, a spending limit).
+        logger.warning("Speech token: the provider answered %s: %s",
+                       resp.status_code, resp.text[:500])
+        raise HTTPException(status_code=502, detail=SPEECH_FAILED)
+
+    try:
+        data = resp.json()
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        logger.error("Speech token: the provider's answer is not a JSON object")
+        raise HTTPException(status_code=502, detail=SPEECH_FAILED)
+
+    # { "value": "ek_...", "expires_at": ..., "session": {...} }; an older
+    # shape nests the first two under "client_secret", and both are read.
+    token = data.get("value")
+    expires_at = data.get("expires_at")
+    if not token:
+        nested = data.get("client_secret")
+        if isinstance(nested, dict):
+            token = nested.get("value")
+            expires_at = nested.get("expires_at") or expires_at
+    if not isinstance(token, str) or not token:
+        # The names of the fields say what shape came back; their values
+        # stay out of the log.
+        logger.error("Speech token: no secret in the provider's answer (its fields: %s)",
+                     ", ".join(sorted(str(key)[:40] for key in data)[:20]))
+        raise HTTPException(status_code=502, detail=SPEECH_FAILED)
+    if isinstance(expires_at, bool) or not isinstance(expires_at, int):
+        expires_at = None
+    return token, expires_at
+
+
 # =============================================================================
 # POST /api/narration/finalize
 # =============================================================================
 
+# Every field below that reaches the prompt has a type from
+# narration_limits.py, which carries its bound (the numbers are settings in
+# config.py). Bounds, not truncation: a client that overruns one has a bug we
+# want to see rather than silently trim.
+
 class ProvisionalEventRef(BaseModel):
-    id: str
-    type: str
-    summary: str = ""
+    id: EventRef
+    type: EventRef
+    summary: EventSummary = ""
 
 
 class RosterPlayer(BaseModel):
-    name: str
-    nickname: Optional[str] = None
-    number: Optional[str] = None
+    name: PlayerName
+    nickname: Optional[PlayerName] = None
+    number: Optional[JerseyNumber] = None
 
 
 class GameContext(BaseModel):
     offense: bool = True
-    our_score: int = 0
-    their_score: int = 0
-    point: int = 0
+    our_score: Count = 0
+    their_score: Count = 0
+    point: Count = 0
 
 
 class FinalizeRequest(BaseModel):
+    # Names the game the caller must be allowed to record. The authorization
+    # dependency checks its shape; it is never pasted into the prompt.
     game_id: str
-    # Bounds, not truncation: every one of these is pasted verbatim into a
-    # prompt billed to the operator's Anthropic key, and a client that
-    # overruns a cap has a bug we want to see rather than silently trim.
-    # One possession's narration is a few hundred characters; 8000 is
-    # already ~20x a realistic worst case.
-    transcript: str = Field(max_length=8000)
+    # One possession's narration is a few hundred characters; the default
+    # bound is already ~20x a realistic worst case.
+    transcript: Transcript
     # On-field players for one point — seven a side, plus slack.
-    roster: List[RosterPlayer] = Field(max_length=40)
+    roster: List[RosterPlayer] = Field(max_length=limits.MAX_ROSTER_PLAYERS)
     # Fast-pass events for one possession; a busy point is a handful.
-    provisional_events: List[ProvisionalEventRef] = Field(max_length=100)
+    provisional_events: List[ProvisionalEventRef] = Field(
+        max_length=limits.MAX_PROVISIONAL_EVENTS)
     game_context: GameContext
 
 
@@ -336,9 +435,16 @@ async def finalize_narration(
     """
     Run the slow-pass review over the full transcript.
 
-    Uses Claude Sonnet (Anthropic API) if an ANTHROPIC_API_KEY is set;
+    Uses Claude (Anthropic API) if an ANTHROPIC_API_KEY is set;
     otherwise returns a no-op response that confirms all provisionals (the
     fast-pass events stand on their own).
+
+    A prompt over the size bound is a 413, and a request past the caller's
+    budget or the day's ceiling for all users is a 429 with a fixed sentence
+    and a Retry-After (narration_limits.py). Neither sends anything.
+
+    A model call that fails is a 200 that confirms every provisional event
+    and carries ``error``: always ``MODEL_FAILED``, whatever went wrong.
     """
     anthropic_key = _anthropic_key()
     if not anthropic_key:
@@ -350,16 +456,23 @@ async def finalize_narration(
         }
 
     prompt = _build_finalize_prompt(req)
+    # The fields are bounded one by one; this bounds what they add up to.
+    limits.check_prompt(prompt)
+    # Last, when nothing else can stop the request: count it against the
+    # caller's budget and the day's ceiling, or refuse it unsent (429).
+    limits.spend(limits.model_calls, user)
     try:
         operations = await _call_claude_finalize(anthropic_key, prompt)
-    except Exception as e:
+    except Exception:
+        # What failed, and what the provider said, is for the log. The
+        # caller gets the fixed sentence.
         logger.exception("Slow pass LLM call failed")
         # Fallback: confirm all provisionals rather than losing data.
         return {
             "operations": [
                 {"op": "CONFIRM", "provisional_id": p.id} for p in req.provisional_events
             ],
-            "error": str(e),
+            "error": MODEL_FAILED,
         }
 
     return {"operations": operations}
@@ -565,12 +678,12 @@ No prose, no markdown fences — just the JSON.
 
 async def _call_claude_finalize(api_key: str, prompt: str) -> List[Dict[str, Any]]:
     """
-    Call Claude Sonnet via the Anthropic REST API. Returns a list of
+    Call Claude via the Anthropic REST API. Returns a list of
     operations. Raises on failure — caller decides the fallback.
     """
-    model = os.getenv("NARRATION_SLOW_MODEL", "claude-sonnet-4-5-20250929")
+    model = os.getenv("NARRATION_SLOW_MODEL", "claude-haiku-4-5")
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, transport=_transport) as client:
         resp = await client.post(
             "https://api.anthropic.com/v1/messages",
             headers={

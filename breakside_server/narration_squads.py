@@ -59,9 +59,15 @@ except ImportError:
     )
 
 try:
-    from narration import parse_body  # type: ignore
+    from narration import MODEL_FAILED, parse_body  # type: ignore
+    import narration_limits as limits  # type: ignore
+    from narration_limits import SquadKey, SquadName, SquadNames, Transcript  # type: ignore
 except ImportError:
-    from breakside_server.narration import parse_body  # type: ignore
+    from breakside_server.narration import MODEL_FAILED, parse_body  # type: ignore
+    from breakside_server import narration_limits as limits  # type: ignore
+    from breakside_server.narration_limits import (  # type: ignore
+        SquadKey, SquadName, SquadNames, Transcript,
+    )
 
 try:
     import narration_common as common  # type: ignore
@@ -70,7 +76,7 @@ try:
         _REMOVAL_RE, _REST_LEXICON_RE,
         _anthropic_key, _auto_evidence_ok, _clear_evidence_ok, _evidence_in_transcript, _gender_of,
         _group_in_quote, _has_removal_words, _is_auto_word, _light_normalize, _normalize_name, _quote_names_player, _resolve_roster_name,
-        _rest_evidence_ok, _shape_groups, _shape_out_entries, _shape_phrases,
+        _rest_evidence_ok, _shape_groups, _shape_out_entries, _shape_phrases, _shape_unmatched,
         _verified_group, _worksheet_phrase,
         prompt_roster, prompt_transcript, prompt_worksheet, rule_closed_roster, rule_gender_words,
     )
@@ -81,7 +87,7 @@ except ImportError:
         _REMOVAL_RE, _REST_LEXICON_RE,
         _anthropic_key, _auto_evidence_ok, _clear_evidence_ok, _evidence_in_transcript, _gender_of,
         _group_in_quote, _has_removal_words, _is_auto_word, _light_normalize, _normalize_name, _quote_names_player, _resolve_roster_name,
-        _rest_evidence_ok, _shape_groups, _shape_out_entries, _shape_phrases,
+        _rest_evidence_ok, _shape_groups, _shape_out_entries, _shape_phrases, _shape_unmatched,
         _verified_group, _worksheet_phrase,
         prompt_roster, prompt_transcript, prompt_worksheet, rule_closed_roster, rule_gender_words,
     )
@@ -107,14 +113,19 @@ class SquadsRequest(BaseModel):
     # Authorization is against the TEAM (require_body_team_recorder): a new
     # scrimmage has no game yet when its squads are being called.
     teamId: str
-    transcript: str = Field(max_length=8000)
+    # Every field below is pasted into the prompt and has a type that carries
+    # its bound (narration_limits.py).
+    transcript: Transcript
     # The whole team roster (everyone the picker lists), not one squad's.
-    roster: List[SquadsRosterPlayer] = Field(max_length=60)
-    # {"X": "Dark", "Y": "Light"} — what the coach calls the two squads.
-    squad_names: Dict[str, str]
+    roster: List[SquadsRosterPlayer] = Field(max_length=limits.MAX_SQUAD_ROSTER_PLAYERS)
+    # {"X": "Dark", "Y": "Light"} — what the coach calls the two squads. The
+    # prompt repeats each name some twenty times, so the bound is a short one.
+    # No key but the two squads'; a missing name is answered below, in words.
+    squad_names: Dict[SquadKey, SquadName]
     # Who is on each squad now, by roster name — the picker's current state,
     # which the voiced placements are applied to (an unnamed player stays put).
-    current_squads: Dict[str, List[str]] = {}
+    # Names from the roster, so each squad is no longer than it.
+    current_squads: Dict[SquadKey, SquadNames] = {}
 
 
 class SquadPlacement(BaseModel):
@@ -175,8 +186,10 @@ async def extract_squads(
     Place players on a scrimmage's squads from the coach's spoken narration.
 
     Same error contract as /lineup: 503 without a key, 200 with ``error``
-    set (and the current squads echoed back unchanged) when the model call
-    fails — the client applies nothing that carries an error.
+    set to the fixed ``MODEL_FAILED`` (and the current squads echoed back
+    unchanged) when the model call fails — the client applies nothing that
+    carries an error. And the same refusals: 413 for a prompt over the size
+    bound, 429 past a budget.
     """
     anthropic_key = _anthropic_key()
     if not anthropic_key:
@@ -194,13 +207,27 @@ async def extract_squads(
         return SquadsResponse(squads=unchanged, error="Both squad names are required")
 
     prompt = _build_squads_prompt(req)
+    # The fields are bounded one by one; this bounds what they add up to.
+    limits.check_prompt(prompt)
+    # Last, when nothing else can stop the request: count it against the
+    # caller's budget and the day's ceiling, or refuse it unsent (429).
+    limits.spend(limits.model_calls, user)
     try:
         result = await _call_claude_squads(anthropic_key, prompt)
-    except Exception as e:  # noqa: BLE001 — degrade to an error payload, never a 500
+    except Exception:  # noqa: BLE001 — degrade to an error payload, never a 500
         logger.exception("Squad extraction LLM call failed")
-        return SquadsResponse(squads=unchanged, error=str(e))
+        return SquadsResponse(squads=unchanged, error=MODEL_FAILED)
 
-    d = _derive_squads(result, req)
+    try:
+        # In a worker thread, and in turn: how long this takes follows the
+        # model's reply, and the event loop serves other requests meanwhile.
+        d = await limits.work_out(_derive_squads, result, req)
+    except limits.NameSearchTooLarge as bound:
+        # A reply that names far more people than a coach says in one
+        # recording: not worked out, and answered as a failed model call.
+        logger.warning("Squads: the reply asks for more name searching than one request may do (%s)",
+                       bound)
+        return SquadsResponse(squads=unchanged, error=MODEL_FAILED)
     # Counts only — no names, no transcript: enough to tell, from the log,
     # whether a "that didn't work" was the recognizer, the model or a guard.
     logger.info(
@@ -306,6 +333,7 @@ class SquadDerivation:
         self.dropped: List[str] = []       # what a guard refused, for the log
 
 
+@limits.within_name_search
 def _derive_squads(result: Dict[str, Any], req: SquadsRequest) -> SquadDerivation:
     """The complete post-model derivation for /squads, in one place (the
     same reason as _derive_players): shape the reply defensively, resolve
@@ -650,4 +678,5 @@ def _parse_squads_reply(parsed: Dict[str, Any]) -> Dict[str, Any]:
     parsed["out"] = _shape_out_entries(parsed.get("out"))
     parsed["groups"] = _shape_groups(parsed.get("groups"), "squad")
     parsed["phrases"] = _shape_phrases(parsed.get("phrases"), "squad")
+    parsed["unmatched"] = _shape_unmatched(parsed.get("unmatched"))
     return parsed
