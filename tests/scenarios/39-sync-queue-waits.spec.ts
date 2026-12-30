@@ -1,0 +1,383 @@
+/**
+ * The sync queue and a server that asks it to wait
+ *
+ * A queued change that the server answers with 429, 502, 503 or 504 has not
+ * failed: the server, or the proxy in front of it, asks the client to wait.
+ * The change keeps its place in the queue and its tries, the queue holds off
+ * for as long as the answer asks (its Retry-After header, or five seconds
+ * doubling to sixty), and nothing that asks for a pass in the meantime sends
+ * anything. Every other answer still counts toward the five tries a change
+ * has before it is set aside. The rules are store/syncQueuePolicy.js
+ * (tests/unit/syncQueuePolicy.test.mjs); store/sync.js applies them, and this
+ * spec watches it do so. See ARCHITECTURE.md § Offline Support.
+ *
+ * The answers are made up here, on the way back from the test backend: a
+ * route answers the sync request in the server's place until the test lets it
+ * through. The page and the backend are on different ports, so a made-up
+ * answer says which origin may read it, as the server's own answers do, and
+ * names Retry-After as a header the page may read. Without that the header
+ * is there and the page cannot see it (one test below leaves it out).
+ */
+import { test, expect, Page, Route } from '@playwright/test';
+import { BACKEND_URL, TEST_PARAMS } from '../helpers/constants';
+import {
+  setupTeamWithPlayers, startGame, selectAllPlayers, startPoint, weScoreSkip, expectScore,
+} from '../helpers/app';
+import { coachHeaders } from '../helpers/controllerApi';
+
+const COACH = 'queue-wait-coach';
+const QUEUE_KEY = 'breakside_sync_queue';
+const SET_ASIDE_KEY = 'syncDeadLetter';
+const SET_ASIDE_TOAST = /it's been set aside/;
+
+/** What every answer from another origin needs before the page may read it. */
+const CORS = { 'access-control-allow-origin': '*' };
+/** The same, with Retry-After among the headers the page may read. */
+const READABLE = { ...CORS, 'access-control-expose-headers': 'Retry-After' };
+
+test.describe.configure({ timeout: 90_000 });
+
+// ── helpers ─────────────────────────────────────────────────────────────
+
+/** The app in test mode, signed in as this spec's own coach. */
+async function openApp(page: Page) {
+  await page.goto(`/?${TEST_PARAMS}&testUserId=${COACH}`);
+  await expect(page.locator('#selectTeamScreen')).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('#splashScreen')).toHaveCount(0, { timeout: 10_000 });
+}
+
+/**
+ * Put values into localStorage before the app loads. store/sync.js reads the
+ * queue once, when the module is evaluated, so a change "left from earlier"
+ * has to be there first.
+ */
+async function seedStorage(page: Page, entries: Record<string, unknown>) {
+  await page.addInitScript((seed) => {
+    try {
+      for (const [key, value] of Object.entries(seed)) localStorage.setItem(key, JSON.stringify(value));
+    } catch { /* about:blank */ }
+  }, entries);
+}
+
+/** A change to a game, as the queue holds one. */
+const queuedGame = (id: string) => ({
+  type: 'game', action: 'update', id,
+  data: { team: 'Team A', opponent: 'Rival City' },
+  timestamp: Date.now(), retryCount: 0,
+});
+
+const storedList = (page: Page, key: string): Promise<any[]> =>
+  page.evaluate((k) => JSON.parse(localStorage.getItem(k) || '[]'), key);
+const getQueue = (page: Page) => storedList(page, QUEUE_KEY);
+const getSetAside = (page: Page) => storedList(page, SET_ASIDE_KEY);
+
+/** The queued change for one entity, or undefined. */
+async function queued(page: Page, type: string, id: string) {
+  return (await getQueue(page)).find(item => item.type === type && item.id === id);
+}
+
+/** Wait until every change has reached the server (as in 13-offline-team-list). */
+async function waitForEverythingSynced(page: Page) {
+  await expect
+    .poll(
+      () => page.evaluate(() => {
+        const queue = JSON.parse(localStorage.getItem('breakside_sync_queue') || '[]');
+        const pending = JSON.parse(localStorage.getItem('breakside_local_games') || '{}');
+        return queue.length + Object.keys(pending).length;
+      }),
+      { message: 'the sync queue never drained', timeout: 20_000, intervals: [250] },
+    )
+    .toBe(0);
+}
+
+/**
+ * Keep every toast the page shows from here on. A toast goes away by itself,
+ * so "none appeared" cannot be read off the page afterwards.
+ */
+async function recordToasts(page: Page) {
+  await page.evaluate(() => {
+    const seen: Element[] = [];
+    (window as any).__toastsSeen = seen;
+    new MutationObserver((records) => {
+      for (const record of records) {
+        record.addedNodes.forEach((node) => { if (node instanceof Element) seen.push(node); });
+      }
+    }).observe(document.getElementById('toastContainer')!, { childList: true });
+  });
+}
+const toastsSeen = (page: Page): Promise<string[]> =>
+  page.evaluate(() => ((window as any).__toastsSeen as Element[]).map(t => (t.textContent || '').trim()));
+
+/** Ask the queue for a pass the way the browser does when the network returns. */
+const networkIsBack = (page: Page) => page.evaluate(() => { window.dispatchEvent(new Event('online')); });
+
+/** Ask the queue for a pass directly, and wait for the call to come back. */
+const askForAPass = (page: Page) => page.evaluate(async () => {
+  const { processSyncQueue } = await import('/store/sync.js');
+  await processSyncQueue();
+});
+
+const isOnline = (page: Page): Promise<boolean> => page.evaluate(async () => {
+  const { getSyncStatus } = await import('/store/sync.js');
+  return getSyncStatus().isOnline;
+});
+
+const answer = (route: Route, status: number, headers: Record<string, string>, detail: string) =>
+  route.fulfill({ status, headers, contentType: 'application/json', body: JSON.stringify({ detail }) });
+
+async function getGameId(page: Page): Promise<string> {
+  return page.evaluate(() => (window as any).currentGame()?.id);
+}
+
+// ── a server that asks to wait ──────────────────────────────────────────
+
+test.describe('the sync queue, when the server asks it to wait', () => {
+  test('answers of 429, however many, leave a change queued; it syncs when the server takes it', async ({ page, request }) => {
+    await openApp(page);
+    await setupTeamWithPlayers(page, 'Team A');
+    await startGame(page, 'offense', 'Rival City');
+    const gameId = await getGameId(page);
+    // The team, its players and the game as it started are on the server.
+    await waitForEverythingSynced(page);
+    await recordToasts(page);
+
+    // From here the server asks every game sync to wait a second.
+    let asked = 0;
+    let letThrough = false;
+    await page.route('**/api/games/*/sync', (route) => {
+      if (letThrough) return route.continue();
+      asked += 1;
+      return answer(route, 429, { ...READABLE, 'retry-after': '1' }, 'Too many requests');
+    });
+
+    // A change: a point played and scored.
+    await selectAllPlayers(page);
+    await startPoint(page);
+    await weScoreSkip(page);
+    await expectScore(page, 1, 0);
+
+    // More such answers in a row than a change has tries.
+    await expect.poll(() => asked, { message: 'the queue kept asking', timeout: 30_000 }).toBeGreaterThan(5);
+
+    const waiting = await queued(page, 'game', gameId);
+    expect(waiting, 'the change is still in the queue').toBeTruthy();
+    expect(waiting.retryCount, 'and has used none of its tries').toBe(0);
+    expect(waiting.lastError).toBe('Server returned 429 and asks to wait; next try in 1 s');
+    expect(typeof waiting.lastAttemptAt).toBe('number');
+    expect(await getSetAside(page), 'nothing was set aside').toEqual([]);
+    expect((await toastsSeen(page)).filter(text => SET_ASIDE_TOAST.test(text))).toEqual([]);
+    expect(await isOnline(page), 'the app does not take the answer for a lost network').toBe(true);
+
+    // The server takes changes again.
+    letThrough = true;
+    await waitForEverythingSynced(page);
+    expect(await getSetAside(page)).toEqual([]);
+
+    const stored = await request.get(`${BACKEND_URL}/api/games/${gameId}`, { headers: coachHeaders(COACH) });
+    expect(stored.ok()).toBeTruthy();
+    expect((await stored.json()).scores).toMatchObject({ team: 1, opponent: 0 });
+  });
+
+  test('while the wait is on nothing is sent, whoever asks for a pass', async ({ page }) => {
+    await seedStorage(page, { [QUEUE_KEY]: [queuedGame('wait-g1')] });
+
+    // Everything the page sends that would change something on the server.
+    const writes: string[] = [];
+    page.on('request', (request) => {
+      if (request.url().startsWith(`${BACKEND_URL}/api/`) && !['GET', 'OPTIONS'].includes(request.method())) {
+        writes.push(`${request.method()} ${new URL(request.url()).pathname}`);
+      }
+    });
+    await page.route('**/api/games/*/sync', route =>
+      answer(route, 503, { ...READABLE, 'retry-after': '60' }, 'Service unavailable'));
+
+    await openApp(page);
+    await networkIsBack(page);
+    await expect.poll(async () => (await queued(page, 'game', 'wait-g1'))?.lastError)
+      .toBe('Server returned 503 and asks to wait; next try in 60 s');
+    expect(writes).toEqual(['POST /api/games/wait-g1/sync']);
+
+    // The wait has a minute to run. Each of these asks for a pass: a direct
+    // call, the network coming back, and a new change (to a player).
+    await askForAPass(page);
+    await networkIsBack(page);
+    await page.evaluate(async () => {
+      const { syncPlayerToCloud } = await import('/store/sync.js');
+      await syncPlayerToCloud({ id: 'Kris-w8t1', name: 'Kris', createdAt: new Date().toISOString() });
+    });
+    await askForAPass(page);
+
+    expect(await getQueue(page)).toHaveLength(2);
+    expect(writes, 'nothing more was sent').toEqual(['POST /api/games/wait-g1/sync']);
+    expect((await queued(page, 'game', 'wait-g1')).retryCount).toBe(0);
+    expect(await isOnline(page)).toBe(true);
+  });
+
+  test('a time the page cannot read is five seconds, and ten after the next such answer', async ({ page }) => {
+    await seedStorage(page, { [QUEUE_KEY]: [queuedGame('wait-g2')] });
+
+    // Retry-After is on the answer, but not among the headers a page on
+    // another origin may read: the page waits as if there were none.
+    const askedAt: number[] = [];
+    await page.route('**/api/games/*/sync', (route) => {
+      askedAt.push(Date.now());
+      return answer(route, 429, { ...CORS, 'retry-after': '1' }, 'Too many requests');
+    });
+
+    await openApp(page);
+    await networkIsBack(page);
+    await expect.poll(async () => (await queued(page, 'game', 'wait-g2'))?.lastError)
+      .toBe('Server returned 429 and asks to wait; next try in 5 s');
+
+    // Asking early changes nothing.
+    await askForAPass(page);
+    await networkIsBack(page);
+
+    await expect.poll(() => askedAt.length, { timeout: 20_000 }).toBeGreaterThanOrEqual(2);
+    expect(askedAt[1] - askedAt[0], 'the second try came no sooner than the wait').toBeGreaterThanOrEqual(4900);
+    await expect.poll(async () => (await queued(page, 'game', 'wait-g2'))?.lastError)
+      .toBe('Server returned 429 and asks to wait; next try in 10 s');
+    expect((await queued(page, 'game', 'wait-g2')).retryCount).toBe(0);
+  });
+
+  test('the pending-sync dialog says why a waiting change waits, and counts no failed attempt', async ({ page }) => {
+    await seedStorage(page, { [QUEUE_KEY]: [queuedGame('wait-g3')] });
+    await page.route('**/api/games/*/sync', route =>
+      answer(route, 504, { ...READABLE, 'retry-after': '30' }, 'Gateway timeout'));
+
+    await openApp(page);
+    await networkIsBack(page);
+    await expect.poll(async () => (await queued(page, 'game', 'wait-g3'))?.lastError).toBeTruthy();
+
+    const badge = page.locator('#syncStatusContainer .pending-badge');
+    await expect(badge).toHaveText('1 pending');
+    await badge.click();
+
+    const item = page.locator('#pendingSyncDialog #pendingSyncList .pending-sync-item');
+    await expect(item).toHaveCount(1);
+    await expect(item).toContainText('game: Team A vs Rival City');
+    await expect(item.locator('.pending-sync-error'))
+      .toHaveText('last error: Server returned 504 and asks to wait; next try in 30 s');
+    await expect(item.locator('.pending-sync-retry')).toHaveCount(0);
+  });
+});
+
+// ── the two sends that try the server first ─────────────────────────────
+
+test.describe('ending a game and editing squads from the team card, when the server asks to wait', () => {
+  test('a 429 queues the change, which goes when the wait is over; a refusal is still reported', async ({ page }) => {
+    const sent: string[] = [];
+    const answers: Record<string, number[]> = {
+      // By path: the statuses to answer with, in order; 200 once they run out.
+      '/api/games/end-g1/end': [429],
+      '/api/games/squad-g1/scrimmage': [429],
+      '/api/games/end-g2/end': [403],
+      '/api/games/squad-g2/scrimmage': [403],
+    };
+    await page.route(/\/api\/games\/[^/]+\/(end|scrimmage)$/, (route) => {
+      const path = new URL(route.request().url()).pathname;
+      sent.push(path);
+      const status = (answers[path] || []).shift() ?? 200;
+      if (status === 429) return answer(route, 429, { ...READABLE, 'retry-after': '2' }, 'Too many requests');
+      if (status === 403) return answer(route, 403, CORS, 'Not a coach of this team');
+      return route.fulfill({
+        status: 200, headers: CORS, contentType: 'application/json',
+        body: JSON.stringify({ gameEndTimestamp: '2026-01-01T00:00:00.000Z' }),
+      });
+    });
+
+    await openApp(page);
+
+    // Asked to wait: neither call throws, both say "queued", and the queue
+    // holds both with a note of why.
+    const results = await page.evaluate(async () => {
+      const { endGameOnCloud, patchScrimmageGame, getSyncQueueItems } = await import('/store/sync.js');
+      const ended = await endGameOnCloud('end-g1', '2026-01-01T00:00:00.000Z');
+      const squads = await patchScrimmageGame('squad-g1', {
+        rosterSnapshot: { players: [] }, team: 'Team A', opponent: 'Team B', scrimmageName: null,
+      });
+      const queue = getSyncQueueItems().map((item: any) => `${item.type} ${item.id}: ${item.lastError} (${item.retryCount})`);
+      return { ended, squads, queue };
+    });
+    expect(results).toEqual({
+      ended: null,
+      squads: null,
+      queue: [
+        'end end-g1: Server returned 429 and asks to wait; next try in 2 s (0)',
+        'squad squad-g1: Server returned 429 and asks to wait; next try in 2 s (0)',
+      ],
+    });
+
+    // One request each so far: queueing did not send them again at once.
+    expect(sent).toEqual(['/api/games/end-g1/end', '/api/games/squad-g1/scrimmage']);
+
+    // When the wait is over the queue sends both, and the server takes them.
+    await expect.poll(() => getQueue(page), { timeout: 15_000 }).toEqual([]);
+    expect(sent.slice().sort()).toEqual([
+      '/api/games/end-g1/end', '/api/games/end-g1/end',
+      '/api/games/squad-g1/scrimmage', '/api/games/squad-g1/scrimmage',
+    ]);
+    expect(await getSetAside(page)).toEqual([]);
+
+    // A refusal is about the change: thrown for the caller to report, not queued.
+    const refused = await page.evaluate(async () => {
+      const { endGameOnCloud, patchScrimmageGame } = await import('/store/sync.js');
+      const messages: string[] = [];
+      try { await endGameOnCloud('end-g2', '2026-01-01T00:00:00.000Z'); } catch (e) { messages.push((e as Error).message); }
+      try {
+        await patchScrimmageGame('squad-g2', {
+          rosterSnapshot: { players: [] }, team: 'Team A', opponent: 'Team B', scrimmageName: null,
+        });
+      } catch (e) { messages.push((e as Error).message); }
+      return messages;
+    });
+    expect(refused).toHaveLength(2);
+    expect(refused[0]).toMatch(/^Server returned 403/);
+    expect(refused[1]).toMatch(/^Server returned 403/);
+    expect(await getQueue(page)).toEqual([]);
+  });
+});
+
+// ── every other answer ──────────────────────────────────────────────────
+
+test.describe('the sync queue, when the server refuses a change', () => {
+  test('five answers of 400, 403, 404, 409, 413, 422 or 500 set a change aside, as before', async ({ page }) => {
+    const statuses = [400, 403, 404, 409, 413, 422, 500];
+    await seedStorage(page, { [QUEUE_KEY]: statuses.map(status => queuedGame(`refused-${status}`)) });
+
+    // Each game is refused with the status in its id.
+    const asked: Record<string, number> = {};
+    await page.route('**/api/games/*/sync', (route) => {
+      const id = new URL(route.request().url()).pathname.split('/')[3];
+      asked[id] = (asked[id] || 0) + 1;
+      return answer(route, Number(id.replace('refused-', '')), CORS, `Refused (${id})`);
+    });
+
+    await openApp(page);
+    await recordToasts(page);
+    await networkIsBack(page);
+
+    // Five tries each, five seconds apart: the queue's own timer does the asking.
+    await expect.poll(async () => (await getSetAside(page)).length, {
+      message: 'every refused change was set aside', timeout: 60_000, intervals: [500],
+    }).toBe(statuses.length);
+
+    expect(await getQueue(page), 'and has left the queue').toEqual([]);
+    const setAside = await getSetAside(page);
+    for (const status of statuses) {
+      const id = `refused-${status}`;
+      const entry = setAside.find(item => item.id === id);
+      expect(entry, `${id} is in the set-aside list`).toBeTruthy();
+      expect(entry.retryCount, `${id} had five tries`).toBe(5);
+      expect(entry.lastError).toBe(`Server returned ${status}: {"detail":"Refused (${id})"}`);
+      expect(asked[id], `${id} was sent five times`).toBe(5);
+    }
+    // One toast for each.
+    expect((await toastsSeen(page)).filter(text => SET_ASIDE_TOAST.test(text))).toHaveLength(statuses.length);
+
+    // Nothing is left to send.
+    await askForAPass(page);
+    await networkIsBack(page);
+    expect(Object.values(asked)).toEqual(statuses.map(() => 5));
+  });
+});
