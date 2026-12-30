@@ -282,11 +282,18 @@ class TestTheDefaults:
                 for coach in self.COACHES:
                     assert model_calls.take(coach) is None
 
-    def test_that_day_is_far_inside_each_limit(self):
+    def test_that_day_leaves_a_third_to_spare(self):
+        """For one account; and the team's day is less than half of what
+        all users may do together."""
         coach_day = self.POINTS * self.RECORDINGS_PER_POINT
         team_day = coach_day * len(self.COACHES)
-        assert coach_day * 2 <= config.NARRATION_MODEL_CALLS_PER_USER_PER_DAY
+        assert coach_day * 4 <= config.NARRATION_MODEL_CALLS_PER_USER_PER_DAY * 3
         assert team_day * 2 <= config.NARRATION_MODEL_CALLS_PER_DAY
+
+    def test_it_takes_four_accounts_to_reach_the_ceiling(self):
+        assert config.NARRATION_MODEL_CALLS_PER_USER_PER_DAY == 800
+        assert config.NARRATION_MODEL_CALLS_PER_DAY == 3000
+        assert 3 * 800 < 3000 <= 4 * 800
 
     def test_the_busiest_minute_is_far_inside_the_limit(self, clock):
         """Some ten recordings is as many as a person starts and stops in a

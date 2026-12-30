@@ -272,13 +272,14 @@ NARRATION_DERIVATIONS_AT_ONCE = _int_setting("NARRATION_DERIVATIONS_AT_ONCE", 2,
 # points, four long games, is a full tournament day: about 600 model calls
 # and 600 speech tokens for that coach, and twice that for a team with two
 # such coaches. The busiest minute a person can manage is some ten
-# recordings.
+# recordings. One account's day is that day with a third to spare; the day of
+# all users is more than twice what the team makes.
 #
 # Model calls: POST /api/narration/finalize, /lineup and /squads together.
 NARRATION_MODEL_CALLS_PER_USER_PER_MINUTE = _int_setting(
     "NARRATION_MODEL_CALLS_PER_USER_PER_MINUTE", 30)
 NARRATION_MODEL_CALLS_PER_USER_PER_DAY = _int_setting(
-    "NARRATION_MODEL_CALLS_PER_USER_PER_DAY", 1500)
+    "NARRATION_MODEL_CALLS_PER_USER_PER_DAY", 800)
 # The ceiling for all users together. When it is reached, narration is
 # closed for the rest of that UTC day: the model routes refuse, and so does the
 # speech-token route, so that nobody records what could not be worked out.
@@ -293,7 +294,7 @@ NARRATION_MODEL_CALLS_PER_DAY = _int_setting("NARRATION_MODEL_CALLS_PER_DAY", 30
 NARRATION_SPEECH_TOKENS_PER_USER_PER_MINUTE = _int_setting(
     "NARRATION_SPEECH_TOKENS_PER_USER_PER_MINUTE", 30)
 NARRATION_SPEECH_TOKENS_PER_USER_PER_DAY = _int_setting(
-    "NARRATION_SPEECH_TOKENS_PER_USER_PER_DAY", 2000)
+    "NARRATION_SPEECH_TOKENS_PER_USER_PER_DAY", 900)
 NARRATION_SPEECH_TOKENS_PER_DAY = _int_setting("NARRATION_SPEECH_TOKENS_PER_DAY", 4000)
 # How long a minted speech token can open a session at the provider, in
 # seconds, counted from when it was made. The app opens its session as soon

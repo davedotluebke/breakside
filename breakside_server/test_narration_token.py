@@ -396,12 +396,19 @@ class TestTheDefaults:
                 for coach in self.COACHES:
                     assert speech_tokens.take(coach) is None
 
-    def test_that_day_is_far_inside_each_limit(self):
+    def test_that_day_leaves_a_quarter_to_spare(self):
+        """For one account; and the team's day is less than half of what
+        all users may do together."""
         coach_day = self.POINTS * self.TOKENS_PER_POINT
         team_day = coach_day * len(self.COACHES)
-        assert coach_day * 2 <= config.NARRATION_SPEECH_TOKENS_PER_USER_PER_DAY
+        assert coach_day * 5 <= config.NARRATION_SPEECH_TOKENS_PER_USER_PER_DAY * 4
         assert team_day * 2 <= config.NARRATION_SPEECH_TOKENS_PER_DAY
         assert 10 * 2 <= config.NARRATION_SPEECH_TOKENS_PER_USER_PER_MINUTE
+
+    def test_it_takes_five_accounts_to_reach_the_ceiling(self):
+        assert config.NARRATION_SPEECH_TOKENS_PER_USER_PER_DAY == 900
+        assert config.NARRATION_SPEECH_TOKENS_PER_DAY == 4000
+        assert 4 * 900 < 4000 <= 5 * 900
 
     def test_tokens_are_no_tighter_than_the_model_calls_they_lead_to(self):
         """A recording takes its token first. Were tokens the tighter
