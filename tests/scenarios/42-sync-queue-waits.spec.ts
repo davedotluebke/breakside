@@ -36,6 +36,11 @@
  * queue waits five seconds, doubling to sixty: 'a time the page cannot
  * read…' watches the first two waits in real time, and 'a long run of
  * answers…' watches twelve of them on a clock the test moves.
+ *
+ * An answer that does not let this page read it at all is a third case, and
+ * not a new one: the browser reports a failed request, whatever the status,
+ * and the queue does with it what it always did with a request that failed
+ * (the last test here).
  */
 import { test, expect, Page, Route } from '@playwright/test';
 import { BACKEND_URL, TEST_PARAMS } from '../helpers/constants';
@@ -767,5 +772,64 @@ test.describe('the sync queue, when the server refuses a change', () => {
     await askForAPass(page);
     await networkIsBack(page);
     expect(Object.values(asked)).toEqual(statuses.map(() => 5));
+  });
+});
+
+// ── an answer the page never sees ───────────────────────────────────────
+
+test.describe('the sync queue, when the browser keeps the answer from the page', () => {
+  test('a 429 the page may not read is a failed request, as before: the tenth sets the change aside', async ({ page }) => {
+    // An answer from another origin that does not say this page may read it
+    // never reaches the page's code, whatever its status: the browser reports
+    // a failed request. An answer made by a proxy in front of the API, with
+    // no CORS headers of its own, is like that. (Playwright gives a made-up
+    // answer that has no access-control-allow-origin one that fits, so this
+    // answer names another origin instead.)
+    const NOT_FOR_THIS_PAGE = { 'access-control-allow-origin': 'https://elsewhere.example', 'retry-after': '1' };
+    await seedStorage(page, { [QUEUE_KEY]: [queuedGame('unread-g1')] });
+    let sent = 0;
+    await page.route('**/api/games/unread-g1/sync', (route) => {
+      sent += 1;
+      return answer(route, 429, NOT_FOR_THIS_PAGE, BUSY);
+    });
+
+    await openApp(page);
+    await recordToasts(page);
+
+    // The change, in the queue or in the set-aside list, and the failed
+    // requests counted on it.
+    const change = async () => (await queued(page, 'game', 'unread-g1'))
+      ?? (await getSetAside(page)).find(item => item.id === 'unread-g1');
+    const failedRequests = async () => (await change()).onlineTypeErrorCount ?? 0;
+
+    // The queue takes the device to be off line. It asks for no wait and
+    // uses none of the change's five tries.
+    await networkIsBack(page);
+    await expect.poll(failedRequests, { message: 'the request failed' }).toBeGreaterThanOrEqual(1);
+    const afterOne = await change();
+    expect(afterOne.lastError).toContain('classified offline');
+    expect(afterOne.lastError).not.toContain('asks to wait');
+    expect(afterOne.retryCount).toBe(0);
+
+    // The change is sent again each time the device is found to be online:
+    // by the browser's `online` event, as here, and in the app by any other
+    // request that completes. Each failure is counted on the change.
+    for (let n = 2; n <= 10; n++) {
+      await networkIsBack(page);
+      await expect.poll(failedRequests, { message: `${n} failed requests` }).toBeGreaterThanOrEqual(n);
+    }
+
+    // The tenth sets it aside, with the one toast. It was sent ten times.
+    await expect.poll(() => getQueue(page), { message: 'the change left the queue' }).toEqual([]);
+    const setAside = await getSetAside(page);
+    expect(setAside).toHaveLength(1);
+    expect(setAside[0]).toMatchObject({ type: 'game', id: 'unread-g1', retryCount: 0, onlineTypeErrorCount: 10 });
+    expect(setAside[0].lastError).toContain('classified offline');
+    await expect.poll(async () => (await toastsSeen(page)).filter(text => SET_ASIDE_TOAST.test(text)).length).toBe(1);
+
+    // Nothing is left to send.
+    await networkIsBack(page);
+    await askForAPass(page);
+    expect(sent, 'sent ten times, and no more').toBe(10);
   });
 });
