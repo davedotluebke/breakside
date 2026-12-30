@@ -331,7 +331,9 @@ function matchCount(shown, total, noun) {
  * The lookup banner: when the query is an address, ask the server who
  * carries it and what the relay would do with mail from it. Debounced
  * while typing; immediate after a full render (the DOM was rebuilt) or
- * when the answer is already cached.
+ * when the answer is already cached. A question, but asked by POST: the
+ * address goes in the request's body and in no URL, because a log of
+ * requests keeps the URL.
  */
 function updateLookup(immediate = false) {
     clearTimeout(lookupTimer);
@@ -348,7 +350,7 @@ function updateLookup(immediate = false) {
         let r = lookupCache.get(q);
         try {
             if (!r) {
-                r = await api(`/lookup?email=${encodeURIComponent(q)}`);
+                r = await api('/lookup', { method: 'POST', body: JSON.stringify({ email: q }) });
                 lookupCache.set(q, r);
             }
         } catch (error) {

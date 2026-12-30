@@ -861,14 +861,16 @@ test.describe('shown as typed', () => {
       receives: ['<i>key</i>'], playerAddresses: [{ playerName: '<u>Kid</u>' }],
     };
     await page.route('**/api/teams/*/mail**', async (route) => {
-      const url = new URL(route.request().url());
-      const tail = url.pathname.split('/mail')[1] || '';
-      if (route.request().method() !== 'GET' || (tail !== '' && tail !== '/lookup')) return route.continue();
+      const request = route.request();
+      const tail = new URL(request.url()).pathname.split('/mail')[1] || '';
+      // The screen's state is read; an address is asked about by POST, in the body.
+      const asked = `${request.method()} ${tail}`;
+      if (asked !== 'GET ' && asked !== 'POST /lookup') return route.continue();
       const response = await route.fetch();
       if (tail === '') {
         return route.fulfill({ response, json: { ...(await response.json()), quarantineCount: held } });
       }
-      const email = url.searchParams.get('email') || '';
+      const email: string = request.postDataJSON().email;
       const name = email.split('@')[0];
       if (name === 'everything') return route.fulfill({ response, json: everything });
       const [count, place] = places[name] || eventPlaces[name] || [1, 1];
