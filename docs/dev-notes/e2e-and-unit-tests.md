@@ -1,10 +1,12 @@
 # Running the test suites
 
-Status: current as of 2026-09-05; the two sections on sign-in specs and on specs that serve the site their own way were added 2026-12-27.
+Status: current as of 2026-09-05; the two sections on sign-in specs and on specs that serve the site their own way were added 2026-12-27, and the backend section was brought up to date 2026-12-29.
 
 ## Backend
 
-`pytest breakside_server/` from the repo root. Since July 2026 the suite is isolated via `tmp_path_factory` in each test file (there is no data-dir isolation in `conftest.py`; it only registers the `live_llm` marker). Running the suite from a checkout older than that writes fixture teams and players into the real `data/` directory; that happened four times in one morning before the fix. Rebase old worktrees onto main before running backend tests.
+`pytest breakside_server/` from the repo root. The suite leaves the checkout's `data/` alone. Each test file names a temporary directory for the storage it is about (its own fixture on `tmp_path_factory`, or `isolated_data` in `conftest.py`), and `pytest_configure` in `conftest.py` gives the run a data directory of its own for whatever a test reaches beside that. The one file that reads `data/` on purpose, and only reads it, is `test_existing_data.py`; it is skipped where there is no real data set.
+
+The fixtures date from July 2026. Running the suite from a checkout older than that writes fixture teams and players into the real `data/` directory; that happened four times in one morning before the fix. Rebase old worktrees onto main before running backend tests.
 
 ## Frontend unit tests
 

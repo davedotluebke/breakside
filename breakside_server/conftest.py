@@ -1,5 +1,8 @@
 """Shared pytest configuration for the backend test suite."""
 
+import os
+import tempfile
+
 import pytest
 
 
@@ -9,6 +12,16 @@ def pytest_configure(config):
         "live_llm: calls live LLM APIs (slow, non-deterministic, costs money). "
         "Skipped by default; opt in with NARRATION_LIVE_TESTS=1.",
     )
+
+    # The run has a data directory of its own, gone when it ends. The server
+    # takes its directory from the environment when ``config`` is imported,
+    # and no test module is imported before this. Most fixtures then name a
+    # directory for the storage they are about; whatever a test reaches beside
+    # that is here and not in the checkout's data/. (Storing a game that is
+    # new to the server, for one, looks for share links under its ID.)
+    directory = tempfile.TemporaryDirectory(prefix="breakside-tests-")
+    config.add_cleanup(directory.cleanup)
+    os.environ["BREAKSIDE_DATA_DIR"] = directory.name
 
 
 @pytest.fixture(autouse=True)
