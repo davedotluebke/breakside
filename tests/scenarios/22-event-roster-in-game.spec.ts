@@ -292,6 +292,49 @@ test.describe('event roster from the in-game menu', () => {
       .toEqual(['Alice', 'Bob', 'Charlie', 'Dana', 'Zed']);
   });
 
+  // The table is drawn once the event's games have loaded, which takes a while
+  // on a slow connection. Until then the one from last time must not stand
+  // there: a box in it can show a tick that was never saved.
+  test('opened again, it does not show what was changed and not saved last time', async ({ page }) => {
+    TEAM = uniqueTeamName('Event Roster Test Team');
+    await goToTeams(page);
+    await createTeam(page, TEAM);
+    await openEditRoster(page);
+    await addPlayer(page, 'Alice', '7', 'FMP');
+    await addPlayer(page, 'Bob', '11', 'MMP');
+    await backToStartGame(page);
+    await page.click('#backFromStartGameBtn');
+    await expandCard(page);
+    await card(page).locator('.new-event-btn').click();
+    await page.fill('#newEventName', EVENT);
+    await page.click('#createEventBtn');
+    await expect(page.locator('#createEventModal')).toHaveCount(0, { timeout: 10_000 });
+    await (await eventCard(page)).locator('.event-new-game-btn').click();
+    await expect(page.locator('#startGameSubscreen')).toBeVisible({ timeout: 10_000 });
+    await startGame(page, 'offense');
+    const gameId = await page.evaluate(() => (window as any).currentGame().id as string);
+    await waitForGameOnServer(page.request, gameId, COACH);
+
+    await openEventRosterFromMenu(page);
+    await rosterRow(page, 'Bob').locator('input[type="checkbox"]').uncheck();
+    await page.click('#backFromEventRosterBtn');
+    await expect(page.locator('.game-screen-container')).toBeVisible({ timeout: 10_000 });
+
+    let gamesArrive = () => {};
+    const arrived = new Promise<void>(resolve => { gamesArrive = resolve; });
+    await page.route(`${BACKEND_URL}/api/games/${gameId}`, async (route) => {
+      if (route.request().method() === 'GET') await arrived;
+      await route.continue();
+    });
+    await page.click('#gameMenuBtn');
+    await page.click('#menuEventRoster');
+    await expect(page.locator('#eventRosterHeader')).toContainText('Loading');
+    await expect(rosterRow(page, 'Bob')).toHaveCount(0);
+
+    gamesArrive();
+    await expect(rosterRow(page, 'Bob').locator('input[type="checkbox"]')).toBeChecked();
+  });
+
   test('the menu item is only offered in an event game', async ({ page }) => {
     TEAM = uniqueTeamName('Event Roster Test Team');
     await goToTeams(page);
