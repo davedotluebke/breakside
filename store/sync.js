@@ -394,15 +394,15 @@ function scheduleSyncPass(ms) {
 }
 
 /**
- * A server answered a change with a request to wait (429, 502, 503 or 504;
- * store/syncQueuePolicy.js). Hold the queue off for as long as the answer
+ * A server answered a change with something that is not about the change
+ * (store/syncQueuePolicy.js): a request to wait (429, 502, 503 or 504), or a
+ * request for a sign-in (401). Hold the queue off for as long as the answer
  * asks: its Retry-After header, or without one a pause that doubles with each
  * such answer in a row. A wait already in force is not cut short.
  *
- * The answer says nothing about the change, so its queued item keeps its
- * place and its tries. What happened is noted on it for the pending-sync
- * dialog (teams/syncStatusUI.js), which shows `lastError` and counts only
- * `retryCount` as failed attempts.
+ * The change's queued item keeps its place and its tries. What happened is
+ * noted on it for the pending-sync dialog (teams/syncStatusUI.js), which
+ * shows `lastError` and counts only `retryCount` as failed attempts.
  *
  * @param {number} status - the answer's status
  * @param {string|null} retryAfter - its Retry-After header, if it had one
@@ -413,24 +413,76 @@ function holdSyncQueueAsAsked(status, retryAfter, type, id) {
     const pause = queuePause.next(retryAfter);
     syncNotBefore = Math.max(syncNotBefore, performance.now() + pause);
 
+    const asks = syncAnswer(status) === 'sign-in' ? 'asks for a sign-in' : 'asks to wait';
     const queueItem = syncQueue.find(q => q.type === type && q.id === id);
     if (queueItem) {
-        queueItem.lastError = `Server returned ${status} and asks to wait; next try in ${Math.round(pause / 1000)} s`;
+        queueItem.lastError = `Server returned ${status} and ${asks}; next try in ${Math.round(pause / 1000)} s`;
         queueItem.lastAttemptAt = Date.now();
         saveSyncQueue();
     }
-    log(`⏳ Server returned ${status} and asks to wait: the sync queue holds off for ${pause} ms`);
+    log(`⏳ Server returned ${status} and ${asks}: the sync queue holds off for ${pause} ms`);
 }
+
+/**
+ * Whether this page sends what the queue holds. It does for someone who is
+ * signed in on it. With no session there is no one to send the changes as, so
+ * they stay where they are, untried, until there is; and a share link's guest
+ * view (teams/shareGuest.js marks the body) never sends them: the queue is
+ * the device's, and that page is a spectator's.
+ *
+ * The session is asked for the way the rest of this module asks: the auth
+ * module is a layer up, reached through window.breakside.auth at call time.
+ * @returns {boolean}
+ */
+function queueMaySend() {
+    if (document.body?.classList.contains('share-guest')) return false;
+    return !!window.breakside?.auth?.isAuthenticated?.();
+}
+
+// What the auth module reports when a session is in place that was not a
+// moment ago: a sign-in (by password, or by a reset link), or a token renewed
+// for a session that had run out, as one does on a device that was off line.
+const SESSION_IS_BACK = new Set(['SIGNED_IN', 'TOKEN_REFRESHED', 'PASSWORD_RECOVERY']);
+let watchingForSession = false;
+
+/**
+ * Give the queue a pass whenever a session comes back, so that what it held
+ * for lack of one goes by itself. The pass looks again at everything that
+ * can hold the queue, a wait a server asked for included.
+ *
+ * Subscribes once, to the auth module's own hook. That module is evaluated
+ * after this one (it imports from here), so the subscription cannot be made
+ * as this file runs: it is made when the page's modules have all run, or at
+ * the first pass asked for, whichever finds the hook first.
+ */
+function watchForSession() {
+    if (watchingForSession) return;
+    const auth = window.breakside?.auth;
+    if (typeof auth?.onAuthStateChange !== 'function') return;
+    watchingForSession = true;
+    auth.onAuthStateChange((event) => {
+        if (SESSION_IS_BACK.has(event)) processSyncQueue();
+    });
+}
+
+// Module scripts run before DOMContentLoaded, the auth module among them.
+document.addEventListener('DOMContentLoaded', watchForSession, { once: true });
 
 /**
  * Process the sync queue in dependency order: players → teams → games
  *
  * Anything may call this at any time (a new item, the `online` event, a
- * refresh, the queue's own timer). A call while a pass is running, or before
- * a wait a server asked for is over, returns without sending anything.
+ * refresh, a session coming back, the queue's own timer). A call while a pass
+ * is running, with no one signed in, or before a wait a server asked for is
+ * over, returns without sending anything.
  */
 async function processSyncQueue() {
+    watchForSession();
     if (isSyncing || syncQueue.length === 0 || !isOnline) return;
+
+    // No one is signed in on this page, or it is a share link's guest view:
+    // the queue is not this page's to send.
+    if (!queueMaySend()) return;
 
     // A server asked for a wait and it is not over. Whoever is asking, nothing
     // is sent (a new item waits with the rest); the pass comes when it is.
@@ -486,11 +538,17 @@ async function processSyncQueue() {
         } catch (error) {
             // The server, or the proxy in front of it, answered with a request
             // to wait: a server that asks a client to slow down, or one that
-            // is restarting. Not the item's fault, and not the network's: the
-            // item keeps its tries and the app stays online. Stop here (the
-            // next item would meet the same answer) and hold the queue off
-            // for as long as the answer asks.
-            if (typeof error.status === 'number' && syncAnswer(error.status) === 'wait') {
+            // is restarting. Or it asked for a sign-in: the session this page
+            // has is not one it accepts, as when it ran out while the device
+            // was off line and has not been renewed yet. Neither is the
+            // item's fault, or the network's: the item keeps its tries and
+            // the app stays online. Stop here (the next item would meet the
+            // same answer) and hold the queue off for as long as the answer
+            // asks. After a request for a sign-in the next pass sends only if
+            // someone is still signed in, and a session that comes back asks
+            // for a pass itself (watchForSession).
+            const answer = typeof error.status === 'number' ? syncAnswer(error.status) : null;
+            if (answer === 'wait' || answer === 'sign-in') {
                 holdSyncQueueAsAsked(error.status, error.retryAfter, item.type, item.id);
                 break;
             }
