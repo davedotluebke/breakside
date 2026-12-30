@@ -510,3 +510,83 @@ def mail_inbound_enabled() -> bool:
         os.getenv("BREAKSIDE_MAIL_TRANSPORT", "none") == "ses"
         and bool(os.getenv("BREAKSIDE_MAIL_QUEUE_URL", ""))
     )
+
+
+def _choice_setting(name: str, default: str, *others: str) -> str:
+    """A setting that is one of a few words. Unset or blank is the default;
+    a word that is none of them refuses the start, as ``_int_setting`` does
+    for a number."""
+    value = os.getenv(name, "").strip().lower() or default
+    if value not in (default, *others):
+        raise RuntimeError(f"{name} must be {' or '.join((default, *others))}")
+    return value
+
+
+# ----- Limits and rules for team mail (mail/limits.py, mail/policy.py) -----
+# Each is one setting, and 0 switches a limit off. The defaults are several
+# times what a large youth team was seen to need in a busy week, so a team in
+# ordinary use does not meet them. A message that would pass a sending limit
+# is held for the coaches, not lost, and can be delivered from the app once
+# there is room again.
+#
+# What a list post needs before it is relayed in its sender's name. ``hold``:
+# the receiving service's checks must tie the message to the address in its
+# From line (policy.sender_check); a known sender's message that they tie to
+# nothing is held for review. ``relay``: such a message is relayed, as it was
+# before; only one the checks speak against is held.
+MAIL_UNVERIFIED_SENDERS = _choice_setting("BREAKSIDE_MAIL_UNVERIFIED_SENDERS", "hold", "relay")
+# Some senders' mail is never tied to them: their domain has no such checks.
+# With ``hold``, such a message goes out all the same once this many before
+# it, one after the other, were like it and went out on the team's lists
+# (coaches delivered them, or it was before there was this rule). With 0
+# every one of them is held.
+MAIL_UNVERIFIED_IN_A_ROW = _int_setting("BREAKSIDE_MAIL_UNVERIFIED_IN_A_ROW", 3)
+# Whether a coach may deliver a held message that the receiving service's
+# checks speak against (held as a possible spoof). ``allow``: yes, the coach
+# has looked at it. ``refuse``: no, such a message can only be discarded.
+MAIL_RELEASE_FAILED_CHECKS = _choice_setting("BREAKSIDE_MAIL_RELEASE_FAILED_CHECKS", "allow", "refuse")
+# Addresses one team's lists may send to in an hour and in a day, counting
+# every recipient of every relayed message, and for all teams together in a
+# day (the last is the guard on the mail provider's own daily quota).
+MAIL_TEAM_HOURLY_RECIPIENTS = _int_setting("BREAKSIDE_MAIL_TEAM_HOURLY_RECIPIENTS", 1500)
+MAIL_TEAM_DAILY_RECIPIENTS = _int_setting("BREAKSIDE_MAIL_TEAM_DAILY_RECIPIENTS", 5000)
+MAIL_SERVER_DAILY_RECIPIENTS = _int_setting("BREAKSIDE_MAIL_SERVER_DAILY_RECIPIENTS", 20000)
+# What a team may send to in a day whatever all teams together have sent, so
+# that a few busy teams do not use up the day of every other. It is for a
+# team that set its lists up at least MAIL_TEAM_RESERVED_AFTER_DAYS ago. With
+# 0 the limit for all teams together stops every team alike.
+MAIL_TEAM_RESERVED_DAILY = _int_setting("BREAKSIDE_MAIL_TEAM_RESERVED_DAILY", 1000)
+MAIL_TEAM_RESERVED_AFTER_DAYS = _int_setting("BREAKSIDE_MAIL_TEAM_RESERVED_AFTER_DAYS", 7)
+# Messages one sender may have relayed to one team's lists in an hour (a
+# message to several lists at once counts once).
+MAIL_SENDER_HOURLY_MESSAGES = _int_setting("BREAKSIDE_MAIL_SENDER_HOURLY_MESSAGES", 30)
+# Test messages (the button in Email Lists): per coach and for the whole
+# server, in an hour.
+MAIL_TEST_PER_USER_HOURLY = _int_setting("BREAKSIDE_MAIL_TEST_PER_USER_HOURLY", 5)
+MAIL_TEST_SERVER_HOURLY = _int_setting("BREAKSIDE_MAIL_TEST_SERVER_HOURLY", 30)
+# How much one team's directory may hold.
+MAIL_MAX_CONTACTS = _int_setting("BREAKSIDE_MAIL_MAX_CONTACTS", 300)
+MAIL_MAX_ADDRESSES_PER_CONTACT = _int_setting("BREAKSIDE_MAIL_MAX_ADDRESSES_PER_CONTACT", 5)
+MAIL_MAX_EVENTS = _int_setting("BREAKSIDE_MAIL_MAX_EVENTS", 30)
+MAIL_MAX_EVENT_CONTACTS = _int_setting("BREAKSIDE_MAIL_MAX_EVENT_CONTACTS", 100)
+# And in kilobytes, whatever is in it: it is read whole for every message.
+# Full to all of the above, with ordinary names and addresses, it is a third
+# of this.
+MAIL_MAX_DIRECTORY_KB = _int_setting("BREAKSIDE_MAIL_MAX_DIRECTORY_KB", 4096)
+# Held mail one team may have waiting for review: how many messages and how
+# many megabytes. Past either, a new one takes the place of the oldest from
+# whoever takes up most of the room, and of a sender in the directory last of
+# all (policy.gives_way). The activity log names what was discarded, and the
+# coaches are told once a day.
+MAIL_MAX_HELD_MESSAGES = _int_setting("BREAKSIDE_MAIL_MAX_HELD_MESSAGES", 500)
+MAIL_MAX_HELD_MB = _int_setting("BREAKSIDE_MAIL_MAX_HELD_MB", 100)
+# The same for all teams together, in megabytes: the guard on the data disk.
+# A team may hold MAIL_HELD_MB_RESERVED megabytes whatever the others hold.
+MAIL_MAX_HELD_MB_SERVER = _int_setting("BREAKSIDE_MAIL_MAX_HELD_MB_SERVER", 2000)
+MAIL_HELD_MB_RESERVED = _int_setting("BREAKSIDE_MAIL_HELD_MB_RESERVED", 5)
+# Lines one team's activity log takes in a day for messages that did not go
+# out (held, or dropped: a loop, an automatic reply, spam), for each of three
+# kinds of sender on its own (policy.sender_standing), so that what strangers
+# send takes no line from anybody else. Past it such a message leaves a line
+# in the server's journal only; one that is held is held all the same.
+MAIL_MAX_UNSENT_ROWS_DAILY = _int_setting("BREAKSIDE_MAIL_MAX_UNSENT_ROWS_DAILY", 500)

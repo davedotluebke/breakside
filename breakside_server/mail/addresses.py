@@ -84,8 +84,8 @@ RESERVED = frozenset({
 # Words no team's address name may carry, whole, between its hyphens:
 # ``billing``, ``teama-billing`` and ``billing-office`` are all refused. A
 # team's name is what a recipient reads first in the From line of its mail
-# (``team@<name>.<base>``), so it may not read as the service itself, as one
-# of a team's own lists, or as an office that asks for money or a password.
+# (``team@<name>.<base>``), so it should read as a team: not as the service
+# itself, as one of a team's own lists, or as an office of some kind.
 # Only a team's name is held to this list; a player's or an event's address
 # name is held to RESERVED alone. One list, easy to change, and a name it
 # refuses by mistake can be written without the hyphen (``moralsupport``).
@@ -102,6 +102,9 @@ SLUG_WORDS = frozenset({
 })
 
 SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+# No mailbox has an address longer than this (RFC 5321).
+ADDRESS_MAX = 254
 SLUG_MIN, SLUG_MAX = 2, 24
 ALIAS_MIN, ALIAS_MAX = 1, 24
 
@@ -116,12 +119,39 @@ def _fold(text: str) -> str:
     return "".join(c for c in decomposed if not unicodedata.combining(c)).lower()
 
 
-_CONTROL_RUN_RE = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029]+")
+# Halves of a character pair. The mail library hands on a byte it cannot
+# decode as one of them (U+DC80 to U+DCFF, one for each such byte).
+_HALF_RE = re.compile("[\ud800-\udfff]")
+_NOT_A_BYTE_RE = re.compile("[\ud800-\udc7f\udd00-\udfff]")
+
+
+def whole_text(text) -> str:
+    """``text`` as text that can be written down.
+
+    What a message holds need not be text in the character set it names. The
+    mail library hands such bytes on as halves of a character pair, and text
+    with one of them in it can go into no message and no answer to the app.
+    Where the bytes are UTF-8 after all (a name sent without saying so) they
+    are read as that; what is left becomes U+FFFD, the sign for a character
+    that cannot be read.
+    """
+    text = str(text or "")
+    if not _HALF_RE.search(text):
+        return text
+    return _NOT_A_BYTE_RE.sub("\ufffd", text).encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+# The control characters, Unicode's two separators, and the marks that turn
+# the direction of the text after them: those show as nothing, and a name that
+# ended in one would make the address behind it read backwards.
+_CONTROL_RUN_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+")
 
 
 def one_line(text) -> str:
-    """``text`` as one line: every run of control characters (a line break of
-    any kind, a tab, a NUL) becomes one space, and the ends are trimmed.
+    """``text`` as one line of whole text (``whole_text``): every run of
+    control characters (a line break of any kind, a tab, a NUL) and of marks
+    that turn the direction of the text becomes one space, and the ends are
+    trimmed.
 
     Whatever goes into a header of an outgoing message passes through here:
     a team's display name, a list's subject tag, a contact's or an event's
@@ -130,7 +160,7 @@ def one_line(text) -> str:
     library refuses to build a header from text that has one, so without
     this a single name could stop every relay it appears in.
     """
-    text = str(text or "")
+    text = whole_text(text)
     cleaned = _CONTROL_RUN_RE.sub(" ", text)
     if cleaned != text:
         cleaned = re.sub(r" {2,}", " ", cleaned)
@@ -157,12 +187,12 @@ def slugs_clash(a: str, b: str) -> bool:
     """Whether two teams could not both hold these address names.
 
     A team's name ends every one of its addresses in the list spelling
-    (``parents-teama@``, ``alice-teama@``) and inbound mail goes to the
-    longest name an address ends with. So when one name is the other with
-    something in front (``alice-teama`` and ``teama``), the longer one is
-    itself an address of the shorter (the player ``alice``) and takes every
-    address that ends with it. Storage refuses the pair, whichever name
-    comes second. The same name twice is not a clash: that is "taken".
+    (``parents-teama@``, ``alice-teama@``). So when one name is the other
+    with something in front (``alice-teama`` and ``teama``), an address such
+    as ``alice-teama@`` can be read two ways: as the longer team's own, or
+    as the player ``alice`` of the shorter. Each address should have one
+    reading, so storage refuses the pair, whichever name comes second. The
+    same name twice is not a clash: that is "taken".
     """
     return a != b and (a.endswith(f"-{b}") or b.endswith(f"-{a}"))
 
@@ -199,6 +229,8 @@ def validate_slug(slug: str) -> str:
 
 def validate_alias(alias: str) -> str:
     """Return ``alias`` folded, or raise AddressError."""
+    if alias is not None and not isinstance(alias, str):
+        raise AddressError("Address name must be text.")
     alias = _fold((alias or "").strip())
     if not alias:
         raise AddressError("Address name is required.")

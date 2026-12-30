@@ -40,8 +40,10 @@ from ._shared import (
 )
 
 addresses = import_server_module("mail.addresses")
+document_checks = import_server_module("document_checks")
 directory_mod = import_server_module("mail.directory")
 inbound_mod = import_server_module("mail.inbound")
+limits = import_server_module("mail.limits")
 relay = import_server_module("mail.relay")
 rewrite = import_server_module("mail.rewrite")
 transport_mod = import_server_module("mail.transport")
@@ -64,8 +66,21 @@ def _require_directory(team_id: str) -> Dict[str, Any]:
     return directory
 
 
+def _settle(body: Dict[str, Any]) -> None:
+    """Make what a coach sent something that can be stored and sent back, in
+    place, or refuse it (400), like every other document (document_checks.py)."""
+    try:
+        document_checks.check_depth(body)
+    except document_checks.Refused as refused:
+        raise HTTPException(status_code=400, detail=refused.detail)
+    document_checks.settle(body)
+
+
 def _bad_request(exc: Exception) -> HTTPException:
-    return HTTPException(status_code=400, detail=str(exc))
+    """400 with the reason; 403 when it is that there are already as many as
+    there may be, as for every other count (quotas.py)."""
+    full = isinstance(exc, mail_storage.DirectoryFull)
+    return HTTPException(status_code=403 if full else 400, detail=str(exc))
 
 
 # =============================================================================
@@ -126,6 +141,7 @@ async def patch_team_mail_list(
 ):
     _require_team(team_id)
     _require_directory(team_id)
+    _settle(updates)
     try:
         settings = update_mail_list(team_id, kind, updates)
     except ValueError as exc:
@@ -145,6 +161,7 @@ async def create_mail_contact(
 ):
     _require_team(team_id)
     _require_directory(team_id)
+    _settle(contact)
     if contact.get("alias"):
         try:
             contact["alias"] = addresses.validate_alias(contact["alias"])
@@ -165,6 +182,7 @@ async def patch_mail_contact(
 ):
     _require_team(team_id)
     _require_directory(team_id)
+    _settle(updates)
     if updates.get("alias"):
         try:
             updates["alias"] = addresses.validate_alias(updates["alias"])
@@ -224,6 +242,7 @@ async def create_mail_event(
     copied onto the list right away."""
     _require_team(team_id)
     _require_directory(team_id)
+    _settle(event)
     try:
         record = add_mail_event(team_id, event)
     except (ValueError, addresses.AddressError) as exc:
@@ -244,6 +263,7 @@ async def patch_mail_event(
 ):
     _require_team(team_id)
     _require_directory(team_id)
+    _settle(updates)
     try:
         record = update_mail_event(team_id, event_id, updates)
     except (ValueError, addresses.AddressError) as exc:
@@ -288,6 +308,7 @@ async def create_mail_event_contact(
     (a name and the parents' addresses) is one form."""
     _require_team(team_id)
     _require_directory(team_id)
+    _settle(contact)
     guardian_emails = contact.pop("guardianEmails", None)
     try:
         record = add_mail_event_contact(team_id, event_id, contact)
@@ -317,6 +338,7 @@ async def patch_mail_event_contact(
 ):
     _require_team(team_id)
     _require_directory(team_id)
+    _settle(updates)
     try:
         record = update_mail_event_contact(team_id, event_id, contact_id, updates)
     except KeyError:
@@ -354,11 +376,13 @@ async def list_quarantine(team_id: str, user: dict = Depends(require_team_coach(
 @router.get("/api/teams/{team_id}/mail/quarantine/{item_id}")
 async def get_quarantine_item(team_id: str, item_id: str, user: dict = Depends(require_team_coach("team_id"))):
     _require_team(team_id)
-    found = get_mail_quarantine(team_id, item_id)
+    # Reading a message and finding the text in its MIME is work in
+    # proportion to its size, so it is done off the server's one event loop.
+    found = await run_in_threadpool(get_mail_quarantine, team_id, item_id)
     if found is None:
         raise HTTPException(status_code=404, detail="Held message not found")
     item, raw = found
-    return {**item, "preview": rewrite.text_preview(raw)}
+    return {**item, "preview": await run_in_threadpool(rewrite.text_preview, raw)}
 
 
 @router.post("/api/teams/{team_id}/mail/quarantine/{item_id}/release")
@@ -368,13 +392,22 @@ async def release_quarantine_item(
     user: dict = Depends(require_team_coach("team_id")),
 ):
     """Deliver a held message. ``addSender`` ({kind, name, playerIds?})
-    also adds the sender to the directory first."""
+    also adds the sender to the directory first; the address added is the
+    held message's own From address, whatever else the request names.
+
+    409 when the message cannot be delivered as things stand (its list is
+    off or gone, a sending limit is reached, the sender cannot be added):
+    ``detail`` says why, and the message stays held."""
     _require_team(team_id)
     _require_directory(team_id)
+    if addSender is not None:
+        _settle(addSender)
     try:
         results = await run_in_threadpool(relay.release_quarantine, team_id, item_id, add_sender=addSender)
     except KeyError:
         raise HTTPException(status_code=404, detail="Held message not found")
+    except relay.ReleaseRefused as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     except ValueError as exc:
         raise _bad_request(exc)
     except transport_mod.TransportError as exc:
@@ -441,10 +474,15 @@ async def send_mail_test(team_id: str, user: dict = Depends(require_team_coach("
     to_email = (profile.get("email") or user.get("email") or "").strip().lower()
     if not to_email:
         raise HTTPException(status_code=400, detail="Your account has no email address")
+    refusal = limits.test_message_refusal(user["id"])
+    if refusal:
+        sentence, seconds = refusal
+        raise HTTPException(status_code=429, detail=sentence, headers={"Retry-After": str(seconds)})
     try:
         provider_id = await run_in_threadpool(
             relay.send_test_message, team_id, to_email, profile.get("displayName") or to_email)
     except transport_mod.TransportError as exc:
+        limits.test_message_not_sent(user["id"])
         raise HTTPException(status_code=502, detail=f"Could not send: {exc}")
     return {"status": "sent", "to": to_email, "providerId": provider_id,
             "transport": transport_mod.get_transport().name}
@@ -458,12 +496,12 @@ async def send_mail_test(team_id: str, user: dict = Depends(require_team_coach("
 async def dev_inbound(request: Request, to: Optional[str] = Query(default=None)):
     """Process a raw RFC 822 message body exactly like a queue delivery.
 
-    Available only when the API runs with auth disabled (a dev backend) or
-    in debug mode — never in production, which has both off. ``to`` is an
-    optional comma-separated envelope recipient list; without it the To/Cc
-    headers are used.
+    Available only when the API runs with sign-in turned off (a dev
+    backend), and on no other setting: a server that asks who is calling
+    does not have this route. ``to`` is an optional comma-separated envelope
+    recipient list; without it the To/Cc headers are used.
     """
-    if auth_required() and not config.DEBUG:
+    if auth_required():
         raise HTTPException(status_code=404, detail="Not found")
     raw = await request.body()
     if not raw.strip():
@@ -479,7 +517,7 @@ async def dev_event(request: Request):
     Bounce, Complaint or Reject event as JSON) exactly like a queue
     delivery. Same gate as ``/api/mail/dev/inbound``: dev backends only.
     Received notifications are refused here; they need the stored message."""
-    if auth_required() and not config.DEBUG:
+    if auth_required():
         raise HTTPException(status_code=404, detail="Not found")
     body = (await request.body()).decode("utf-8", "replace")
     note = inbound_mod.parse_notification(body)

@@ -134,6 +134,10 @@ def ensure_player_aliases(team_id: str) -> List[Dict[str, Any]]:
     taken.append(directory["slug"])
     # In the subdomain spelling an alias and an event name share a namespace.
     taken.extend(e["slug"] for e in directory.get("events") or [] if e.get("slug"))
+    # And an address that is an event list's already (any team's) is nobody's
+    # to be given: storage would refuse it, and with it every other player.
+    ending = f"-{directory['slug']}"
+    taken.extend(local[:-len(ending)] for local in storage.list_mail_event_locals() if local.endswith(ending))
     have = {c["playerIds"][0] for c in directory["contacts"]
             if c["kind"] == "player" and c.get("playerIds")}
     plan = []
@@ -162,10 +166,11 @@ def team_addresses(directory: Dict[str, Any], domain: Optional[str] = None) -> D
 
 
 def list_members_view(kind: str, contacts: List[Dict[str, Any]], alias: Optional[str] = None,
-                      event: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
-    """Who a list currently delivers to, for the admin screen."""
+                      event: Optional[Dict[str, Any]] = None, blocked=None) -> List[Dict[str, Any]]:
+    """Who a list currently delivers to, for the admin screen. ``blocked``
+    are the addresses that get none of the team's mail (policy.team_blocked)."""
     from . import policy
-    expanded = policy.recipients_for(kind, contacts, alias=alias, event=event) or []
+    expanded = policy.recipients_for(kind, contacts, alias=alias, event=event, blocked=blocked) or []
     return [{"id": c["id"], "name": c["name"], "email": c["email"], "kind": c["kind"]} for c in expanded]
 
 
@@ -192,10 +197,13 @@ def event_view(directory: Dict[str, Any], event: Dict[str, Any], contacts: List[
                domain: Optional[str] = None) -> Dict[str, Any]:
     """One event list as the admin screen renders it: the record plus its
     address and who it reaches right now."""
+    from . import policy
+    marks = policy.team_marks(directory, contacts)
     return {
         **event,
+        "contacts": [policy.with_marks(c, marks) for c in event.get("contacts") or []],
         "address": preferred_address("event", directory["slug"], event["slug"]),
-        "recipients": list_members_view("event", contacts, event=event),
+        "recipients": list_members_view("event", contacts, event=event, blocked=set(marks)),
     }
 
 
@@ -280,11 +288,14 @@ def directory_view(team_id: str) -> Dict[str, Any]:
             "address": preferred_address("player", directory["slug"], contact["alias"]) if contact else None,
         })
 
+    from . import policy
+    marks = policy.team_marks(directory, contacts)
+    blocked = set(marks)
     lists = {}
     for kind in LIST_ORDER:
         settings = dict(directory["lists"].get(kind) or {})
         settings["address"] = preferred_address(kind, directory["slug"])
-        settings["recipients"] = list_members_view(kind, contacts)
+        settings["recipients"] = list_members_view(kind, contacts, blocked=blocked)
         lists[kind] = settings
     player_settings = dict(directory["lists"].get("player") or {})
     player_settings["address"] = address_patterns(directory["slug"])["playerPattern"]
@@ -301,7 +312,9 @@ def directory_view(team_id: str) -> Dict[str, Any]:
         "displayName": directory["displayName"],
         "addresses": team_addresses(directory, domain),
         "lists": lists,
-        "contacts": contacts,
+        # A coach comes from the team's members and is no entry to clear a
+        # mark on; the entry that has the mark shows it.
+        "contacts": [c if c.get("derived") else policy.with_marks(c, marks) for c in contacts],
         "roster": roster_out,
         "members": members,
         "events": events,
@@ -380,6 +393,9 @@ def lookup_address(team_id: str, email: str) -> Dict[str, Any]:
     names = {p["id"]: p["name"] for p in roster_players(team_id)}
 
     carriers = [c for c in contacts if email in policy.contact_addresses(c)]
+    # An address with a hard bounce or a complaint on record gets none of the
+    # team's mail, whichever of its entries the mark is kept on.
+    blocked = policy.team_blocked(directory, contacts)
     active = policy.find_contacts_by_email(contacts, email)
     sender_kinds = sorted({c["kind"] for c in active})
     out_contacts = []
@@ -395,7 +411,7 @@ def lookup_address(team_id: str, email: str) -> Dict[str, Any]:
             "addressCount": len(held),
             "playerNames": [names.get(pid, pid) for pid in (c.get("playerIds") or [])],
             "alias": c.get("alias"),
-            "deliverable": email in policy.deliverable_addresses(c),
+            "deliverable": email in policy.deliverable_addresses(c) and email not in blocked,
         })
 
     lists = directory.get("lists") or {}
@@ -407,7 +423,7 @@ def lookup_address(team_id: str, email: str) -> Dict[str, Any]:
             continue
         if active and policy.may_post(settings, sender_kinds):
             may_post.append(kind)
-        expanded = policy.recipients_for(kind, contacts) or []
+        expanded = policy.recipients_for(kind, contacts, blocked=blocked) or []
         if any(e["email"] == email for e in expanded):
             receives.append(kind)
 
@@ -417,7 +433,7 @@ def lookup_address(team_id: str, email: str) -> Dict[str, Any]:
         for c in contacts:
             if c.get("kind") != "player" or not c.get("alias"):
                 continue
-            expanded = policy.recipients_for("player", contacts, alias=c["alias"]) or []
+            expanded = policy.recipients_for("player", contacts, alias=c["alias"], blocked=blocked) or []
             if any(e["email"] == email for e in expanded):
                 player_id = (c.get("playerIds") or [None])[0]
                 player_addresses.append({
@@ -442,7 +458,7 @@ def lookup_address(team_id: str, email: str) -> Dict[str, Any]:
         ev_carriers = [c for c in ev_contacts if email in policy.contact_addresses(c)]
         members = policy.event_members(ev, contacts)
         member_addresses = {a for c in members for a in policy.contact_addresses(c)}
-        expanded = policy.recipients_for("event", contacts, event=ev) or []
+        expanded = policy.recipients_for("event", contacts, event=ev, blocked=blocked) or []
         ev_receives = any(e["email"] == email for e in expanded)
         ev_active = policy.find_contacts_by_email(contacts + ev_contacts, email)
         ev_kinds = sorted({c["kind"] for c in ev_active})
@@ -466,7 +482,7 @@ def lookup_address(team_id: str, email: str) -> Dict[str, Any]:
                 "addressIndex": policy.contact_addresses(c).index(email) + 1,
                 "addressCount": len(policy.contact_addresses(c)),
                 "playerNames": [ev_names.get(pid, pid) for pid in (c.get("playerIds") or [])],
-                "deliverable": email in policy.deliverable_addresses(c),
+                "deliverable": email in policy.deliverable_addresses(c) and email not in blocked,
             } for c in ev_carriers],
         })
 

@@ -28,15 +28,17 @@ this module only enforces uniqueness and shape.
 """
 import json
 import logging
+import os
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from . import tombstones
 from ._config import config
 from .file_utils import atomic_write_json, entity_lock
+from .index_storage import is_valid_id
 from .json_index import JsonIndex
 
 logger = logging.getLogger(__name__)
@@ -99,6 +101,39 @@ def _quarantine_dir(team_id: str) -> Path:
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(5)}"
+
+
+def _whole(value: Any) -> Any:
+    """A record with every text in it whole (``addresses.whole_text``)."""
+    if isinstance(value, str):
+        return _addresses.whole_text(value)
+    if isinstance(value, list):
+        return [_whole(v) for v in value]
+    if isinstance(value, dict):
+        return {_whole(k): _whole(v) for k, v in value.items()}
+    return value
+
+
+def _read_record(line) -> Any:
+    """What a stored line or file of JSON holds, as it can be answered to
+    the app. Half a character is written down as an escape like any other
+    character, and only on the way out does it turn out to be no text: so a
+    record that has one is mended here, whenever it was written."""
+    record = json.loads(line)
+    return _whole(record) if (b"\\ud" if isinstance(line, bytes) else "\\ud") in line else record
+
+
+def _append_record(path: Path, record: Dict[str, Any]) -> None:
+    """Add one record to a file of them, a line for each. It begins on a
+    line of its own whatever was written last: a line that stopped part-way
+    (a full disk) is one that no reader can use, and must not take this one
+    with it."""
+    with open(path, "ab+") as f:
+        size = f.seek(0, os.SEEK_END)
+        if size:
+            f.seek(size - 1)
+        line = json.dumps(_whole(record)) + "\n"
+        f.write((line if not size or f.read(1) == b"\n" else "\n" + line).encode("utf-8"))
 
 
 # ==========================================================================
@@ -261,7 +296,7 @@ def get_mail_directory(team_id: str) -> Optional[Dict[str, Any]]:
     if not path.exists():
         return None
     with open(path, "r") as f:
-        directory = json.load(f)
+        directory = _read_record(f.read())
     _normalize_directory(directory)
     return directory
 
@@ -275,6 +310,23 @@ def _normalize_directory(directory: Dict[str, Any]) -> None:
         event.setdefault("playerIds", [])
         for contact in event["contacts"]:
             normalize_contact(contact)
+
+
+class DirectoryFull(ValueError):
+    """There is as much of something in a team's directory as there may be.
+    The text names the limit and what to do."""
+
+
+def _check_size(directory: Dict[str, Any]) -> None:
+    """Refuse what a coach has entered when the directory as a whole is
+    larger with it than ``config.MAIL_MAX_DIRECTORY_KB``, and larger than it
+    was. Asked before anything is written, the index of addresses included;
+    not asked of a mark, a setting or anything that removes."""
+    most = config.MAIL_MAX_DIRECTORY_KB
+    size = len(json.dumps(directory, separators=(",", ":"))) if most else 0
+    if size > most * 1024 and size > _directory_file(directory["teamId"]).stat().st_size:
+        raise DirectoryFull(f"The team's directory is full: it can hold {most} KB of text. "
+                            "Remove what is no longer needed first.")
 
 
 def _save_directory(directory: Dict[str, Any]) -> None:
@@ -332,6 +384,19 @@ def update_mail_settings(team_id: str, *, slug: Optional[str] = None,
                 _claim_slug(index, slug, team_id)
                 # Event addresses carry the slug: cudo-states → cudo-mixed-states.
                 _sync_event_locals(index, team_id, slug, [e["slug"] for e in directory.get("events", [])])
+                # So do the players': alice-cudo → alice-cudo-mixed. None of
+                # them may come out as an event list's address, another
+                # team's or this one's: an event address is matched first.
+                # (Raising here leaves the index as it was.)
+                for contact in directory["contacts"]:
+                    alias = contact.get("alias")
+                    owner = (index.get("events") or {}).get(f"{alias}-{slug}") if alias else None
+                    if owner:
+                        mine = owner.get("team") == team_id and find_mail_event_by_slug(directory, owner.get("event"))
+                        whose = f"this team's {mine['name']} event list" if mine else "another team's event list"
+                        raise ValueError(
+                            f"With the address name \"{slug}\", {contact['name']}'s address would be the "
+                            f"address of {whose}; pick another name.")
             directory["slug"] = slug
         if display_name is not None:
             directory["displayName"] = display_name or directory["slug"]
@@ -390,7 +455,7 @@ def list_mail_directories() -> List[Dict[str, Any]]:
     for path in sorted(base.glob("*/directory.json")):
         try:
             with open(path, "r") as f:
-                directory = json.load(f)
+                directory = _read_record(f.read())
         except (json.JSONDecodeError, IOError):
             continue
         _normalize_directory(directory)
@@ -421,7 +486,7 @@ def update_mail_list(team_id: str, kind: str, updates: Dict[str, Any]) -> Dict[s
             elif field == "postPolicy":
                 if not isinstance(value, list) or not value:
                     raise ValueError("postPolicy must be a non-empty list.")
-                kinds = [str(v) for v in value]
+                kinds = list(dict.fromkeys(str(v) for v in value))
                 if "anyone" in kinds:
                     current["postPolicy"] = ["anyone"]
                 else:
@@ -469,11 +534,22 @@ def _clean_emails(value: Any) -> List[str]:
         address = part.strip().lower()
         if not address:
             continue
-        if not _EMAIL_RE.match(address):
-            raise ValueError(f"\"{part.strip()}\" is not a valid email address.")
+        if len(address) > _addresses.ADDRESS_MAX or not _EMAIL_RE.match(address):
+            raise ValueError(f"\"{part.strip()[:80]}\" is not a valid email address.")
         if address not in cleaned:
             cleaned.append(address)
+    most = config.MAIL_MAX_ADDRESSES_PER_CONTACT
+    if most and len(cleaned) > most:
+        raise ValueError(f"A contact can have {most} email addresses at most.")
     return cleaned
+
+
+def _clean_player_ids(value: Any) -> List[str]:
+    """The players a contact or an event list names, each once."""
+    ids = value or []
+    if not isinstance(ids, list) or not all(is_valid_id(i) for i in ids):
+        raise ValueError("playerIds must be a list of player ids.")
+    return list(dict.fromkeys(ids))
 
 
 def _clean_contact_updates(updates: Dict[str, Any]) -> Dict[str, Any]:
@@ -494,10 +570,7 @@ def _clean_contact_updates(updates: Dict[str, Any]) -> Dict[str, Any]:
         clean["emails"] = _clean_emails(raw)
         clean["email"] = clean["emails"][0] if clean["emails"] else None
     if "playerIds" in updates:
-        ids = updates["playerIds"] or []
-        if not isinstance(ids, list) or not all(isinstance(i, str) and i for i in ids):
-            raise ValueError("playerIds must be a list of player ids.")
-        clean["playerIds"] = list(dict.fromkeys(ids))
+        clean["playerIds"] = _clean_player_ids(updates["playerIds"])
     if "alias" in updates:
         alias = updates["alias"]
         clean["alias"] = str(alias).strip().lower() if alias else None
@@ -511,10 +584,10 @@ def _clean_contact_updates(updates: Dict[str, Any]) -> Dict[str, Any]:
             raise ValueError("optOut must be a list of list kinds.")
         bad = [k for k in opt if k not in LIST_KINDS]
         if bad:
-            raise ValueError(f"Unknown list kind(s) in optOut: {', '.join(bad)}")
+            raise ValueError(f"Unknown list kind(s) in optOut: {', '.join(map(str, bad))}")
         clean["optOut"] = list(dict.fromkeys(opt))
     if "notes" in updates:
-        notes = str(updates["notes"] or "").strip()
+        notes = _addresses.whole_text(updates["notes"]).strip()
         if len(notes) > 500:
             raise ValueError("Notes are too long (500 characters max).")
         clean["notes"] = notes
@@ -596,6 +669,12 @@ def _validate_contact(directory: Dict[str, Any], contact: Dict[str, Any],
                 raise ValueError(f"{shared[0]} is already in the directory as {other['name']}.")
 
 
+def _check_room(held: List[Any], most: int, what: str, of: str) -> None:
+    """Refuse one more entry when ``held`` is already at ``most`` (0: no limit)."""
+    if most and len(held) >= most:
+        raise DirectoryFull(f"{what} is full: it can hold {most} {of}. Remove one that is no longer needed first.")
+
+
 def add_mail_contact(team_id: str, contact: Dict[str, Any]) -> Dict[str, Any]:
     """Add a contact. ``contact`` carries any of CONTACT_FIELDS; ``kind`` and
     ``name`` are required. Returns the stored record (with id/timestamps)."""
@@ -624,8 +703,10 @@ def add_mail_contact(team_id: str, contact: Dict[str, Any]) -> Dict[str, Any]:
         directory = get_mail_directory(team_id)
         if directory is None:
             raise FileNotFoundError(team_id)
+        _check_room(directory["contacts"], config.MAIL_MAX_CONTACTS, "The team's directory", "contacts")
         _validate_contact(directory, record)
         directory["contacts"].append(record)
+        _check_size(directory)
         _save_directory(directory)
     return record
 
@@ -642,7 +723,8 @@ def get_mail_contact(team_id: str, contact_id: str) -> Optional[Dict[str, Any]]:
 
 def update_mail_contact(team_id: str, contact_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Edit a contact. ``{"bounces": None}`` (or the old ``{"bounce": None}``)
-    clears every recorded bounce so the addresses are delivered to again;
+    clears every recorded bounce so the addresses are delivered to again
+    (``_clear_marks``: also where another entry has the same address);
     nothing else may write bounce state."""
     clean = _clean_contact_updates(updates)
     _drop_erased_players(team_id, clean)
@@ -666,6 +748,9 @@ def update_mail_contact(team_id: str, contact_id: str, updates: Dict[str, Any]) 
             candidate["updatedAt"] = _now()
             contact.clear()
             contact.update(candidate)
+            if clear_bounce:
+                _clear_marks(directory, contact["emails"])
+            _check_size(directory)
             _save_directory(directory)
             return contact
     return None
@@ -697,9 +782,14 @@ def add_player_contacts(team_id: str, players: Iterable[Tuple[str, str, str]]) -
             raise FileNotFoundError(team_id)
         have = {c["playerIds"][0] for c in directory["contacts"]
                 if c["kind"] == "player" and c.get("playerIds")}
+        most = config.MAIL_MAX_CONTACTS
         for player_id, name, alias in players:
             if player_id in have or player_id in erased:
                 continue
+            if most and len(directory["contacts"]) >= most:
+                logger.warning("mail: the directory of %s is full (%d contacts); the players left get no address",
+                               team_id, most)
+                break
             record = {
                 "id": _new_id("mc"),
                 "kind": "player",
@@ -750,14 +840,12 @@ def _clean_event_updates(updates: Dict[str, Any]) -> Dict[str, Any]:
         clean["name"] = name
     if "eventId" in updates:
         value = updates["eventId"]
-        if value is not None and (not isinstance(value, str) or not value.strip()):
+        value = value.strip() if isinstance(value, str) else value
+        if value is not None and not is_valid_id(value):
             raise ValueError("eventId must be an event id or null.")
-        clean["eventId"] = value.strip() if value else None
+        clean["eventId"] = value
     if "playerIds" in updates:
-        ids = updates["playerIds"] or []
-        if not isinstance(ids, list) or not all(isinstance(i, str) and i for i in ids):
-            raise ValueError("playerIds must be a list of player ids.")
-        clean["playerIds"] = list(dict.fromkeys(ids))
+        clean["playerIds"] = _clean_player_ids(updates["playerIds"])
     for field in LIST_FIELDS:
         if field not in updates:
             continue
@@ -767,7 +855,7 @@ def _clean_event_updates(updates: Dict[str, Any]) -> Dict[str, Any]:
         elif field == "postPolicy":
             if not isinstance(value, list) or not value:
                 raise ValueError("postPolicy must be a non-empty list.")
-            kinds = [str(v) for v in value]
+            kinds = list(dict.fromkeys(str(v) for v in value))
             if "anyone" in kinds:
                 clean["postPolicy"] = ["anyone"]
             else:
@@ -849,11 +937,12 @@ def add_mail_event(team_id: str, event: Dict[str, Any]) -> Dict[str, Any]:
         for field in LIST_FIELDS:
             if field in clean:
                 record[field] = clean[field]
+        _check_room(directory["events"], config.MAIL_MAX_EVENTS, "The team's set of event lists", "event lists")
         _validate_event(directory, record)
-        with _slugs.update() as index:
-            _sync_event_locals(index, team_id, directory["slug"],
-                               [e["slug"] for e in directory["events"]] + [record["slug"]])
         directory["events"].append(record)
+        _check_size(directory)
+        with _slugs.update() as index:
+            _sync_event_locals(index, team_id, directory["slug"], [e["slug"] for e in directory["events"]])
         _save_directory(directory)
     return record
 
@@ -877,14 +966,14 @@ def update_mail_event(team_id: str, event_id: str, updates: Dict[str, Any]) -> O
             return None
         candidate = {**event, **clean}
         _validate_event(directory, candidate, exclude_id=event_id)
-        if candidate["slug"] != event["slug"]:
-            with _slugs.update() as index:
-                _sync_event_locals(index, team_id, directory["slug"],
-                                   [candidate["slug"] if e["id"] == event_id else e["slug"]
-                                    for e in directory["events"]])
+        renamed = candidate["slug"] != event["slug"]
         candidate["updatedAt"] = _now()
         event.clear()
         event.update(candidate)
+        _check_size(directory)
+        if renamed:
+            with _slugs.update() as index:
+                _sync_event_locals(index, team_id, directory["slug"], [e["slug"] for e in directory["events"]])
         _save_directory(directory)
         return event
 
@@ -972,9 +1061,11 @@ def add_mail_event_contact(team_id: str, event_id: str, contact: Dict[str, Any])
             "createdAt": _now(),
             "updatedAt": _now(),
         }
+        _check_room(event["contacts"], config.MAIL_MAX_EVENT_CONTACTS, "This event list", "contacts of its own")
         _validate_event_contact(event, record)
         event["contacts"].append(record)
         event["updatedAt"] = _now()
+        _check_size(directory)
         _save_directory(directory)
     return record
 
@@ -1007,7 +1098,10 @@ def update_mail_event_contact(team_id: str, event_id: str, contact_id: str,
             candidate["updatedAt"] = _now()
             contact.clear()
             contact.update(candidate)
+            if clear_bounce:
+                _clear_marks(directory, contact["emails"])
             event["updatedAt"] = _now()
+            _check_size(directory)
             _save_directory(directory)
             return contact
     return None
@@ -1047,6 +1141,26 @@ def remove_mail_event_contact(team_id: str, event_id: str, contact_id: str) -> b
 # Bounces and complaints
 # ==========================================================================
 
+def _clear_marks(directory: Dict[str, Any], emails: Iterable[str]) -> None:
+    """Take the marks of ``emails`` off every entry of the team's directory
+    and its event lists. A mark is about the address and stops the team's
+    mail to it whichever entry it is kept on (policy.team_blocked), so an
+    address a coach clears is clear on all of them."""
+    cleared = set(emails)
+    everyone = list(directory["contacts"]) + [c for e in directory.get("events", []) for c in e["contacts"]]
+    for contact in everyone:
+        marks = contact.get("bounces") or {}
+        if cleared & set(marks):
+            contact["bounces"] = {k: v for k, v in marks.items() if k not in cleared}
+            contact["updatedAt"] = _now()
+
+
+# A mark gives way only to one that weighs as much or more: a temporary
+# failure reported late does not lift a permanent one, and nothing but a
+# coach lifts a complaint.
+_BOUNCE_WEIGHT = {"soft": 1, "hard": 2, "complaint": 3}
+
+
 def record_mail_bounce(email: str, kind: str, detail: str = "",
                        provider_id: Optional[str] = None) -> Optional[int]:
     """Record a failure or complaint notice for one address of one send.
@@ -1059,14 +1173,19 @@ def record_mail_bounce(email: str, kind: str, detail: str = "",
     message, or a team's test message. For any other notice nothing is
     written and the answer is None.
 
-    For a send that counts, every contact with this address is marked, in
-    every team, and each of those teams' logs gets a line. Returns how many
-    contacts were marked; 0 when nobody keeps the address as a contact (a
-    coach's own address, taken from the team's members).
+    For a send that counts, the team whose send it was marks every contact
+    of its own that has this address (its event lists' contacts included),
+    and its log gets a line. No other team is touched: what one team's mail
+    met at an address says nothing about another team's. Returns how many
+    of the team's contacts have the address; 0 when none does (a coach's own
+    address, taken from the team's members).
 
     ``kind`` is ``hard`` (permanent bounce), ``soft`` (transient) or
-    ``complaint``. Hard bounces and complaints stop delivery to the address
-    until a coach clears them (policy.py); soft ones are informational.
+    ``complaint``. Hard bounces and complaints stop the team's mail to the
+    address until a coach clears them (policy.py); soft ones are
+    informational. A mark already standing is replaced only by one that
+    weighs as much or more (``_BOUNCE_WEIGHT``); the log line is written
+    either way.
 
     When a relayed log row carries ``provider_id``, the bounce row is tied
     to that row (``relayedId``, and the row's list and subject), which is
@@ -1074,43 +1193,47 @@ def record_mail_bounce(email: str, kind: str, detail: str = "",
     message itself.
     """
     email = _addresses.normalize_email(email or "")
-    if not find_mail_send_to(provider_id, email):
+    team_id = find_mail_send_to(provider_id, email)
+    if not team_id:
         return None
-    touched = 0
-    for directory in list_mail_directories():
-        team_id = directory["teamId"]
-        with entity_lock(f"mail:{team_id}"):
-            directory = get_mail_directory(team_id)
-            if directory is None:
+    found = 0
+    with entity_lock(f"mail:{team_id}"):
+        directory = get_mail_directory(team_id)
+        if directory is None:
+            return 0
+        relayed = find_mail_log_by_provider(team_id, provider_id)
+        record = {"at": _now(), "kind": kind, "detail": detail[:200]}
+        if relayed:
+            record["subject"] = relayed.get("subject") or ""
+            record["relayedId"] = relayed.get("id")
+        changed = False
+        everyone = list(directory["contacts"]) + [c for e in directory.get("events", []) for c in e["contacts"]]
+        for contact in everyone:
+            if email not in (contact.get("emails") or []):
                 continue
-            relayed = find_mail_log_by_provider(team_id, provider_id)
-            record = {"at": _now(), "kind": kind, "detail": detail[:200]}
-            if relayed:
-                record["subject"] = relayed.get("subject") or ""
-                record["relayedId"] = relayed.get("id")
-            changed = False
-            everyone = list(directory["contacts"]) + [c for e in directory.get("events", []) for c in e["contacts"]]
-            for contact in everyone:
-                if email in (contact.get("emails") or []):
-                    contact.setdefault("bounces", {})[email] = dict(record)
-                    contact["updatedAt"] = _now()
-                    changed = True
-                    touched += 1
-            if changed:
-                _save_directory(directory)
-                append_mail_log(team_id, {
-                    "action": "bounce" if kind != "complaint" else "complaint",
-                    "list": relayed.get("list") if relayed else None,
-                    "from": email,
-                    "fromName": None,
-                    "subject": (relayed.get("subject") or "") if relayed else detail[:120],
-                    "detail": detail[:200],
-                    "recipients": 0,
-                    "reason": kind,
-                    "providerId": provider_id,
-                    "relayedId": relayed.get("id") if relayed else None,
-                })
-    return touched
+            found += 1
+            standing = (contact.get("bounces") or {}).get(email) or {}
+            if _BOUNCE_WEIGHT.get(standing.get("kind"), 0) > _BOUNCE_WEIGHT.get(kind, 0):
+                continue
+            contact.setdefault("bounces", {})[email] = dict(record)
+            contact["updatedAt"] = _now()
+            changed = True
+        if changed:
+            _save_directory(directory)
+        if found:
+            append_mail_log(team_id, {
+                "action": "bounce" if kind != "complaint" else "complaint",
+                "list": relayed.get("list") if relayed else None,
+                "from": email,
+                "fromName": None,
+                "subject": (relayed.get("subject") or "") if relayed else detail[:120],
+                "detail": detail[:200],
+                "recipients": 0,
+                "reason": kind,
+                "providerId": provider_id,
+                "relayedId": relayed.get("id") if relayed else None,
+            })
+    return found
 
 
 def find_mail_log_by_provider(team_id: str, provider_id: str, limit: int = 5000) -> Optional[Dict[str, Any]]:
@@ -1178,9 +1301,26 @@ def append_mail_log(team_id: str, entry: Dict[str, Any]) -> Dict[str, Any]:
         if not _team_dir(team_id).is_dir():
             return record
         log_dir.mkdir(exist_ok=True)
-        with open(path, "a") as f:
-            f.write(json.dumps(record) + "\n")
+        _append_record(path, record)
     return record
+
+
+def _lines_from_the_end(path: Path, block: int = 1 << 16) -> Iterable[bytes]:
+    """The lines of a file, last first, read a block at a time from its end,
+    so that the newest lines of a long file cost what they weigh and no more."""
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        position = f.tell()
+        rest = b""
+        while position > 0:
+            step = min(block, position)
+            position -= step
+            f.seek(position)
+            lines = (f.read(step) + rest).split(b"\n")
+            rest = lines[0]                 # may be the end of a line that starts further up
+            for line in reversed(lines[1:]):
+                yield line
+        yield rest
 
 
 def read_mail_log(team_id: str, limit: int = 100) -> List[Dict[str, Any]]:
@@ -1190,19 +1330,77 @@ def read_mail_log(team_id: str, limit: int = 100) -> List[Dict[str, Any]]:
         return []
     entries: List[Dict[str, Any]] = []
     for path in sorted(log_dir.glob("*.jsonl"), reverse=True):
-        with open(path, "r") as f:
-            lines = f.readlines()
-        for line in reversed(lines):
+        for line in _lines_from_the_end(path):
             line = line.strip()
             if not line:
                 continue
             try:
-                entries.append(json.loads(line))
-            except json.JSONDecodeError:
+                entries.append(_read_record(line))
+            except (ValueError, UnicodeDecodeError):
                 continue
             if len(entries) >= limit:
                 return entries
     return entries
+
+
+# A stored message is handed over again, or released, within the days the
+# queue or a hold keeps it, so what became of it before is in the newest
+# monthly files.
+_REPEAT_MONTHS = 2
+
+
+def mail_log_shows(team_id: str, message: str, list_key: str, actions: Iterable[str]) -> bool:
+    """Whether the activity log has a row for this stored message (the
+    relay's key for it) at this list, with one of ``actions``. Asked for
+    every message that arrives, so only a line that holds the key is read
+    as a row."""
+    log_dir = _log_dir(team_id)
+    if not message or not log_dir.exists():
+        return False
+    wanted, needle = set(actions), message.encode("utf-8")
+    for path in sorted(log_dir.glob("*.jsonl"), reverse=True)[:_REPEAT_MONTHS]:
+        for line in _lines_from_the_end(path):
+            if needle not in line:
+                continue
+            try:
+                entry = json.loads(line)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if (entry.get("messageKey") == message and entry.get("list") == list_key
+                    and entry.get("action") in wanted):
+                return True
+    return False
+
+
+# How far back the last messages of one sender are looked for.
+_SENDER_MONTHS = 12
+
+
+def last_mail_from(team_id: str, email: str, count: int) -> List[Dict[str, Any]]:
+    """The last ``count`` messages from an address that went out on the
+    team's lists, newest first: one row of the activity log for each,
+    however many lists it was sent to."""
+    log_dir = _log_dir(team_id)
+    if not email or count < 1 or not log_dir.exists():
+        return []
+    found: List[Dict[str, Any]] = []
+    seen, needle = set(), json.dumps(email).encode("utf-8")
+    for path in sorted(log_dir.glob("*.jsonl"), reverse=True)[:_SENDER_MONTHS]:
+        for line in _lines_from_the_end(path):
+            if needle not in line:
+                continue
+            try:
+                entry = json.loads(line)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            message = entry.get("messageKey") or entry.get("messageId") or entry.get("id")
+            if entry.get("from") != email or entry.get("action") not in ("relayed", "released") or message in seen:
+                continue
+            seen.add(message)
+            found.append(entry)
+            if len(found) == count:
+                return found
+    return found
 
 
 def _rewrite_log(team_id: str, keep, edit=None, *, dry_run: bool = False) -> Tuple[int, int]:
@@ -1301,8 +1499,7 @@ def _append_delivery(team_id: str, record: Dict[str, Any], *,
         if only_if is not None and not only_if():
             return None
         directory.mkdir(exist_ok=True)
-        with open(path, "a") as f:
-            f.write(json.dumps(record) + "\n")
+        _append_record(path, record)
     return record
 
 
@@ -1329,21 +1526,25 @@ def _read_delivery(team_id: str) -> List[Dict[str, Any]]:
                 if not line:
                     continue
                 try:
-                    records.append(json.loads(line))
+                    records.append(_read_record(line))
                 except json.JSONDecodeError:
                     continue
     return records
 
 
 def record_mail_sends(team_id: str, batches: Iterable[Dict[str, Any]], *,
-                      lists: Optional[Iterable[str]] = None) -> int:
+                      lists: Optional[Iterable[str]] = None,
+                      message: Optional[str] = None) -> int:
     """Remember who each provider call went to, so delivery events (which
     name a call's message id) can be laid against the recipients expected.
 
     ``batches`` is what ``transport.send_batches`` returns. ``lists`` is the
     list keys the send belongs to: a grouped player-alias relay makes one
     send per audience, and each alias's log row shows only its own.
-    Returns how many sends were recorded.
+    ``message`` names the stored message that was relayed (the relay's key
+    for it), which is how a second attempt at the same message finds who
+    already has it (``mail_sends_of``). Returns how many sends were
+    recorded.
     """
     lists = list(lists or [])
     recorded = 0
@@ -1352,14 +1553,75 @@ def record_mail_sends(team_id: str, batches: Iterable[Dict[str, Any]], *,
         to = [_addresses.normalize_email(a) for a in (batch.get("recipients") or []) if a]
         if provider_id in _UNTRACKED_IDS or not to:
             continue
-        if _append_delivery(team_id, {"event": "sent", "providerId": provider_id,
-                                      "to": to, "lists": lists}) is None:
+        record = {"event": "sent", "providerId": provider_id, "to": to, "lists": lists}
+        if message:
+            record["message"] = message
+        if _append_delivery(team_id, record) is None:
             continue
         _remember_send(provider_id, team_id)
         recorded += 1
     if recorded:
         purge_mail_delivery(team_id)
     return recorded
+
+
+def mail_sends_of(team_id: str, message: str, lists: Iterable[str]) -> List[Dict[str, Any]]:
+    """The sends on record for one message and any of ``lists`` in this team,
+    oldest first, each ``{"id": provider id, "recipients": [...]}`` as
+    ``transport.send_batches`` gives them. Empty for a message never relayed
+    here, and for one relayed under a transport whose sends are not recorded
+    (``_UNTRACKED_IDS``)."""
+    wanted = set(lists)
+    directory = _delivery_dir(team_id)
+    if not message or not directory.exists():
+        return []
+    found: List[Dict[str, Any]] = []
+    for path in sorted(directory.glob("*.jsonl"))[-_REPEAT_MONTHS:]:
+        with open(path, "r") as f:
+            for line in f:
+                # Asked for every message that arrives, so only a line that
+                # holds the key is read as a record.
+                if message not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if (record.get("event") == "sent" and record.get("message") == message
+                        and wanted & set(record.get("lists") or [])):
+                    found.append({"id": record.get("providerId"), "recipients": list(record.get("to") or [])})
+    return found
+
+
+def mail_sends_since(cutoff: datetime) -> List[Tuple[str, datetime, int]]:
+    """``(team, when, how many addresses)`` for every send on record since
+    ``cutoff``, every team. What the sending limits start from after a
+    restart (mail/limits.py). Only the months that can hold such a send are
+    opened."""
+    base = Path(MAIL_DIR)
+    if not base.exists():
+        return []
+    first_month = cutoff.strftime("%Y-%m")
+    out: List[Tuple[str, datetime, int]] = []
+    for team_dir in sorted(p for p in base.iterdir() if p.is_dir() and not p.name.startswith("_")):
+        directory = team_dir / "delivery"
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.jsonl")):
+            if path.stem < first_month:
+                continue
+            with open(path, "r") as f:
+                for line in f:
+                    if '"sent"' not in line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                        when = datetime.fromisoformat(record["at"])
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                    if record.get("event") == "sent" and when >= cutoff:
+                        out.append((team_dir.name, when, len(record.get("to") or [])))
+    return out
 
 
 def find_mail_send_team(provider_id: Optional[str]) -> Optional[str]:
@@ -1623,12 +1885,68 @@ def scrub_mail_delivery(team_id: str, emails: Iterable[str], *,
 # Quarantine
 # ==========================================================================
 
-def add_mail_quarantine(team_id: str, item: Dict[str, Any], raw: bytes) -> Dict[str, Any]:
+class MailStoreFull(Exception):
+    """Held mail is at its limit, for the team or for the whole server; the
+    message was not kept."""
+
+
+_MB = 1024 * 1024
+
+
+def _held(team_id: str) -> Tuple[int, int]:
+    """How many messages a team has held, and how many bytes they take."""
+    count = size = 0
+    try:
+        with os.scandir(_quarantine_dir(team_id)) as entries:
+            for entry in entries:
+                if entry.name.startswith("mq_") and entry.name.endswith(".eml"):
+                    count += 1
+                    size += entry.stat().st_size
+    except FileNotFoundError:
+        pass
+    return count, size
+
+
+def _held_elsewhere(team_id: str) -> int:
+    """The bytes of every other team's held mail together."""
+    if not MAIL_DIR.exists():
+        return 0
+    return sum(_held(path.name)[1] for path in MAIL_DIR.iterdir()
+               if path.is_dir() and not path.name.startswith("_") and path.name != team_id)
+
+
+def _held_full(count: int, size: int, elsewhere: int) -> str:
+    """What there would be too much of if a team held ``count`` messages of
+    ``size`` bytes together while the other teams hold ``elsewhere`` bytes:
+    their "number", their "size", or "" for neither (each limit 0: none).
+    ``config.MAIL_HELD_MB_RESERVED`` megabytes are a team's own, whatever
+    the others hold."""
+    most, most_mb, server_mb = (config.MAIL_MAX_HELD_MESSAGES, config.MAIL_MAX_HELD_MB,
+                                config.MAIL_MAX_HELD_MB_SERVER)
+    if most and count > most:
+        return "number"
+    if most_mb and size > most_mb * _MB:
+        return "size"
+    if server_mb and size > config.MAIL_HELD_MB_RESERVED * _MB and elsewhere + size > server_mb * _MB:
+        return "size"
+    return ""
+
+
+def add_mail_quarantine(team_id: str, item: Dict[str, Any], raw: bytes, *,
+                        gives_way: Optional[Callable] = None) -> Dict[str, Any]:
     """Hold a message. ``item`` is the metadata (list, from, subject, reason…);
     ``raw`` the full MIME. Returns the stored metadata with id/at.
 
     Nothing is held for a team with no mail folder (``append_mail_log``):
     the metadata is returned and nothing is written.
+
+    A held message is kept whole, as large as the mail provider accepts, so
+    what is kept has an end (``_held_full``): so many messages and megabytes
+    for a team, so many megabytes for all of them. Where this one does not
+    fit, ``gives_way`` is asked which others are to be discarded for it
+    (``mail/policy.py`` § gives_way). Raises MailStoreFull, with nothing
+    written and nothing discarded, when it is this one that is not to be
+    kept.
     """
     qdir = _quarantine_dir(team_id)
     record = {"id": _new_id("mq"), "at": _now(), "size": len(raw)}
@@ -1639,10 +1957,31 @@ def add_mail_quarantine(team_id: str, item: Dict[str, Any], raw: bytes) -> Dict[
     with entity_lock(f"mail-held:{team_id}"):
         if not _team_dir(team_id).is_dir():
             return record
+        count, size = _held(team_id)
+        elsewhere = _held_elsewhere(team_id)
+
+        def full(gone: List[Dict[str, Any]]) -> str:
+            return _held_full(count + 1 - len(gone), size + len(raw) - sum(int(g.get("size") or 0) for g in gone),
+                              elsewhere)
+
+        if full([]):
+            going = gives_way(list_mail_quarantine(team_id), record, full) if gives_way else None
+            if going is None:
+                raise MailStoreFull(team_id)
+            for held in going:
+                remove_mail_quarantine(team_id, held["id"])
+            logger.info("mail: %d held message(s) of %s discarded to make room for one", len(going), team_id)
         qdir.mkdir(exist_ok=True)
-        with open(qdir / f"{record['id']}.eml", "wb") as f:
-            f.write(raw)
-        atomic_write_json(qdir / f"{record['id']}.json", record)
+        body = qdir / f"{record['id']}.eml"
+        try:
+            with open(body, "wb") as f:
+                f.write(raw)
+            atomic_write_json(qdir / f"{record['id']}.json", record)
+        except BaseException:
+            # A message is held as two files or not at all: one without its
+            # record is on no list a coach sees, and would still be counted.
+            body.unlink(missing_ok=True)
+            raise
     return record
 
 
@@ -1654,7 +1993,7 @@ def list_mail_quarantine(team_id: str) -> List[Dict[str, Any]]:
     for path in qdir.glob("mq_*.json"):
         try:
             with open(path, "r") as f:
-                items.append(json.load(f))
+                items.append(_read_record(f.read()))
         except (json.JSONDecodeError, IOError):
             continue
     items.sort(key=lambda i: i.get("at", ""), reverse=True)
@@ -1668,9 +2007,16 @@ def get_mail_quarantine(team_id: str, item_id: str) -> Optional[Tuple[Dict[str, 
     if not meta.exists() or not raw.exists():
         return None
     with open(meta, "r") as f:
-        item = json.load(f)
+        item = _read_record(f.read())
     with open(raw, "rb") as f:
         return item, f.read()
+
+
+def mail_release_lock(team_id: str):
+    """The lock a team's held mail is delivered under (mail/relay.py), one
+    message at a time: of two requests for the same held message the second
+    waits, and then finds the message gone."""
+    return entity_lock(f"mail-release:{team_id}")
 
 
 def remove_mail_quarantine(team_id: str, item_id: str) -> bool:
@@ -1684,6 +2030,9 @@ def remove_mail_quarantine(team_id: str, item_id: str) -> bool:
 
 
 def purge_expired_quarantine(team_id: str, days: int = QUARANTINE_TTL_DAYS) -> int:
+    """Remove a team's held messages that are past their time. Returns how
+    many. A stored message whose record is missing (the server stopped
+    between the two files) goes by the date of its file."""
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     purged = 0
     for item in list_mail_quarantine(team_id):
@@ -1693,6 +2042,14 @@ def purge_expired_quarantine(team_id: str, days: int = QUARANTINE_TTL_DAYS) -> i
             continue
         if held_at < cutoff and remove_mail_quarantine(team_id, item["id"]):
             purged += 1
+    try:
+        for body in _quarantine_dir(team_id).glob("mq_*.eml"):
+            if (not body.with_suffix(".json").exists()
+                    and body.stat().st_mtime < cutoff.timestamp()):
+                body.unlink(missing_ok=True)
+                purged += 1
+    except OSError:
+        pass
     return purged
 
 

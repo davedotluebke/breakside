@@ -6,12 +6,13 @@ Recipients are always **envelope** recipients. The visible To: header is the
 list address; the individual members never see each other's addresses, and
 nothing in the message tells a recipient who else got it.
 """
+import inspect
 import json
 import logging
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from ._shared import config
 
@@ -26,7 +27,8 @@ class TransportError(RuntimeError):
     SQS path, leaves the message in the queue to retry."""
 
 
-def send_batches(transport, *, from_addr: str, recipients: Sequence[str], raw: bytes) -> List[Dict[str, Any]]:
+def send_batches(transport, *, from_addr: str, recipients: Sequence[str], raw: bytes,
+                 on_batch: Optional[Callable[[Dict[str, Any]], None]] = None) -> List[Dict[str, Any]]:
     """Send, and say which provider message id covers which recipients:
     ``[{"id": …, "recipients": […]}, …]``, one entry per provider call.
 
@@ -34,11 +36,23 @@ def send_batches(transport, *, from_addr: str, recipients: Sequence[str], raw: b
     event names the id of the call it belongs to, and SES takes at most 50
     recipients per call, so a list of 53 is two ids. A transport that only
     implements ``send`` (a test double) is one batch under the id it returns.
+
+    ``on_batch`` is called with each entry as soon as its provider call has
+    succeeded, so the caller can write down who has the message before the
+    next call is made: when a later call fails, the earlier ones are on
+    record and a second attempt does not send to those addresses again.
     """
     if hasattr(transport, "send_batches"):
-        return transport.send_batches(from_addr=from_addr, recipients=recipients, raw=raw)
-    sent_id = transport.send(from_addr=from_addr, recipients=recipients, raw=raw)
-    return [{"id": sent_id, "recipients": list(recipients)}]
+        if on_batch is not None and "on_batch" in inspect.signature(transport.send_batches).parameters:
+            return transport.send_batches(from_addr=from_addr, recipients=recipients, raw=raw, on_batch=on_batch)
+        batches = transport.send_batches(from_addr=from_addr, recipients=recipients, raw=raw)
+    else:
+        sent_id = transport.send(from_addr=from_addr, recipients=recipients, raw=raw)
+        batches = [{"id": sent_id, "recipients": list(recipients)}]
+    if on_batch is not None:
+        for batch in batches:
+            on_batch(batch)
+    return batches
 
 
 class NullTransport:
@@ -106,7 +120,8 @@ class SesTransport:
         batches = self.send_batches(from_addr=from_addr, recipients=recipients, raw=raw)
         return batches[0]["id"] if batches else "ses"
 
-    def send_batches(self, *, from_addr: str, recipients: Sequence[str], raw: bytes) -> List[Dict[str, Any]]:
+    def send_batches(self, *, from_addr: str, recipients: Sequence[str], raw: bytes,
+                     on_batch: Optional[Callable[[Dict[str, Any]], None]] = None) -> List[Dict[str, Any]]:
         # Deliberately no FromEmailAddress. When that parameter is set, SES
         # applies it over the raw message's From header, so the rewritten
         # '"Name via Coaches CUDO" <coaches-cudo@…>' reached inboxes as the bare
@@ -129,6 +144,8 @@ class SesTransport:
             except Exception as exc:  # noqa: BLE001 — botocore raises many types
                 raise TransportError(f"SES send failed from {from_addr}: {exc}") from exc
             batches.append({"id": response.get("MessageId") or "ses", "recipients": batch})
+            if on_batch is not None:
+                on_batch(batches[-1])
         return batches
 
 
