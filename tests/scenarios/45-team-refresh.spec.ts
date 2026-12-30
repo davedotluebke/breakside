@@ -561,6 +561,35 @@ test.describe('a refresh of the teams', () => {
     expect(await linesHere(page, teamId)).toEqual([]);
   });
 
+  // The dialog lists the lines as they were when it was opened. A line is not
+  // edited but made anew, so another coach's change moves the others up.
+  for (const [what, changed, left] of [
+    ['has another place by now', ['Zone: Alice', 'Deep: Alice'], ['Deep: Alice']],
+    ['was made anew meanwhile', ['Handlers: Alice', 'Zone: Alice, Bob'], ['Handlers: Alice', 'Zone: Alice, Bob']],
+  ]) {
+    test(`does not have another line deleted when the chosen one ${what}`, async ({ page }) => {
+      const teamId = await teamWithAlice(page);
+      const storeLines = (lines: string[]) => storeElsewhere(page, teamId, [], {
+        lines: lines.map(line => {
+          const [name, players] = line.split(': ');
+          return { name, players: players.split(', '), lastUsed: null };
+        }),
+      });
+      await storeLines(['Handlers: Alice', 'Zone: Alice']);
+      await refresh(page);
+      await page.click('.delete-line-button');
+      await page.check('#line-1');
+      await storeLines(changed as string[]);
+
+      await refresh(page);
+      await page.click('.delete-line-dialog .delete');
+      await expect(page.locator('.delete-line-dialog')).toHaveCount(0);
+      await everythingStored(page);
+      expect(await linesHere(page, teamId)).toEqual(left);
+      expect((await storedTeam(page, teamId)).lines.map((line: any) => `${line.name}: ${line.players.join(', ')}`)).toEqual(left);
+    });
+  }
+
   test.describe('while the settings of a team are open', () => {
     // Two pictures of one pixel.
     const RED = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mO4IycHAALyARlNudhnAAAAAElFTkSuQmCC';

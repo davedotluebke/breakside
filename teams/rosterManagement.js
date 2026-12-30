@@ -1102,7 +1102,10 @@ function showDeleteLineDialog() {
     const radioContainer = document.createElement('div');
     radioContainer.classList.add('delete-line-radio-container');
     
-    currentTeam.lines.forEach((line, index) => {
+    // The lines as they are listed here. A refresh can bring another coach's
+    // while the dialog is open, so Delete looks for the chosen one again.
+    const listed = [...currentTeam.lines];
+    listed.forEach((line, index) => {
         const radioDiv = document.createElement('div');
         radioDiv.classList.add('delete-line-radio-option');
         
@@ -1152,9 +1155,13 @@ function showDeleteLineDialog() {
     confirmButton.addEventListener('click', () => {
         const selectedRadio = dialog.querySelector('input[name="lineToDelete"]:checked');
         if (selectedRadio) {
-            const index = parseInt(selectedRadio.value);
-            currentTeam.lines.splice(index, 1);
-            storeLines();
+            const chosen = listed[parseInt(selectedRadio.value)];
+            const index = currentTeam.lines.findIndex(line =>
+                line.name === chosen.name && line.players.join() === chosen.players.join());
+            if (index !== -1) {
+                currentTeam.lines.splice(index, 1);
+                storeLines();
+            }
         }
         document.body.removeChild(overlay);
     });
