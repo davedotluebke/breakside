@@ -1345,14 +1345,18 @@ player row the name, alias, address, own emails and guardian names), and
 the hits are marked in place. The case it exists for is a parent entered
 as the second address on their partner's card: the row is named for
 someone else, so in a long list the address was invisible until a reply
-from it arrived. A query that is an address also calls
-`GET /api/teams/{id}/mail/lookup?email=`, which answers with the relay's
-own policy functions: the contacts carrying it (and its position among
-their addresses), the lists it may post to and the ones that deliver to it,
+from it arrived. A query that is an address also asks the server about it,
+which answers with the relay's own policy functions: the contacts carrying
+it (and its position among their addresses), the lists it may post to and
+the ones that deliver to it,
 the player addresses it is behind, the event lists it is on (a pickup
-parent exists only there), and any team member it belongs to. A
-sender's name in the activity log or on a held message is a button that
-puts their address into the search.
+parent exists only there), and any team member it belongs to. The route is
+`POST /api/teams/{id}/mail/lookup` with `{"email": …}`: a question and not
+a change, but a log of requests keeps the URL and never the body, and an
+address someone looked up has no place in such a log. The same route by GET
+with `?email=` gives the same answer; it is what the app still calls, and
+it can go once no app in use does. A sender's name in the activity log or
+on a held message is a button that puts their address into the search.
 
 **Policy order.** Loop guards (our own `X-Breakside-List`, `Precedence:
 list|bulk`, `Auto-Submitted`, mail from a list address) and automated-mail

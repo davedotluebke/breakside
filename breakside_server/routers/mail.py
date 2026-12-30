@@ -386,18 +386,33 @@ async def discard_quarantine_item(team_id: str, item_id: str, user: dict = Depen
 # Log and test
 # =============================================================================
 
-@router.get("/api/teams/{team_id}/mail/lookup")
+@router.post("/api/teams/{team_id}/mail/lookup")
 async def lookup_mail_address(
     team_id: str,
-    email: str = Query(min_length=3, max_length=254),
+    email: str = Body(min_length=3, max_length=254, embed=True),
     user: dict = Depends(require_team_coach("team_id")),
 ):
     """One address, explained: the contacts that carry it, which lists it
     may post to and which deliver to it, and any team member it belongs
-    to. Backs the directory search on the admin screen."""
+    to. Backs the directory search on the admin screen.
+
+    A question and not a change, asked by POST so that the address goes in
+    the request's body: a log of requests keeps the URL, query string and
+    all, and never the body."""
     _require_team(team_id)
     _require_directory(team_id)
     return directory_mod.lookup_address(team_id, email)
+
+
+@router.get("/api/teams/{team_id}/mail/lookup")
+async def lookup_mail_address_by_query(
+    team_id: str,
+    email: str = Query(min_length=3, max_length=254),
+    user: dict = Depends(require_team_coach("team_id")),
+):
+    """The same answer with the address in the query string, for an app
+    loaded before it asked by POST. It can go once no such app is in use."""
+    return await lookup_mail_address(team_id, email, user)
 
 
 @router.get("/api/teams/{team_id}/mail/log")
