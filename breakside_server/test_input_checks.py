@@ -1363,6 +1363,19 @@ class TestANameStoredWithHalfAPair:
             kept = json.dumps(stored(GAME_A1))
             assert "Zoe" not in kept and "Alice" in kept
 
+    def test_a_line_written_since_has_the_whole_form_and_is_found_too(self, client, world, zoe):
+        """The record is from before, and the team was saved after: a line
+        that has only the name has it whole, and nothing there gives the ID
+        with that form."""
+        from storage import erasure, team_storage
+        team = team_storage.get_team(TEAM_A)
+        lines = [{"name": "O line", "players": [self.CUT, "Alice"]}]
+        response = client.put(f"/api/teams/{TEAM_A}", **sent_by_hand({**team, "lines": lines}))
+        assert response.status_code == 200, response.text
+        assert team_storage.get_team(TEAM_A)["lines"][0]["players"] == ["Zoe \ufffd", "Alice"]
+        erasure.erase_player("Zoe-7f3a", allowed_teams=[TEAM_A], requested_by=COACH_A["id"])
+        assert team_storage.get_team(TEAM_A)["lines"][0]["players"] == ["Alice"]
+
     def test_their_games_can_be_saved_after_somebody_else_was_erased(self, client, world, zoe):
         from storage import erasure
         erasure.erase_player("Alice-7f3a", allowed_teams=[TEAM_A], requested_by=COACH_A["id"])

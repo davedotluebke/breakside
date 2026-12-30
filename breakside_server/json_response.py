@@ -8,10 +8,10 @@ there).
 
 New documents have both repaired on the way in (``document_checks.settle``).
 This is for what is stored already, for routes that store without that walk,
-and for an answer that repeats what a request held. The usual answer is written the usual way; only when that fails is the
-content written again, with every number that is not finite as null and the
-text escaped to ASCII, which JSON can always carry and a client reads back
-as the text it was.
+and for an answer that repeats what a request held. The usual answer is
+written the usual way; only when that fails is the content written again,
+with every number that is not finite as null and the text escaped to ASCII,
+which JSON can always carry and a client reads back as the text it was.
 """
 import json
 import logging

@@ -1667,11 +1667,14 @@ def _empty_counts() -> Dict[str, int]:
 def _record_names(stored: Optional[dict]) -> set:
     """The display names on a player record: the name and the nickname. The
     app renders ``nickname || name``, so each is a display name in its own
-    right and has to be matched and searched for like the other."""
-    return {
+    right and has to be matched and searched for like the other. A name that
+    was stored with half of a character pair in it counts in its whole form
+    as well: a document stored since has it in that one."""
+    names = {
         value for value in ((stored or {}).get("name"), (stored or {}).get("nickname"))
         if isinstance(value, str) and value
     }
+    return names | {tombstones.whole_text(name) for name in names}
 
 
 def erase_player(player_id: str, *, dry_run: bool = False,

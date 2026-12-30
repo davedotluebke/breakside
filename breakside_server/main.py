@@ -219,8 +219,8 @@ def _cors_headers_for_error(request: Request, allowed_origins=None) -> dict:
 @app.exception_handler(RequestValidationError)
 async def request_validation_handler(request: Request, exc: RequestValidationError):
     """FastAPI's own answer to a request in the wrong form, as it would give
-    it. It repeats the value that was wrong, so it is written the way every
-    other answer is (json_response.py)."""
+    it. It repeats the value that was wrong, which can be one that the plain
+    way has no form for (json_response.py)."""
     return SafeJSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
 
 
