@@ -588,7 +588,11 @@ async function initialize() {
             prepareSignInCheck();
             // With the reason, when a sign-in came back to this page and
             // signed nobody in: in the site's own words (signInReturn.js).
-            if (fromAddress?.message) showAuthMessage(fromAddress.message);
+            // Its place is below the forms, which on a phone is out of view.
+            if (fromAddress?.message) {
+                showAuthMessage(fromAddress.message);
+                authMessage.scrollIntoView({ block: 'center' });
+            }
         }
 
         // Listen for auth changes, to show who is signed in, and for nothing

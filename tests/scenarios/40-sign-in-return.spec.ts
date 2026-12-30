@@ -222,11 +222,14 @@ test.describe('The invite page and the confirm page', () => {
     expect(joined).toEqual([`Bearer ${tokenOf(SAM)}`]);
   });
 
-  test('the same with nobody signed in: the forms, the reason, and the invite kept', async ({ page }) => {
+  test('the same with nobody signed in: the forms, the reason in view, and the invite kept', async ({ page }) => {
+    // A phone: the reason stands below the forms, and those below the invite.
+    await page.setViewportSize({ width: 375, height: 667 });
     await setUp(page);
     const joined = await stubInvite(page);
     await page.goto(`/landing/join.html?code=ABCD1234&${API}#${THEIRS}`);
     await expect(page.locator('#authMessage')).toHaveText(NOT_ASKED_HERE);
+    await expect(page.locator('#authMessage')).toBeInViewport({ ratio: 1 });
     await expect(page.locator('#invitePreview')).toBeVisible();
     await expect(page.locator('#joinSection')).toBeHidden();
     await aMoment(page);
