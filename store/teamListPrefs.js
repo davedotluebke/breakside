@@ -5,7 +5,7 @@
  * The teams list shows pinned teams first, then everything else by when it
  * was last opened, newest first. Both facts are per device, not per account.
  * They live in localStorage under TEAM_LIST_PREFS_KEY and are wiped with the
- * rest of a coach's local data at sign-out (auth/auth.js LOCAL_DATA_KEYS):
+ * rest of a coach's local data at sign-out (auth/deviceData.js LOCAL_DATA_KEYS):
  * team ids embed team names, and the sign-out wipe promises the next coach
  * on a shared tablet sees none of the previous one's.
  *

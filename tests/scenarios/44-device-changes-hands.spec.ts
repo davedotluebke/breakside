@@ -1114,7 +1114,7 @@ test.describe('Sign Out in the app', () => {
     await page.click('#signOutBtn');
     await expect.poll(() => dialogs.length).toBe(1);
     expect(dialogs[0]).toContain('1 change has not synced to the cloud yet.');
-    expect(dialogs[0]).toContain('another tab of the app');
+    expect(dialogs[0]).toContain('It is from another tab of the app. Opening the app in a new tab first would let it sync.');
     expect(dialogs[0]).toContain('cannot be undone');
     // This page has no list with it in, and has not tried to send it.
     expect(dialogs[0]).not.toContain('View / Clear');
@@ -1131,6 +1131,28 @@ test.describe('Sign Out in the app', () => {
     expect(now.queue).toBeNull();
     expect(now.keptCopy.userId).toBe(idOf(SAM));
     expect(now.keptCopy.data[QUEUE_KEY]).toBe(QUEUE);
+  });
+
+  test('…and does not send its own first, which would write its own list over theirs', async ({ page }) => {
+    await setUp(page);
+    const dialogs = captureDialogs(page, { ok: false });
+    await aUsedDevice(page, { owner: idOf(SAM), session: SAM });
+    await page.goto(`/?${API}`);
+    await theTeamsScreen(page);
+    await expect(page.locator('#splashScreen')).toHaveCount(0, { timeout: 10_000 });
+    // One change of this page's own, and then what a second tab wrote.
+    await page.evaluate(async ([key, queue]) => {
+      const sync = await import('/store/sync.js' as string);
+      sync.addToSyncQueue('player', 'create', 'Wes-7a8b', { id: 'Wes-7a8b', name: 'Wes', number: 9 });
+      localStorage.setItem(key, queue);
+    }, [QUEUE_KEY, QUEUE]);
+
+    await page.click('#signOutBtn');
+    await expect.poll(() => dialogs.length).toBe(1);
+    expect(dialogs[0]).toContain('2 changes have not synced to the cloud yet.');
+    expect(dialogs[0]).toContain('1 of them is from another tab of the app.');
+    await expect(page.locator('#signOutBtn')).toBeEnabled();
+    expect((await device(page)).queue).toBe(QUEUE);
   });
 
   test('takes a second tab of the app along, and that one brings nothing back', async ({ page, context }) => {

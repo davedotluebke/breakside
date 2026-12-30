@@ -164,18 +164,39 @@ export function takeOverQuestion(unsynced, email, { nobodys = false } = {}) {
  * @returns {{waiting: number, setAside: number}}
  */
 export function storedChanges(storage, warn = () => {}) {
-    const lengthOf = (key) => {
-        try {
-            const raw = storage.getItem(key);
-            if (raw === null || raw === undefined) return 0;
-            const parsed = JSON.parse(raw);
-            return Array.isArray(parsed) ? parsed.length : 1;
-        } catch (e) {
-            warn(`Could not read ${key}; counting it as unsent work:`, e);
-            return 1;
-        }
+    return {
+        waiting: storedList(storage, SYNC_QUEUE_KEY, warn).length,
+        setAside: storedList(storage, DEAD_LETTER_KEY, warn).length,
     };
-    return { waiting: lengthOf(SYNC_QUEUE_KEY), setAside: lengthOf(DEAD_LETTER_KEY) };
+}
+
+/** A stored list of changes. One that cannot be read is taken for a list of one. */
+function storedList(storage, key, warn) {
+    try {
+        const raw = storage.getItem(key);
+        if (raw === null || raw === undefined) return [];
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [parsed];
+    } catch (e) {
+        warn(`Could not read ${key}; counting it as unsent work:`, e);
+        return [null];
+    }
+}
+
+/**
+ * Of the changes that wait on the device, how many a page's own queue does
+ * not have: another tab of the app has written them since that page read the
+ * list. The page must not write its queue before somebody was asked about
+ * them, because it writes the whole list.
+ *
+ * @param {Storage} storage
+ * @param {object[]} own - the page's queue (getSyncQueueItems() of store/sync.js)
+ * @param {function} [warn]
+ */
+export function waitingElsewhere(storage, own, warn = () => {}) {
+    const sign = (entry) => JSON.stringify([entry?.type, entry?.id, entry?.timestamp]);
+    const known = new Set(own.map(sign));
+    return storedList(storage, SYNC_QUEUE_KEY, warn).filter((entry) => !known.has(sign(entry))).length;
 }
 
 /**

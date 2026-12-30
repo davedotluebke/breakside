@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 import {
-    makeDeviceData, onArrival, takeOverQuestion, leaveQuestion, storedChanges, aboutSetAside,
+    makeDeviceData, onArrival, takeOverQuestion, leaveQuestion, storedChanges, waitingElsewhere, aboutSetAside,
     OWNER_KEY, NOBODY, LOCAL_DATA_KEYS, LEGACY_DATA_KEYS, PERSONAL_KEYS, SYNC_QUEUE_KEY, DEAD_LETTER_KEY,
     CLIPS_DATABASE, CLIPS_USED_KEY, SETTINGS_KEY, KEEP_CLIPS_SETTING,
 } from '../../auth/deviceData.js';
@@ -215,6 +215,24 @@ test('the two kinds of unsent work can be told apart', () => {
     assert.deepEqual(storedChanges(usedDevice()), { waiting: 0, setAside: 0 });
     assert.deepEqual(storedChanges(usedDevice({ unsynced: true })), { waiting: 2, setAside: 1 });
     assert.deepEqual(storedChanges(fakeStorage({ [SYNC_QUEUE_KEY]: '{not json', [DEAD_LETTER_KEY]: SET_ASIDE })), { waiting: 1, setAside: 1 });
+});
+
+test('a page can tell the changes another tab of the app wrote from its own', () => {
+    const entry = (id, timestamp, more = {}) => ({ type: 'game', id, timestamp, ...more });
+    const elsewhere = (stored, own) => waitingElsewhere(fakeStorage({ [SYNC_QUEUE_KEY]: JSON.stringify(stored) }), own);
+    assert.equal(waitingElsewhere(fakeStorage(), []), 0);
+    assert.equal(elsewhere([], [entry('g-1', 1)]), 0);
+    assert.equal(elsewhere([entry('g-1', 1)], []), 1);
+    // Its own, tried and failed meanwhile, is still its own.
+    assert.equal(elsewhere([entry('g-1', 1, { retryCount: 2 })], [entry('g-1', 1)]), 0);
+    // One here and one there is not the same as one.
+    assert.equal(elsewhere([entry('g-2', 1)], [entry('g-1', 1)]), 1);
+    assert.equal(elsewhere([entry('g-1', 1), entry('g-2', 2), entry('g-3', 3)], [entry('g-1', 1)]), 2);
+    // A later change of the same game, made in the other tab.
+    assert.equal(elsewhere([entry('g-1', 9)], [entry('g-1', 1)]), 1);
+    // What cannot be read is taken for something this page does not have.
+    assert.equal(waitingElsewhere(fakeStorage({ [SYNC_QUEUE_KEY]: '{not json' }), []), 1);
+    assert.equal(waitingElsewhere(fakeStorage({ [SYNC_QUEUE_KEY]: '[null]' }), []), 1);
 });
 
 test('what is said of changes that were set aside: which they are, and that they are not sent again', () => {
