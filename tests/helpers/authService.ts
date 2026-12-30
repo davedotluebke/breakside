@@ -33,6 +33,10 @@
  *                                    in; without it, 404
  *   anything else                    404, so a call nobody expected shows up
  *
+ * Every address is one account, with one id and one session, except
+ * SECOND_ACCOUNT, which is another: for specs where two people use one
+ * device.
+ *
  * With `requireToken`, sign-up, password sign-in, reset and resend behave
  * like a project that has its challenge switch on: a request without a
  * `captcha_token` is refused with 400 captcha_failed before anything else is
@@ -91,9 +95,14 @@ function json(route: Route, status: number, body: unknown) {
   });
 }
 
+/** The one address that is an account of its own; every other is the sample user. */
+export const SECOND_ACCOUNT = 'tara@example.org';
+
+const isSecond = (email: string) => email === SECOND_ACCOUNT;
+
 export function sampleUser(email: string) {
   return {
-    id: '00000000-0000-4000-8000-000000000001',
+    id: isSecond(email) ? '00000000-0000-4000-8000-000000000002' : '00000000-0000-4000-8000-000000000001',
     aud: 'authenticated',
     role: 'authenticated',
     email,
@@ -104,13 +113,14 @@ export function sampleUser(email: string) {
   };
 }
 
-function sessionFor(email: string) {
+/** The session the stand-in service gives the account with this address. */
+export function sessionFor(email: string) {
   return {
-    access_token: 'stub-access-token',
+    access_token: isSecond(email) ? 'stub-access-token-2' : 'stub-access-token',
     token_type: 'bearer',
     expires_in: 3600,
     expires_at: Math.floor(Date.now() / 1000) + 3600,
-    refresh_token: 'stub-refresh-token',
+    refresh_token: isSecond(email) ? 'stub-refresh-token-2' : 'stub-refresh-token',
     user: sampleUser(email),
   };
 }

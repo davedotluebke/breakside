@@ -256,30 +256,41 @@
                         no signal.
                     </p>
                     <p>
-                        The app's own <strong>Sign Out</strong> button removes that local copy
-                        from the device. If part of it had not reached the server yet, a backup
-                        of it stays in your browser's storage for up to a day, so that an
-                        accidental sign-out need not lose an unsynced game. The app has no button
-                        that brings the backup back: if you need it, <a href="#contact">write to
-                        us</a> before the day is up, and let nobody else sign in on that device
-                        in the meantime. The backup is discarded the next time the app is opened
-                        once it is a day old, or as soon as a different account signs in on the
-                        device.
+                        <strong>Signing out</strong> removes that local copy from the device,
+                        wherever you do it: with the app's own Sign Out button, with the one on
+                        the home page, or with <em>Use a different account</em> on an invite
+                        page. With it go the web address each team's icon was fetched from and
+                        when (kept under the team's internal ID, which contains the team's name),
+                        a feedback message you had started to type, and saved narration clips
+                        together with the setting that keeps them (see
+                        <a href="#narration">Voice narration</a>). If part of the copy had not
+                        reached the server yet, you are told how many changes and asked first,
+                        and a backup of the copy stays in your browser's storage for up to a
+                        day, so that an accidental sign-out need not lose an unsynced game. The
+                        app has no button that brings the backup back: if you need it,
+                        <a href="#contact">write to us</a> before the day is up, and let nobody
+                        else sign in on that device in the meantime. The backup is discarded the
+                        next time the app is opened once it is a day old, or as soon as a
+                        different account signs in on the device.
                     </p>
                     <p>
-                        Only that button does this. Signing out from the home page or from an
-                        invite page, or a session that ends without you signing out, leaves the
-                        local copy on the device. A few things stay after any sign-out, because
-                        they belong to the device and not to the account: your settings, the web
-                        address each team's icon was fetched from and when (kept under the team's
-                        internal ID, which contains the team's name), a feedback message you had
-                        started to type, and saved narration clips if you turned those on (see
-                        <a href="#narration">Voice narration</a>).
+                        A session that ends without you signing out (it ran out, or the account
+                        was signed out from somewhere else) leaves the local copy where it is,
+                        so that a coach at a field with no signal does not lose a game. The copy
+                        is kept for the account it was loaded for. When a different account
+                        opens the app on that device, the copy and the other things named above
+                        are removed before that account is shown anything. If the copy holds
+                        changes that never reached the server, that account is told so first,
+                        and can sign out again and leave them where they are. Your settings stay
+                        through all of this, because they belong to the device and not to an
+                        account.
                     </p>
                     <div class="docs-note">
-                        <strong>On a device you share</strong>, sign out with the app's Sign Out
-                        button. Clearing the site's data in the browser's settings removes
-                        everything.
+                        <strong>On a device you share</strong>, sign out when you are done. A
+                        local copy left on a device by an older version of the app, from before
+                        the app noted whose each copy is, counts as belonging to whichever
+                        account opens the app there next. Clearing the site's data in the
+                        browser's settings removes everything.
                     </div>
                 </div>
             </article>
@@ -515,11 +526,11 @@
                         shows this again.
                     </p>
                     <p>
-                        The setting and the clips belong to the device, not to your account:
-                        signing out does not remove them, and whoever uses the app on that
-                        device next can open them and would be recorded under the same setting.
-                        On a device you share, delete the clips and turn the setting off before
-                        you hand it on.
+                        Signing out deletes the saved clips and turns the setting off, and so
+                        does a different account opening the app on that device: the next person
+                        cannot open your clips and is not recorded under a setting they did not
+                        choose. A session that only runs out leaves both as they are until one
+                        of those two things happens.
                     </p>
                     <div class="docs-note">
                         A microphone on a sideline might pick up whoever is nearby: your players, the
@@ -1226,8 +1237,8 @@
                         time and time zone. The dialog names these above its Send button, and
                         <em>See exactly what is sent</em> there shows each value before you send.
                         What you type is kept on your device as a
-                        draft until it is sent. Breakside's server doesn't keep a copy of the
-                        message.
+                        draft until it is sent or you sign out. Breakside's server doesn't keep
+                        a copy of the message.
                     </p>
                     <p>
                         Developers can also use the

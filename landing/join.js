@@ -500,12 +500,31 @@ joinTeamBtn?.addEventListener('click', redeemInvite);
 // =============================================================================
 
 switchAccountBtn?.addEventListener('click', async () => {
+    const switchMessage = document.getElementById('switchMessage');
+    if (switchMessage) switchMessage.classList.add('hidden');
+    switchAccountBtn.disabled = true;
     try {
-        await supabaseClient.auth.signOut();
-        updateUIForUser(null);
-        prepareSignInCheck();
+        // Signing out here clears this device as signing out inside the app
+        // does (leaveDevice.js): the next account is to find nothing of this
+        // one's. False: there are changes on the device that never reached
+        // the server, and the visitor chose to stay signed in.
+        const left = await window.BREAKSIDE_LEAVE_DEVICE.signOutAndLeave({
+            userId: currentUser?.id || null,
+            signOut: () => supabaseClient.auth.signOut(),
+            signedIn: async () => !!(await supabaseClient.auth.getSession()).data?.session,
+        });
+        if (left) {
+            updateUIForUser(null);
+            prepareSignInCheck();
+        }
     } catch (error) {
         console.error('Sign out error:', error);
+        if (switchMessage) {
+            switchMessage.textContent = error.message || 'Failed to sign out';
+            switchMessage.classList.remove('hidden');
+        }
+    } finally {
+        switchAccountBtn.disabled = false;
     }
 });
 

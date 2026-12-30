@@ -4,7 +4,7 @@
  */
 import { expect, Page } from '@playwright/test';
 import { BACKEND_URL } from './constants';
-import { sampleUser } from './authService';
+import { sessionFor } from './authService';
 
 /** Type into a field the way a person does, replacing what is there. */
 export async function typeInto(page: Page, selector: string, text: string) {
@@ -33,13 +33,19 @@ export async function openLandingPage(page: Page) {
   await settled;
 }
 
+/** The name the sign-in library keeps its session under in this site's storage. */
+export async function sessionStorageKey(page: Page): Promise<string> {
+  const config = await (await page.request.get('/auth/config.js')).text();
+  const project = /https:\/\/([a-z0-9]+)\.supabase\.co/.exec(config)![1];
+  return `sb-${project}-auth-token`;
+}
+
 /**
  * A session the stand-in sign-in service knows, on this device before the
  * page loads: the visitor signed in here earlier.
  */
 export async function signedInAlready(page: Page, email = 'sam@example.org') {
-  const config = await (await page.request.get('/auth/config.js')).text();
-  const project = /https:\/\/([a-z0-9]+)\.supabase\.co/.exec(config)![1];
+  const key = await sessionStorageKey(page);
   await page.addInitScript(({ key, session }) => {
     try {
       // Once: a script like this runs again on every load of the page, and
@@ -49,15 +55,8 @@ export async function signedInAlready(page: Page, email = 'sam@example.org') {
       localStorage.setItem(key, JSON.stringify(session));
     } catch { /* about:blank */ }
   }, {
-    key: `sb-${project}-auth-token`,
-    session: {
-      access_token: 'stub-access-token',
-      refresh_token: 'stub-refresh-token',
-      token_type: 'bearer',
-      expires_in: 3600,
-      expires_at: Math.floor(Date.now() / 1000) + 3600,
-      user: sampleUser(email),
-    },
+    key,
+    session: sessionFor(email),
   });
 }
 

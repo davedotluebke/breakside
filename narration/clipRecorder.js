@@ -296,7 +296,7 @@ const narrationClipRecorder = (function() {
                             <strong>Nothing is uploaded.</strong> A clip leaves this device only if
                             you export it yourself from Advanced Settings › Saved clips. Clips are
                             trimmed automatically after 30 days or 200 MB, and you can delete them
-                            at any time.
+                            at any time. Signing out deletes them all and turns this off.
                         </p>
                         <p>
                             Because clips are kept rather than just streamed, anyone near the

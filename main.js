@@ -85,6 +85,7 @@ import { log } from './utils/logger.js';
 import './store/storageKeyMigration.js';
 import './auth/config.js';
 import './auth/signOutBackup.js';
+import './auth/deviceData.js';
 import './auth/captcha.js';
 import './auth/auth.js';
 import './auth/loginScreen.js';

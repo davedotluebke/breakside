@@ -760,15 +760,26 @@ googleSignInBtn?.addEventListener('click', async () => {
 // =============================================================================
 
 signOutBtn?.addEventListener('click', async () => {
+    clearAccountMessage();
+    signOutBtn.disabled = true;
     try {
-        const { error } = await supabaseClient.auth.signOut();
-        if (error) throw error;
-        
-        updateUIForUser(null);
-        
+        // What the app keeps on this device for the account goes with the
+        // session, as it does when signing out inside the app
+        // (leaveDevice.js). False: there are changes on the device that
+        // never reached the server, and the visitor chose to stay.
+        const left = await window.BREAKSIDE_LEAVE_DEVICE.signOutAndLeave({
+            userId: signedInUser?.id || null,
+            signOut: () => supabaseClient.auth.signOut(),
+            signedIn: async () => !!(await supabaseClient.auth.getSession()).data?.session,
+        });
+        if (left) updateUIForUser(null);
     } catch (error) {
         console.error('Sign out error:', error);
-        showAuthMessage(error.message || 'Failed to sign out');
+        // In the signed-in half of the panel: the other message line is in
+        // the half that is hidden while there is a session.
+        showAccountMessage(error.message || 'Failed to sign out');
+    } finally {
+        signOutBtn.disabled = false;
     }
 });
 
