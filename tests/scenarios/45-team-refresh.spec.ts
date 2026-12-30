@@ -191,7 +191,8 @@ test.describe('a refresh of the teams', () => {
     const teamId = await teamWithAlice(page);
     await addPlayer(page, 'Bob', '11', 'MMP');
     await everythingStored(page);
-    const answers = await holdAnswers(page, PLAYERS_LIST);
+    // This team's list, not that of another team this coach has.
+    const answers = await holdAnswers(page, new RegExp(`/api/teams/${teamId}/players$`));
 
     const refreshed = refresh(page);
     await answers.answered;
