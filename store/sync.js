@@ -227,9 +227,9 @@ const lastStoredAt = new Map();
 // Players taken off a team on this device, as `{teamId}:{playerId}`
 // (notePlayerTakenOff).
 const takenOffHere = new Set();
-// Players and teams erased on this device, by id. The server gives nobody an
-// erased id again, so an answer that lists one is from before.
-const erasedHere = new Set();
+// Teams erased on this device, by id. The server gives no team an erased id
+// again, so an answer that lists one is from before.
+const teamsErasedHere = new Set();
 
 // The queue sends nothing before this moment, on the performance.now() clock.
 // Set when a server asks for a wait (holdSyncQueueAsAsked); 0, or in the
@@ -329,6 +329,11 @@ function getPendingSyncCount() {
  */
 function hasPendingSync(type, id) {
     return syncQueue.some(item => item.type === type && item.id === id);
+}
+
+/** Note that a change to an entity made on this device is stored by now. */
+function noteStored(type, id) {
+    lastStoredAt.set(`${type}:${id}`, performance.now());
 }
 
 /**
@@ -583,7 +588,7 @@ async function processSyncQueue() {
             const superseded = syncQueue.some(qItem =>
                 qItem !== item && qItem.type === item.type && qItem.id === item.id);
             syncQueue = syncQueue.filter(qItem => qItem !== item);
-            lastStoredAt.set(`${item.type}:${item.id}`, performance.now());
+            noteStored(item.type, item.id);
             saveSyncQueue();
 
             // Clear _localOnly flag from local storage (and the pending
@@ -1107,7 +1112,12 @@ function clearLocalOnlyFlag(type, id) {
  *            localPlayers: number, deadLetter: number}}
  */
 function purgeErasedPlayerFromSync(playerId, playerNames) {
-    erasedHere.add(playerId);
+    // The erase took the player off every team, and that is stored by now.
+    for (const team of teams) {
+        notePlayerTakenOff(team.id, playerId);
+        noteStored('team', team.id);
+    }
+
     const result = purgePlayerFromQueue(syncQueue, playerId, playerNames);
     syncQueue = result.queue;
     saveSyncQueue();
@@ -1138,7 +1148,8 @@ function purgeErasedPlayerFromSync(playerId, playerNames) {
  * @returns {{dropped: number, localTeams: number, localGames: number, deadLetter: number}}
  */
 function purgeErasedTeamFromSync(teamId, gameIds = []) {
-    erasedHere.add(teamId);
+    teamsErasedHere.add(teamId);
+
     // Anything this device queued for the team's games counts too, even if the
     // caller could not name it — the payloads carry teamId.
     const known = new Set(gameIds || []);
@@ -2360,7 +2371,7 @@ async function syncUserTeams() {
         let playersCount = 0;
         
         for (const { team: serverTeam, role } of serverTeams) {
-            if (!serverTeam || !serverTeam.id || erasedHere.has(serverTeam.id)) continue;
+            if (!serverTeam || !serverTeam.id || teamsErasedHere.has(serverTeam.id)) continue;
             
             // Check if we have this team locally (by ID)
             const localTeamIndex = teams.findIndex(t => t.id === serverTeam.id);
@@ -2487,9 +2498,16 @@ async function syncUserTeams() {
 
                             // Merge players - add new ones, update existing ones
                             for (const serverPlayer of serverPlayers) {
-                                if (erasedHere.has(serverPlayer.id)) continue;
-
                                 let existingIndex = localTeam.teamRoster.findIndex(p => p.id === serverPlayer.id);
+
+                                if (existingIndex === -1
+                                        && takenOffHere.has(`${serverTeam.id}:${serverPlayer.id}`)
+                                        && answerMayPredateChange('team', serverTeam.id, playersAskedAt)) {
+                                    // Not a player this device has yet to
+                                    // learn of: taken off here, and the answer
+                                    // can be from before that.
+                                    continue;
+                                }
 
                                 if (existingIndex === -1) {
                                     // Unstable-id fallback: legacy rosters stored
@@ -2509,14 +2527,6 @@ async function syncUserTeams() {
                                         candidates[0].id = serverPlayer.id;
                                         teamPlayersUpdated++;
                                     }
-                                }
-
-                                if (existingIndex === -1
-                                        && takenOffHere.has(`${serverTeam.id}:${serverPlayer.id}`)
-                                        && answerMayPredateChange('team', serverTeam.id, playersAskedAt)) {
-                                    // Not a new player: taken off here, and
-                                    // the answer can be from before that.
-                                    continue;
                                 }
 
                                 if (existingIndex === -1) {
@@ -2929,7 +2939,7 @@ function clearSyncData() {
     localGames = newIdTable();
     lastStoredAt.clear();
     takenOffHere.clear();
-    erasedHere.clear();
+    teamsErasedHere.clear();
     
     // Clear from localStorage. The dead-letter list is part of this: each
     // quarantined entry is a full team/player/game payload — precisely the

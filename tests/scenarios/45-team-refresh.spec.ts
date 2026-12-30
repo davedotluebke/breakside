@@ -18,7 +18,15 @@ import { TEST_PARAMS, BACKEND_URL } from '../helpers/constants';
 import { createTeam, openEditRoster, addPlayer, backToStartGame } from '../helpers/app';
 import { coachHeaders } from '../helpers/controllerApi';
 
-const COACH = 'team-refresh-coach';
+/**
+ * Every run of a test has a coach of its own. The refresh asks for all of a
+ * coach's teams, and one coach for all tests would have those of the others.
+ */
+function coach() {
+  const { testId, repeatEachIndex, retry } = test.info();
+  return `team-refresh-${testId}-${repeatEachIndex}-${retry}`;
+}
+
 const TEAM_UPLOADS = /\/api\/teams$/;
 const TEAMS_LIST = /\/api\/auth\/teams$/;
 const PLAYERS_LIST = /\/api\/teams\/[^/]+\/players$/;
@@ -64,11 +72,11 @@ function withoutThePlayersList(page: Page) {
 
 /** A team with Alice on it, stored; the coach is on the roster screen. */
 async function teamWithAlice(page: Page) {
-  await page.goto(`/?${TEST_PARAMS}&testUserId=${COACH}`);
+  await page.goto(`/?${TEST_PARAMS}&testUserId=${coach()}`);
   await expect(page.locator('#selectTeamScreen')).toBeVisible({ timeout: 10_000 });
   await expect(page.locator('#splashScreen')).toHaveCount(0, { timeout: 10_000 });
   const uploaded = page.waitForRequest(r => TEAM_UPLOADS.test(r.url()) && r.method() === 'POST');
-  await createTeam(page, `Refresh Test Team ${Date.now().toString(36)}-${test.info().workerIndex}`);
+  await createTeam(page, 'Refresh Test Team');
   const teamId = (await uploaded).postDataJSON().id as string;
   await openEditRoster(page);
   await addPlayer(page, 'Alice', '7', 'FMP');
@@ -118,6 +126,14 @@ async function everythingStored(page: Page) {
     .toBe(0);
 }
 
+/** All that this device has stored of the team; nothing if it has no such team. */
+function keptHere(page: Page, teamId: string): Promise<string> {
+  return page.evaluate(id => {
+    const teams = JSON.parse(localStorage.getItem('teamsData') || '[]');
+    return JSON.stringify(teams.filter((t: any) => t.id === id));
+  }, teamId);
+}
+
 /** Name and number of everyone on the team, as this device has it. */
 function rosterHere(page: Page, teamId: string): Promise<string[]> {
   return page.evaluate(id => (window as any).teams.find((t: any) => t.id === id)
@@ -125,7 +141,7 @@ function rosterHere(page: Page, teamId: string): Promise<string[]> {
 }
 
 async function storedTeam(page: Page, teamId: string) {
-  const resp = await page.request.get(`${BACKEND_URL}/api/teams/${teamId}`, { headers: coachHeaders(COACH) });
+  const resp = await page.request.get(`${BACKEND_URL}/api/teams/${teamId}`, { headers: coachHeaders(coach()) });
   return resp.json();
 }
 
@@ -144,7 +160,7 @@ async function storeElsewhere(page: Page, teamId: string, players: { id: string 
   const updatedAt = new Date().toISOString();
   const playerIds = [...new Set([...team.playerIds, ...players.map(p => p.id)])];
   const store = async (kind: string, data: object) => {
-    const resp = await page.request.post(`${BACKEND_URL}/api/${kind}`, { headers: coachHeaders(COACH), data });
+    const resp = await page.request.post(`${BACKEND_URL}/api/${kind}`, { headers: coachHeaders(coach()), data });
     expect(resp.ok(), `${kind}: ${resp.status()}`).toBe(true);
   };
   for (const player of players) await store('players', { ...player, teamId, updatedAt });
@@ -210,26 +226,63 @@ test.describe('a refresh of the teams', () => {
     expect(await storedNames(page, teamId)).toEqual(['Alice', 'Charlie', 'Dana']);
   });
 
-  for (const [gone, leave] of [['taken off', takeOff], ['erased', erasePlayer]] as const) {
-    test(`does not put back a player from an answer from before they were ${gone}`, async ({ page }) => {
-      const teamId = await teamWithAlice(page);
-      await addPlayer(page, 'Bob', '11', 'MMP');
-      await everythingStored(page);
-      // This team's list, not that of another team this coach has.
-      const answers = await holdAnswers(page, new RegExp(`/api/teams/${teamId}/players$`));
+  test('does not put back a player from an answer from before the removal', async ({ page }) => {
+    const teamId = await teamWithAlice(page);
+    await addPlayer(page, 'Bob', '11', 'MMP');
+    await everythingStored(page);
+    const answers = await holdAnswers(page, PLAYERS_LIST);
 
-      const refreshed = refresh(page);
-      await answers.answered;
-      await leave(page, 'Bob');
-      await everythingStored(page);
-      answers.release();
+    const refreshed = refresh(page);
+    await answers.answered;
+    await takeOff(page, 'Bob');
+    await everythingStored(page);
+    answers.release();
 
-      expect((await refreshed).success).toBe(true);
-      expect(await rosterHere(page, teamId)).toEqual(['Alice 7']);
-    });
-  }
+    expect((await refreshed).success).toBe(true);
+    expect(await rosterHere(page, teamId)).toEqual(['Alice 7']);
+  });
 
-  test('does not bring back a team from an answer from before it was erased', async ({ page }) => {
+  test('does not bring back an erased player from an older list of players', async ({ page }) => {
+    const teamId = await teamWithAlice(page);
+    await addPlayer(page, 'Bob', '11', 'MMP');
+    await everythingStored(page);
+    const answers = await holdAnswers(page, PLAYERS_LIST);
+
+    const refreshed = refresh(page);
+    await answers.answered;
+    await erasePlayer(page, 'Bob');
+    // Someone else of that name joins. The old list must not make them the
+    // erased player either: the server would not keep them on the team.
+    await addPlayer(page, 'Bob', '12', 'MMP');
+    await everythingStored(page);
+    answers.release();
+    expect((await refreshed).success).toBe(true);
+    expect(await rosterHere(page, teamId)).toEqual(['Alice 7', 'Bob 12']);
+
+    await addPlayer(page, 'Charlie', '3', 'MMP');
+    await everythingStored(page);
+    expect(await storedNames(page, teamId)).toEqual(['Alice', 'Bob', 'Charlie']);
+  });
+
+  test('does not bring back an erased player from an older list of teams', async ({ page }) => {
+    const teamId = await teamWithAlice(page);
+    await addPlayer(page, 'Bob', '11', 'MMP');
+    await everythingStored(page);
+    // Another coach saved a line. A line lists its players by name.
+    await storeElsewhere(page, teamId, [], { lines: [{ name: 'Zone', players: ['Alice', 'Bob'] }] });
+    const answers = await holdAnswers(page, TEAMS_LIST);
+
+    const refreshed = refresh(page);
+    await answers.answered;
+    await erasePlayer(page, 'Bob');
+    answers.release();
+
+    expect((await refreshed).success).toBe(true);
+    expect(await keptHere(page, teamId)).toContain('Alice');
+    expect(await keptHere(page, teamId)).not.toContain('Bob');
+  });
+
+  test('does not bring back an erased team from an older list of teams', async ({ page }) => {
     const teamId = await teamWithAlice(page);
     const { name } = await storedTeam(page, teamId);
     await backToTeams(page);
@@ -242,8 +295,7 @@ test.describe('a refresh of the teams', () => {
     answers.release();
 
     expect((await refreshed).success).toBe(true);
-    const onDevice = await page.evaluate(() => localStorage.getItem('teamsData') || '');
-    expect(onDevice).not.toContain(teamId);
+    expect(await keptHere(page, teamId)).toBe('[]');
   });
 
   test('still takes over what another coach changed', async ({ page }) => {
