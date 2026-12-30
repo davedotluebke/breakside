@@ -510,9 +510,23 @@ nothing of it is evaluated on a page opened anywhere else; such a page is
 sent to `/`, which is a file and comes with the policy. The landing, join,
 docs and privacy pages are files too. The scenario spec serves unknown paths
 the way such an origin does and has a test for each half of the guard. A
-deployment can also see to it at the origin (an error page with no script in
-it, or the policy carried by a response-headers policy, which CloudFront adds
-to error answers as well); the app assumes neither.
+deployment can also see to it at the origin, in one of two ways; the app
+assumes neither. One is to carry the policy in a response-headers policy,
+which CloudFront adds to error answers as well. The other is to name
+`404.html` as the origin's error document in place of `index.html`. That page
+runs no script, loads nothing from another site (so it uses the device's own
+fonts) and names every file from the top of the site, because it is shown at
+whatever path was asked for; `tests/unit/notFoundPage.test.mjs` holds the
+page, and the stylesheets it links, to that, and the scenario spec shows the
+page answered at a path several folders deep. On such an origin a short link
+depends on the edge redirect (`scripts/cloudfront-short-links-function.js`),
+since the fallback that would have brought it to `/boot.js` is gone, and an
+old address under `/app/` shows the page and no longer the app: naming the
+page takes back what 2.34.0 gave those addresses. One case keeps the old
+behaviour. In a browser that has the app's service worker, a navigation the
+network does not answer in time is answered from the worker's store with the
+app's page, at any path, and `/boot.js` then sends a short link or an `/app/`
+address on as before.
 
 **What it allows.**
 

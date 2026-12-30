@@ -243,7 +243,7 @@ test('the API, the sign-in service and the narration socket are allowed as conne
 // Every HTML page the deploy publishes as part of the site. The mockups
 // under mockups/ are design prototypes, not part of it, and are not held to
 // this (they would not work under the policy).
-const PAGES = ['index.html', 'docs.html', 'privacy.html', 'landing/index.html', 'landing/join.html', 'landing/confirm.html'];
+const PAGES = ['index.html', 'docs.html', 'privacy.html', '404.html', 'landing/index.html', 'landing/join.html', 'landing/confirm.html'];
 
 test('the list of pages above is every page of the site', () => {
     const found = [];
