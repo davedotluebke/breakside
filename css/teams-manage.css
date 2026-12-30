@@ -2241,8 +2241,29 @@
     justify-content: flex-end;
 }
 
-.mail-player-row {
+/* The rows of this screen hold names, addresses and subjects of any length.
+   Where the longest word of a row has no room beside the buttons, these go
+   below it, and a word that is longer than the row breaks: no address makes
+   the page wider than a phone. "break-word", because "anywhere" would let
+   the words be squeezed beside the buttons, down to one letter a line. */
+#teamMailContent .member-item {
     flex-wrap: wrap;
+}
+
+#teamMailContent .member-info {
+    max-width: 100%;
+}
+
+#teamMailContent .member-details {
+    flex-basis: min-content;
+    min-width: 0;
+    overflow-wrap: break-word;
+}
+
+/* The badge beside the words ("Team manager") goes onto two lines before an
+   address breaks. */
+#teamMailContent .member-role {
+    flex-shrink: 9999;
 }
 
 .mail-player-form {
@@ -2278,6 +2299,7 @@
     color: var(--text-muted);
     margin-left: 4px;
     vertical-align: middle;
+    overflow-wrap: anywhere;   /* it can name an address */
 }
 
 .mail-flag-bad {
@@ -2387,14 +2409,8 @@
     vertical-align: middle;
 }
 
-/* A held message: its words beside its buttons while both have room, else
-   the buttons go below and each has the row's whole width. A subject or a
-   text can hold a word of any length, such as a link, so a long one breaks
-   instead of pushing the buttons off the screen. */
-.mail-held {
-    flex-wrap: wrap;
-}
-
+/* A held message says more than a name: it keeps a column for its sentences
+   beside the buttons, or these go below and each has the row's whole width. */
 .mail-held .member-info {
     flex: 1000 1 20em;
     min-width: 0;
@@ -2402,8 +2418,6 @@
 
 .mail-held .member-details {
     gap: 2px;
-    min-width: 0;
-    overflow-wrap: anywhere;
 }
 
 .mail-held .mail-contact-actions {
@@ -2470,10 +2484,6 @@
 }
 
 /* Inline editing on the Email Lists screen: fields save when you leave them */
-.mail-editable-row {
-    flex-wrap: wrap;
-}
-
 .mail-contact-editor {
     flex: 1 1 100%;
     margin-top: 10px;

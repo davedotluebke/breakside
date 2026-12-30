@@ -9,7 +9,9 @@
  * sees and presses.
  *
  * And the search box above the directory: an address typed into it is asked
- * about in a request's body, and is in no URL the page asks for.
+ * about in a request's body, and is in no URL the page asks for. And names,
+ * subjects and addresses of any length, which come from outside: none of them
+ * makes the page wider than its screen.
  *
  * The lists and the messages are the test backend's own. No mail service is
  * behind it, so nothing leaves this machine, and a message handed to it comes
@@ -335,5 +337,37 @@ test('a long address in the search box breaks in the lines that say nobody match
     expect(await page.evaluate(() => document.documentElement.scrollWidth), `the page at ${width}`).toBeLessThanOrEqual(width);
     const cutOff = await lines.evaluateAll(all => all.filter(line => line.scrollWidth > line.clientWidth).length);
     expect(cutOff, `lines with text beside their box at ${width}`).toBe(0);
+  }
+});
+
+test('an address too long for its row in the directory breaks there, and a short one stays on its line', async ({ page }) => {
+  await teamWithLists(page);                                    // with Nora, nora@example.com
+  const long = `${'practice'.repeat(6)}@example.com`;
+  expect(await mailRequest(page, '/contacts', 'POST', { kind: 'manager', name: 'Omar', emails: `omar@example.com, ${long}` })).toBe(200);
+  // The long one is marked, and with two addresses on a row the mark names its own.
+  await page.route(/\/mail$/, async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const response = await route.fetch();
+    const mail = await response.json();
+    mail.contacts.find((c: { name: string }) => c.name === 'Omar').bounces = { [long]: { kind: 'hard', at: '2026-12-29T18:00:00Z', count: 1 } };
+    return route.fulfill({ response, json: mail });
+  });
+  await openEmailLists(page);
+  const rows = page.locator('[data-section="directory"] .member-item');
+  await expect(rows.locator('.member-name')).toHaveText([/^Nora/, /^Omar/]);
+  await expect(rows.nth(1).locator('.mail-flag')).toContainText(long);
+  for (const width of [320, 375, 1024]) {
+    await page.setViewportSize({ width, height: 800 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), `the page at ${width}`).toBeLessThanOrEqual(width);
+    const outside = await rows.evaluateAll(all => all.flatMap(row => [...row.querySelectorAll('.member-role, .mail-flag, button')]
+      .filter(part => part.getBoundingClientRect().right > row.getBoundingClientRect().right)
+      .map(part => `${row.querySelector('.member-name')!.firstChild!.textContent!.trim()}: ${part.textContent!.trim() || part.getAttribute('data-action')}`)));
+    expect(outside, `what is outside its row at ${width}`).toEqual([]);
+    const lines = await rows.first().locator('.member-email').evaluate((address) => {
+      const text = document.createRange();
+      text.selectNodeContents(address);
+      return text.getClientRects().length;
+    });
+    expect(lines, `the lines of the short address at ${width}`).toBe(1);
   }
 });
