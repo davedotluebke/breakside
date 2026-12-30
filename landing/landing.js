@@ -649,15 +649,21 @@ document.getElementById('changePasswordForgotBtn')?.addEventListener('click', as
 
 // A reset link of the older kind (one that goes through the sign-in service
 // first) arrives as /landing/?reset=true#access_token=…&type=recovery.
-// supabase-js turns the hash into a recovery session when the client is
-// created and later fires PASSWORD_RECOVERY; the hash check is the belt to
-// that event's braces. An expired link arrives with an error_description
-// instead of a token. A link that points straight at this site
-// (#token_hash=…&type=recovery) is not one of these: it is on its way to the
-// confirm page, which has a form of its own.
-const arrivedFromResetLink = !leavingForMailLink && /[#&]type=recovery(?:&|$)/.test(window.location.hash);
-const callbackErrorDescription = new URLSearchParams(window.location.hash.slice(1)).get('error_description');
-let pendingCallbackMessage = callbackErrorDescription;
+// supabase-js takes that session when the client is created, once the
+// sign-in service has confirmed it, and later fires PASSWORD_RECOVERY. The
+// address was read before that, as the page was opened (signInReturn.js, in
+// the page's head); initializeAuth() below compares the session the library
+// then holds with the one the address carried, which is the belt to that
+// event's braces. The tag alone opens nothing: the form it would open sets a
+// password without asking for the current one. A link that has run out
+// arrives with an error code instead of a session, and is told in a sentence
+// of the site's own, never in the address's words. A link that points
+// straight at this site (#token_hash=…&type=recovery) is not one of these:
+// it is on its way to the confirm page, which has a form of its own.
+const signInReturn = (!leavingForMailLink && window.BREAKSIDE_SIGNIN_RETURN)
+    ? window.BREAKSIDE_SIGNIN_RETURN.atLoad
+    : null;
+let pendingCallbackMessage = signInReturn ? signInReturn.message : null;
 
 const authSubtitle = document.querySelector('.auth-subtitle');
 const defaultAuthSubtitle = authSubtitle?.textContent || '';
@@ -830,12 +836,14 @@ async function initializeAuth() {
         const { data: { session } } = await supabaseClient.auth.getSession();
 
         if (session?.user) {
-            if (arrivedFromResetLink) {
+            // A reset only if this session is the one the address carried as
+            // a reset (see signInReturn above).
+            if (signInReturn && window.BREAKSIDE_SIGNIN_RETURN.isRecoverySession(signInReturn, session)) {
                 showNewPasswordForm();
             } else {
                 updateUIForUser(session.user);
             }
-        } else if (callbackErrorDescription) {
+        } else if (signInReturn && signInReturn.failed) {
             // Typically an expired reset link; the message itself is shown
             // from the listener below. Keep the error out of history now.
             history.replaceState(null, '', window.location.pathname);
@@ -846,9 +854,10 @@ async function initializeAuth() {
             console.log('Auth state changed:', event);
 
             if (event === 'PASSWORD_RECOVERY') {
-                // The reset link's session: ask for the new password rather
-                // than showing the signed-in view. Usually the hash check
-                // above got here first; this is the backstop.
+                // The reset link's session, confirmed by the sign-in
+                // service: ask for the new password rather than showing the
+                // signed-in view. Usually the check above got here first;
+                // this is the backstop.
                 if (!inRecoveryMode()) showNewPasswordForm();
                 return;
             }
@@ -860,8 +869,8 @@ async function initializeAuth() {
             updateUIForUser(session?.user || null);
 
             if (pendingCallbackMessage && !session) {
-                // Supabase's reason the link failed, shown where a fresh one
-                // can be requested. Done here rather than before subscribing
+                // That the link failed, shown where a fresh one can be
+                // requested. Done here rather than before subscribing
                 // because the INITIAL_SESSION event that subscribing emits
                 // resets the modal (updateUIForUser(null)) and would wipe it.
                 openAuthModal();

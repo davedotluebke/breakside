@@ -23,7 +23,9 @@
  *                                    otp_expired for any other, and for the
  *                                    same one again
  *   POST /logout                     204
- *   GET, PUT /user                   the sample user
+ *   GET, PUT /user                   the sample user; with `knownTokens`,
+ *                                    403 bad_jwt for a session that is not
+ *                                    one of them
  *   GET /authorize                   with `google`: straight back to the page
  *                                    the request names, with a session in
  *                                    the fragment, as the real service sends
@@ -59,6 +61,12 @@ export interface AuthServiceOptions {
    * kind it was made for ('signup', 'recovery', …). Each works once.
    */
   mailLinks?: Record<string, string>;
+  /**
+   * The sessions the service made, by their access tokens. With this, a
+   * request about any other session is refused, as the real service refuses
+   * one it did not make. Without it every session is taken for a good one.
+   */
+  knownTokens?: string[];
   /**
    * The address of the account a Google sign-in comes back as. The page
    * leaves for the sign-in service (GET /authorize), which would hand the
@@ -186,6 +194,14 @@ export async function stubAuthService(page: Page, options: AuthServiceOptions = 
       return route.fulfill({ status: 204, headers: CORS });
     }
     if ((call.method === 'GET' || call.method === 'PUT') && call.path === '/user') {
+      const bearer = (request.headers()['authorization'] || '').replace(/^Bearer\s+/i, '');
+      if (options.knownTokens && !options.knownTokens.includes(bearer)) {
+        return json(route, 403, {
+          code: 403,
+          error_code: 'bad_jwt',
+          msg: 'invalid JWT: unable to parse or verify signature',
+        });
+      }
       return json(route, 200, sampleUser('sam@example.org'));
     }
     if (call.method === 'GET' && call.path === '/authorize' && options.google) {

@@ -2771,12 +2771,24 @@ the testing recipe are in [docs/dev-notes/password-change.md](docs/dev-notes/pas
 - **Reset (signed out)**: *Forgot password?* on either sign-in form sends
   `resetPasswordForEmail`. The link signs the user in with a recovery session
   and lands on `/` (from the app: `#access_token=…&type=recovery`) or
-  `/landing/?reset=true#…` (from the landing page). `main.js` reads the hash
-  before cleaning it and opens the same dialog in recovery mode (no
-  current-password field); `landing/landing.js` shows its own new-password
-  form. Both also listen for supabase-js's `PASSWORD_RECOVERY` event as a
-  backstop. An expired link arrives as `#error_description=…`, which both
-  pages display. That is the link Supabase's own mail templates make. With
+  `/landing/?reset=true#…` (from the landing page). Both pages read the
+  address as they open (`utils/signInReturn.js`; `landing/signInReturn.js`
+  is its classic twin, loaded in the landing page's head), before
+  supabase-js takes its part of the address away. Once supabase-js holds a
+  session, `main.js` opens the same dialog in recovery mode (no
+  current-password field) and `landing/landing.js` shows its own
+  new-password form, but only when that session is the one the address
+  carried with the `type=recovery` tag. supabase-js takes a session from an
+  address only after the sign-in service has confirmed it; the tag by
+  itself, next to whoever is signed in already, opens nothing, because an
+  address is text that anyone can write into a link and that form asks for
+  no current password. Both pages also listen for supabase-js's
+  `PASSWORD_RECOVERY` event as a backstop. A link that has run out arrives
+  as `#error=…&error_code=otp_expired&error_description=…`. Both pages say
+  so in a sentence of their own, chosen by the code, and never show the
+  address's words, for the same reason
+  (`tests/scenarios/40-sign-in-return.spec.ts`). That is the link Supabase's
+  own mail templates make. With
   the templates in `docs/sign-in-mail-templates.md` the link comes back as
   `#token_hash=…&type=recovery` instead and is finished on
   `/landing/confirm.html`, which has the new-password form itself
