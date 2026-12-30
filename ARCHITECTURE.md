@@ -2498,7 +2498,14 @@ The players' list only ever adds to a roster and updates it:
 - A player who was taken off here is not added again from an answer that can be from before that (`notePlayerTakenOff`). An erase counts as such a change to every team, stored already, and a team that was erased here is passed over for good (`teamsErasedHere`).
 - A player whom another coach took off stays on this device's copy, and its next change to the team puts them back on the stored one.
 
-An upload replaces the stored team as a whole, so of two coaches who change one team at the same moment, the later upload wins. Tests: `tests/scenarios/45-team-refresh.spec.ts`.
+An upload replaces the stored team as a whole, so of two coaches who change one team at the same moment, the later upload wins. Every change to a team has to be uploaded where it is made (`syncTeamToCloud`), or the next refresh undoes it. The one exception is a line made during a game: it stays on the device (`storeLines`, `teams/rosterManagement.js`), because no refresh runs then, and an upload would carry the team as it was when the game began.
+
+What a coach is in the middle of on a screen outlives a refresh:
+
+- The roster is drawn again after a refresh, and once more when its stats have loaded. The boxes that are ticked for a new line stay ticked (`updateTeamRosterDisplay({ keepTicks: true })`).
+- Team Settings puts a new or removed icon on the team at once and stores it with Save. A refresh in between can put the stored one back, so Save goes by what the settings show (`unsavedIcon`, `teams/teamSettings.js`).
+
+Tests: `tests/scenarios/45-team-refresh.spec.ts`, `46-team-lines.spec.ts`.
 
 ### Diverged game copies
 
