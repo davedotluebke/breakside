@@ -507,6 +507,17 @@ class TestMailFreeText:
         assert "3 email subject(s), name(s) or contact note(s) contain a single word" in joined
         assert "spell out" not in joined
 
+    def test_the_receipt_says_what_can_be_changed_and_where(self, client, world):
+        """Email Lists has a box for a contact's name and none for a note;
+        the activity log has none at all. The line promises only the first."""
+        receipt = erase(client)
+        left = [w for w in receipt["warnings"] if "a single word this player went by" in w]
+        assert len(left) == 1
+        assert "A contact's name can be changed in Email Lists." in left[0]
+        assert "no field for a contact's note; for a note, write to us" in left[0]
+        assert "activity log cannot be changed" in left[0]
+        assert "name and note can be changed" not in left[0]
+
     def test_the_receipt_says_what_free_text_can_still_hold(self, client, world):
         receipt = erase(client)
         joined = " ".join(receipt["warnings"])
@@ -604,8 +615,10 @@ class TestWhatElseTheEmailListsKeep:
 
 
 class TestHeldMail:
-    """A message held for a coach's decision is kept for two weeks. Its text
-    is not searched, so the erasure has to be able to say that it goes."""
+    """A message held for a coach's decision is kept for two weeks. Nothing
+    in it is changed, so the erasure has to be able to say that it goes. Of
+    its text only the subject is read, to count the messages that spell out
+    a name of two or more words."""
 
     def _hold(self, subject, days_ago=0):
         from datetime import datetime, timedelta, timezone
@@ -636,13 +649,37 @@ class TestHeldMail:
         assert client.get(f"/api/players/{ALICE['id']}/erase-preview").status_code == 200
         assert self._held() == ["About Alice Example"]
 
-    def test_the_receipt_says_that_held_mail_is_not_read(self, client, world):
+    def test_the_receipt_says_how_much_of_held_mail_is_read(self, client, world):
         self._hold("Practice on Sunday", days_ago=1)
         receipt = erase(client)
         joined = " ".join(receipt["warnings"])
-        assert "1 email(s) held for a coach's decision" in joined
-        assert "not searched" in joined
+        assert "1 email(s) held for a coach's decision are left as they are." in joined
+        assert "only the subject is read" in joined
+        assert "a name of two or more words" in joined
+        assert "the rest of the message is not read" in joined
+        # The subject is read, so the line does not say that nothing is.
+        assert "not searched" not in joined
         assert "name this player" not in joined
+
+    def test_a_player_known_by_one_word_gets_no_number(self, client, world):
+        """A single word is not looked for in a held message, so the receipt
+        gives no count, whatever the subjects say; it says that instead."""
+        from storage import player_storage, team_storage
+        player_storage.save_player({"name": "Sam", "nickname": "", "createdBy": COACH["id"]},
+                                   "Sam-s4s4")
+        team_storage.save_team({"name": "Team C", "playerIds": [
+            ALICE["id"], BOB["id"], EVE["id"], "Sam-s4s4"]}, TEAM)
+        self._hold("Sam is out sick", days_ago=1)
+        self._hold("Will Sam play on Sunday?", days_ago=2)
+
+        receipt = erase(client, "Sam-s4s4")
+
+        held = [w for w in receipt["warnings"] if "held for a coach's decision" in w]
+        assert len(held) == 1
+        assert held[0].startswith("2 email(s) held for a coach's decision are left as they are.")
+        assert "name this player" not in held[0]
+        assert "a single word this player went by is not looked for" in held[0]
+        assert self._held() == ["Sam is out sick", "Will Sam play on Sunday?"]
 
     def test_the_receipt_says_how_many_of_them_name_the_player(self, client, world):
         self._hold("Practice on Sunday", days_ago=1)
@@ -1147,6 +1184,27 @@ class TestSeveralPlayersAtOnce:
         assert {path.name: path.read_bytes()
                 for path in (world["root"] / "games" / OTHER_GAMES[0]).rglob("*.json")} == theirs
         assert any("another team" in w and "left as they are" in w for w in result["warnings"])
+        # The number in that line, for a caller that words its own.
+        assert result["playersNamedElsewhere"] == 1
+
+    def test_the_preview_hands_on_the_same_number(self, world):
+        from storage import erasure, game_storage, index_storage
+
+        game_storage.save_game_version(
+            OTHER_GAMES[0], other_teams_game(OTHER_GAMES[0], players=(ALICE, BOB)))
+        index_storage.rebuild_index()
+
+        preview = erasure.erase_team(
+            TEAM, dry_run=True, erase_orphaned_players=True, allowed_teams={TEAM})
+        assert preview["playersNamedElsewhere"] == 2
+        # Nobody is erased with the team, so nobody is left in another's.
+        kept = erasure.erase_team(TEAM, dry_run=True, allowed_teams={TEAM})
+        assert kept["playersNamedElsewhere"] == 0
+        # That other team is the caller's too: its documents are rewritten.
+        both = erasure.erase_team(
+            TEAM, dry_run=True, erase_orphaned_players=True,
+            allowed_teams={TEAM, OTHER_TEAM})
+        assert both["playersNamedElsewhere"] == 0
 
     def test_a_player_another_roster_lists_is_left_and_the_rest_go(self, world):
         from storage import index_storage, player_storage, team_storage

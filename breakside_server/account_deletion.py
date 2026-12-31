@@ -300,21 +300,26 @@ async def delete_supabase_auth_user(user_id: str) -> None:
 #
 # One thing is narrower than when a coach does it by hand. There, a player on
 # no other roster who is still in the games of another team the coach also
-# coaches is erased from those games as well. Here such a player is kept:
-# that other team carries on, and its history is not rewritten because one of
-# its coaches closed their account.
+# coaches is erased from those games as well. Here the player's record is
+# erased all the same, and that other team's documents are left as they are:
+# the team carries on, and its history is not rewritten because one of its
+# coaches closed their account. Only the teams that go with the account are
+# rewritten (``allowed_teams`` below).
 
 def _erase_team_for_account(team_id: str, going: List[str], gone: List[str], *,
                             dry_run: bool):
     """Erase one team that was this account's alone, or with ``dry_run`` say
-    what that would erase: ``(counts, players_kept, links_left)``.
+    what that would erase:
+    ``(counts, players_kept, links_left, named_elsewhere)``.
 
     ``going`` are all the teams that go with the account and ``gone`` the
     ones already dealt with. ``players_kept`` are the players this leaves on
     no roster and does not erase; there are none unless another team put one
     on its roster while this was running. ``links_left`` is how many damaged
     share links stay because they could be any team's: the same ones,
-    whichever team is asked about.
+    whichever team is asked about. ``named_elsewhere`` is how many of the
+    players erased with the team are still in the games, events or email
+    lists of a team that carries on; those documents stay as they are.
     """
     result = erasure.erase_team(
         team_id,
@@ -328,7 +333,8 @@ def _erase_team_for_account(team_id: str, going: List[str], gone: List[str], *,
     counts = {key: int(result["counts"].get(key) or 0) for key in COUNT_KEYS}
     left = len(result["orphanedPlayerIds"])
     kept = left - counts["players"] if dry_run else left
-    return counts, max(kept, 0), result["unmatchedShares"]
+    return (counts, max(kept, 0), result["unmatchedShares"],
+            result["playersNamedElsewhere"])
 
 
 def _games_by_team() -> Dict[str, List[str]]:
@@ -372,9 +378,10 @@ def _has_content_left(team_id: str) -> bool:
 #
 # A player record on no team's roster can be opened by whoever created it and
 # by nobody else. When that account goes, so does the last way in. Such a
-# record is erased with the account unless a team still has the player in a
-# game, an event or an email list; then it is kept, because that team's
-# history is still using it.
+# record is erased with the account, whether or not a team still has the
+# player in a game, an event or an email list. Those documents are that
+# team's: they stay as they are, and the preview says how many of the players
+# that goes for.
 
 def _loose_player_ids(user_id: str) -> List[str]:
     """The player records this account created that are on no roster."""
@@ -623,13 +630,16 @@ def plan_account_deletion(user_id: str) -> Dict[str, Any]:
 
     counts = _empty_counts()
     teams_to_erase: List[Dict[str, Any]] = []
-    players_kept = links_left = 0
+    players_kept = links_left = named_elsewhere = 0
     for position, team_id in enumerate(cascade_team_ids):
-        team_counts, kept, links_left = _erase_team_for_account(
+        team_counts, kept, links_left, elsewhere = _erase_team_for_account(
             team_id, cascade_team_ids, cascade_team_ids[:position], dry_run=True)
         for key, value in team_counts.items():
             counts[key] += value
         players_kept += kept
+        # A player is counted with one team only (``already_gone``), so the
+        # teams' numbers add up.
+        named_elsewhere += elsewhere
         teams_to_erase.append({
             "teamId": team_id,
             "name": _team_name(team_id),
@@ -637,10 +647,11 @@ def plan_account_deletion(user_id: str) -> Dict[str, Any]:
         })
 
     # Records this account created that are on no roster. They go with it,
-    # whether or not another team's documents mention the player.
+    # whether or not another team's documents mention the player. No roster
+    # lists one of them, so none was counted with a team above.
     loose = _loose_player_ids(user_id)
     counts["players"] += len(loose)
-    named_elsewhere = len(erasure.players_named_elsewhere(
+    named_elsewhere += len(erasure.players_named_elsewhere(
         loose, ignoring_teams=cascade_team_ids))
 
     # Memberships on surviving teams, plus the invites this user minted there.
@@ -667,10 +678,11 @@ def plan_account_deletion(user_id: str) -> Dict[str, Any]:
         )
     if named_elsewhere:
         warnings.append(
-            f"{_plural(named_elsewhere, 'of those players')} "
+            f"{named_elsewhere} of those players "
             f"{'is' if named_elsewhere == 1 else 'are'} also in another team's "
             "games, events or email lists. The record is erased; what "
-            "another team has written down is that team's and stays as it is."
+            "another team has written down is that team's and stays as it is. "
+            f"To have a name taken out there, {erasure.WRITE_TO_US}."
         )
     lists_going = sum(1 for team_id in cascade_team_ids
                       if mail_storage.team_has_mail(team_id))
@@ -983,7 +995,7 @@ def _delete_local_data(user_id: str, plan: Dict[str, Any]) -> Dict[str, Any]:
             "have another member by now and are kept", len(teams_kept))
     cascaded_team_ids = [team_id for team_id in planned if team_id not in teams_kept]
     for position, team_id in enumerate(cascaded_team_ids):
-        team_counts, _, _ = _erase_team_for_account(
+        team_counts, _, _, _ = _erase_team_for_account(
             team_id, cascaded_team_ids, cascaded_team_ids[:position], dry_run=False)
         for key, value in team_counts.items():
             erased[key] += value

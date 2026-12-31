@@ -425,7 +425,8 @@ async def erase_player_endpoint(
     administrator may always. Only the caller's own teams' documents are
     rewritten. What another team's games, events or email lists say about the
     player stays as it is, and the answer says how much that is; a coach of
-    that team erases the player there in the same way.
+    that team erases the player there with this same route (the app has no
+    button for it: it offers Erase for a player on a roster only).
 
     A player with no record of their own (a pickup player, or one whose
     record was deleted) is erased from the caller's own teams' documents and

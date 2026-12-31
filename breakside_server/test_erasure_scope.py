@@ -322,8 +322,16 @@ class TestPlayerOnSeveralTeams:
             left = [w for w in answer.json()["warnings"] if "another team" in w]
             assert len(left) == 1 and "left as they are" in left[0]
             assert TEAM_B not in left[0]
+            # The app has no Erase for a player who is not on a team's
+            # roster, so the line does not send anyone to that team's coach.
+            assert "can erase the player there" not in left[0]
+            assert "A coach of that team cannot erase the player there either" in left[0]
+            assert left[0].endswith(
+                "To have the name taken out of those documents, write to us.")
 
     def test_that_teams_coach_can_then_erase_what_is_left_there(self, client, world):
+        """Through the API, that is: the app has no button for it, which is
+        why the answer above says to write in."""
         act_as(COACH_B)
         client.put(f"/api/teams/{TEAM_B}",
                    json={"name": "Team B", "playerIds": [DANA["id"], HANK["id"]]})
@@ -627,6 +635,66 @@ class TestATeamErasedWithItsPlayers:
         assert event_storage.list_events() == [event_storage.get_event(team_b_event)]
         assert share_storage.get_share_by_hash(link["hash"])["id"] == link["id"]
         assert tree(world["root"] / "shares") == kept
+
+    def test_players_who_are_kept_have_no_erase_afterwards_and_the_answer_says_so(
+            self, client, world):
+        """Alice and Bob are on team A only. Kept, they are on no roster,
+        and the app offers Erase for a player on a roster and lists no other:
+        the line names the one way there is."""
+        act_as(COACH_A)
+        preview = client.get(f"/api/teams/{TEAM_A}/erase-preview").json()
+        response = client.post(f"/api/teams/{TEAM_A}/erase").json()
+
+        assert sorted(response["orphanedPlayerIds"]) == sorted([ALICE["id"], BOB["id"]])
+        for answer in (preview, response):
+            kept = [w for w in answer["warnings"] if "on no other team" in w]
+            assert len(kept) == 1
+            assert kept[0].startswith("2 player(s) are on no other team.")
+            assert "no button that erases a player who is on no roster" in kept[0]
+            assert kept[0].endswith("to have one erased later, write to us.")
+            assert "individually" not in kept[0]
+
+    def test_erased_with_the_team_they_get_no_such_line(self, client, world):
+        act_as(COACH_A)
+        preview = client.get(
+            f"/api/teams/{TEAM_A}/erase-preview?erase_orphaned_players=true").json()
+        assert not any("on no other team" in w for w in preview["warnings"])
+
+    def test_a_team_whose_record_is_gone_does_not_send_anyone_to_erase_its_players(
+            self, client, world):
+        """The roster went with the record, so nobody is erased here, and a
+        player who was only on that team is on no roster now."""
+        from storage import team_storage
+        team_storage.delete_team(TEAM_A)
+
+        act_as(COACH_A)
+        preview = client.get(
+            f"/api/teams/{TEAM_A}/erase-preview?erase_orphaned_players=true").json()
+
+        assert preview["willErase"]["players"] == 0
+        gone = [w for w in preview["warnings"] if "already gone" in w]
+        assert len(gone) == 1
+        assert "one by one" not in gone[0]
+        assert gone[0].endswith(
+            "the app has no button that erases a player who is on no roster: "
+            "to have one erased, write to us.")
+
+    def test_the_line_about_another_teams_documents_names_the_way_out(self, client, world):
+        save_game(game_document(GAME_B, TEAM_B, [CHARLIE, DANA, ALICE]))
+        from storage import index_storage
+        index_storage.rebuild_index()
+
+        act_as(COACH_A)
+        preview = client.get(
+            f"/api/teams/{TEAM_A}/erase-preview?erase_orphaned_players=true").json()
+        response = client.post(
+            f"/api/teams/{TEAM_A}/erase?erase_orphaned_players=true").json()
+
+        for answer in (preview, response):
+            left = [w for w in answer["warnings"] if "another team" in w]
+            assert len(left) == 1
+            assert left[0].startswith("1 of the player(s) erased with this team")
+            assert left[0].endswith("To have a name taken out there, write to us.")
 
     def test_a_player_another_roster_lists_stays(self, client, world):
         act_as(COACH_A)
@@ -1045,7 +1113,12 @@ class TestATeamThatOnlyHasTheName:
         assert files_mentioning(world["root"], "Ace") == []
         assert stored_team(TEAM_A)["lines"][0]["players"] == ["Bob", "Chaz"]
         assert stored_game(OLD_GAME_A)["points"][0]["players"] == ["Removed Player", "Bob"]
-        assert any("by name alone" in w for w in preview["warnings"])
+        by_name = [w for w in preview["warnings"] if "by name alone" in w]
+        assert len(by_name) == 1
+        # A teammate is touched only where the document does not list them.
+        assert "would also be affected" not in by_name[0]
+        assert "A name is left where the same document lists a teammate" in by_name[0]
+        assert "a game stored without its own copy of the roster" in by_name[0]
 
     def test_a_stale_device_of_that_team_is_scrubbed_afterwards(self, client, world):
         self._alice_off_the_roster(client)

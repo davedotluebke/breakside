@@ -2191,9 +2191,12 @@ def scrub_player_from_mail(player_id: str, *, dry_run: bool = False,
     text rewritten, lines that hold a single word the player went by (left
     as they are), directories whose free text was looked through, held
     messages that stay, and how many of those name the player in the
-    subject. Held mail that stays is left as it is: its text is not
-    searched, and it is deleted ``QUARANTINE_TTL_DAYS`` days after it
-    arrived (what is already past that goes here, unless this is a dry run).
+    subject. Held mail that stays is left as it is. Of its text only the
+    subject is read, for that last count, and ``rewrite`` finds only a name
+    of two or more words there: a player known by one word gets no count,
+    whatever the subjects say. Held mail is deleted ``QUARANTINE_TTL_DAYS``
+    days after it arrived (what is already past that goes here, unless this
+    is a dry run).
 
     With ``teams`` given, only those teams' directories are touched; None
     means every team's. A directory that neither mentions the player nor is
