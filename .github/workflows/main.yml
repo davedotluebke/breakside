@@ -31,7 +31,9 @@ on:
       # `.github/**` is deliberately absent from the exclusions, so a workflow
       # edit still triggers a run and can be verified by pushing it.
   # Manual trigger: lets you deploy without inventing a commit — e.g. after
-  # (re)adding the AWS secrets, or to re-push the current main to S3.
+  # changing the AWS sign-in, or to re-push the current main to S3. Run it
+  # from main: the role below is given to runs of main only, so a run of any
+  # other branch stops at the sign-in, before anything is uploaded.
   workflow_dispatch:
 
 permissions:
@@ -40,6 +42,13 @@ permissions:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    # Named for this job alone, and in full: a job's own block replaces the
+    # one above. id-token lets the job ask GitHub for the token that the AWS
+    # sign-in below exchanges for credentials; it gives no access to the
+    # repository.
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
       - name: Checkout code
@@ -61,11 +70,17 @@ jobs:
           python3 increment-version.py stamp --deploy-stamp "$(date -u +%Y%m%d%H%M%S)"
 
       - name: Configure AWS credentials
+        # Credentials for this run only, an hour at most: AWS gives them to a
+        # run whose GitHub token names this repository and main. No key is
+        # stored. See ARCHITECTURE.md § CI/CD, "AWS sign-in".
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: breakside-deploy-${{ github.run_id }}-${{ github.run_attempt }}
           aws-region: us-east-1
+          # The logs of a public repository are public, and masking the secret
+          # above does not mask the account number inside it.
+          mask-aws-account-id: true
 
       - name: Sync PWA files to S3 (except service worker and version.json)
         run: |
