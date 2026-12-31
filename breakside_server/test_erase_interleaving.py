@@ -444,11 +444,11 @@ class TestATeamEraseThatStopsPartway:
         return {
             "writing it down": (tombstones, "record_team_erasure"),
             "a game": (game_storage, "delete_game"),
-            "an invite": (invite_storage, "delete_invite"),
+            "an invite": (invite_storage, "delete_invites"),
             "an event": (event_storage, "delete_event"),
             "the email lists": (mail_storage, "delete_mail_directory"),
             "the team record": (team_storage, "delete_team"),
-            "a membership": (membership_storage, "delete_membership"),
+            "a membership": (membership_storage, "delete_memberships"),
         }
 
     STEPS = ["writing it down", "a game", "an invite", "an event", "the email lists",

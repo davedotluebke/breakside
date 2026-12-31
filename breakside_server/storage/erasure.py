@@ -2014,6 +2014,12 @@ def erase_player(player_id: str, *, dry_run: bool = False,
                 "or more words is replaced where it is spelled out; a first name "
                 "or nickname on its own, or another spelling, is not."
             )
+        if mail_counts.get("damaged"):
+            warnings.append(
+                f"The email lists of {mail_counts['damaged']} team(s) could not be "
+                f"searched, because the file with them is damaged. If this player "
+                f"or their contacts are in it, they still are."
+            )
         if mail_counts.get("held"):
             named = mail_counts.get("heldText")
             warnings.append(
@@ -2183,6 +2189,31 @@ def _shares_of_no_known_team(games: Iterable[str]) -> List[str]:
     return [share.id for share in silent if not share.opens & stored]
 
 
+def _invites_of_team(team_id: str) -> List[str]:
+    """The invites of a team, by their IDs, also those that are damaged."""
+    return [invite.id for invite in invite_storage.stored_invites()
+            if team_id in invite.teams]
+
+
+def _memberships_of_team(team_id: str) -> List[str]:
+    """The memberships of a team, by their IDs, also those that are damaged."""
+    return [membership.id for membership in membership_storage.stored_memberships()
+            if team_id in membership.teams]
+
+
+def _access_records_of_no_known_team() -> List[str]:
+    """The invites and memberships that could be any team's, by their IDs,
+    which are random: they are damaged, and nothing says whose they are. The
+    log names them, since they stay when a team goes."""
+    left = [stored.id for stored in (*invite_storage.stored_invites(),
+                                     *membership_storage.stored_memberships())
+            if not stored.teams]
+    if left:
+        logger.warning("Invite and membership record(s) that cannot be matched to a team: %s",
+                       ", ".join(left))
+    return left
+
+
 def team_dependants(team_id: str) -> Dict[str, int]:
     """What is stored under ``team_id`` besides the team record, by kind.
 
@@ -2199,8 +2230,8 @@ def team_dependants(team_id: str) -> Dict[str, int]:
     games = [g for g, t in _games_by_team().items() if t == team_id]
     events = [event["id"] for event in event_storage.list_team_events(team_id)]
     return {
-        "memberships": len(membership_storage.get_team_memberships(team_id)),
-        "invites": len(invite_storage.list_team_invites(team_id)),
+        "memberships": len(_memberships_of_team(team_id)),
+        "invites": len(_invites_of_team(team_id)),
         "games": len(games),
         "shares": len(_shares_of_team(team_id, games, events)),
         "events": len(events),
@@ -2220,19 +2251,17 @@ def delete_team_and_members(team_id: str) -> Dict[str, int]:
 
     Returns how many memberships and invites went with it.
     """
-    memberships = membership_storage.get_team_memberships(team_id)
-    invites = invite_storage.list_team_invites(team_id)
-    for invite in invites:
-        invite_storage.delete_invite(invite["id"])
-    for membership in memberships:
-        membership_storage.delete_membership(membership["id"])
+    invites = invite_storage.delete_invites(_invites_of_team(team_id))
+    memberships = membership_storage.delete_memberships(_memberships_of_team(team_id))
     if team_storage.team_exists(team_id):
         team_storage.delete_team(team_id)
     index_storage.remove_team_from_index(team_id, [])
     # The ID can be used again, and the next team under it starts with
     # nothing filed there.
     membership_storage.remove_team_from_membership_index(team_id)
-    return {"memberships": len(memberships), "invites": len(invites)}
+    invite_storage.drop_entries_without_record()
+    _access_records_of_no_known_team()  # For the log: one may have been its
+    return {"memberships": memberships, "invites": invites}
 
 
 def team_has_content(left: Dict[str, int]) -> bool:
@@ -2274,18 +2303,23 @@ def _stored_under_team(team_id: str,
     if games_by_team is None:
         games_by_team = _games_by_team()
     games = sorted(g for g, t in games_by_team.items() if t == team_id)
-    events = {event["id"] for event in event_storage.list_team_events(team_id)}
+    team_events = event_storage.list_team_events(team_id)
+    events = {event["id"] for event in team_events}
     shares = _shares_of_team(team_id, games, events)
-    live = {subject_id for share in shares
+    live = {opened for share in shares
             if share.record and share_storage.is_share_valid(share.record)
-            for kind, subject_id in share.opens if kind == "game"}
+            for opened in share.opens}
+    # A link to an event opens the event's games as well.
+    shown = {game_id for kind, game_id in live if kind == "game"}
+    shown.update(game_id for event in team_events if ("event", event["id"]) in live
+                 for game_id in event_storage.listed_game_ids(event))
 
     return {
         "games": games,
         "shares": {share.id for share in shares},
-        "gamesWithLiveLinks": live & set(games),
-        "invites": {invite["id"] for invite in invite_storage.list_team_invites(team_id)},
-        "memberships": {m["id"] for m in membership_storage.get_team_memberships(team_id)},
+        "gamesWithLiveLinks": shown & set(games),
+        "invites": set(_invites_of_team(team_id)),
+        "memberships": set(_memberships_of_team(team_id)),
         "events": events,
     }
 
@@ -2303,8 +2337,7 @@ def _delete_stored_under_team(team_id: str, held: Dict[str, Any]) -> None:
         game_storage.delete_game(game_id)
     for event_id in sorted(held["events"]):
         event_storage.delete_event(event_id)
-    for invite_id in sorted(held["invites"]):
-        invite_storage.delete_invite(invite_id)
+    invite_storage.delete_invites(held["invites"])
     mail_storage.delete_mail_directory(team_id)
 
 
@@ -2349,12 +2382,14 @@ def erase_team(team_id: str, *, dry_run: bool = False,
 
     Returns:
         ``{"teamId", "dryRun", "counts", "orphanedPlayerIds",
-        "unmatchedShares", "warnings"}``. Here ``games`` counts games
-        *deleted* and ``versions`` the backups destroyed with them.
+        "unmatchedShares", "unmatchedAccessRecords", "warnings"}``. Here
+        ``games`` counts games *deleted* and ``versions`` the backups
+        destroyed with them.
         ``orphanedPlayerIds`` lists the players this leaves on no roster: all
         of them in a preview, and after an erasure the ones that were not
         erased with the team. ``unmatchedShares`` counts the damaged share
-        links that are left because they could be any team's.
+        links that are left because they could be any team's, and
+        ``unmatchedAccessRecords`` the damaged invites and memberships.
     """
     counts = _empty_counts()
     warnings: List[str] = []
@@ -2368,14 +2403,15 @@ def erase_team(team_id: str, *, dry_run: bool = False,
     counts["games"] = len(game_ids)
     counts["versions"] = sum(_count_versions(gid) for gid in game_ids)
 
-    # "Shared publicly" means a currently-valid share link: anyone holding
-    # one can view the game with no account. (It used to count the
-    # ``listed`` flag — the landing-page listing — which has been disabled;
-    # see ``config.public_listing_enabled``.)
+    # "Shared publicly" means a currently-valid share link, to the game or to
+    # an event that lists it: anyone holding one can view the game with no
+    # account. (It used to count the ``listed`` flag — the landing-page
+    # listing — which has been disabled; see ``config.public_listing_enabled``.)
     share_ids = held["shares"]
     counts["shares"] = len(share_ids)
     listed_public = len(held["gamesWithLiveLinks"])
     unmatched_shares = _shares_of_no_known_team(games_by_team)
+    unmatched_access = _access_records_of_no_known_team()
 
     invites = held["invites"]
     counts["invites"] = len(invites)
@@ -2393,13 +2429,12 @@ def erase_team(team_id: str, *, dry_run: bool = False,
     counts["teams"] = 1 if exists else 0
 
     # The team's mail directory (parent/player addresses) goes with the team.
-    mail_directory = mail_storage.get_mail_directory(team_id)
-    counts["mailContacts"] = len((mail_directory or {}).get("contacts") or [])
+    has_mail = mail_storage.team_has_mail(team_id)
+    mail_contacts = mail_storage.count_mail_contacts(team_id)
+    counts["mailContacts"] = mail_contacts or 0
 
-    anything_stored = (
-        exists or bool(game_ids or share_ids or invites or memberships or events)
-        or mail_storage.team_has_mail(team_id)
-    )
+    anything_stored = exists or has_mail or bool(
+        game_ids or share_ids or invites or memberships or events)
 
     # Orphans: on this roster and no other.
     gone = {t for t in already_gone if isinstance(t, str)}
@@ -2459,6 +2494,17 @@ def erase_team(team_id: str, *, dry_run: bool = False,
             f"to a team and will remain — such a link opens nothing, but it "
             f"may have been this team's"
         )
+    if unmatched_access:
+        warnings.append(
+            f"{len(unmatched_access)} damaged invite(s) or membership(s) cannot "
+            f"be matched to a team and will remain — such a file lets nobody "
+            f"in, but it may have been this team's"
+        )
+    if mail_contacts is None:
+        warnings.append(
+            "This team's email contacts cannot be counted, because the file "
+            "with them is damaged. It is erased with the team."
+        )
     warnings.append(
         "Erasure is irreversible. Spreadsheet and JSON exports already downloaded "
         "are not affected and cannot be reached."
@@ -2476,6 +2522,7 @@ def erase_team(team_id: str, *, dry_run: bool = False,
             "counts": counts,
             "orphanedPlayerIds": orphans,
             "unmatchedShares": len(unmatched_shares),
+            "unmatchedAccessRecords": len(unmatched_access),
             "warnings": warnings,
         }
 
@@ -2526,8 +2573,7 @@ def erase_team(team_id: str, *, dry_run: bool = False,
     if team_storage.team_exists(team_id):
         team_storage.delete_team(team_id)
 
-    for membership_id in sorted(held["memberships"]):
-        membership_storage.delete_membership(membership_id)
+    membership_storage.delete_memberships(held["memberships"])
 
     # Once more, for what a request that was past its checks before the ID
     # was retired stored while the rest was going. A game cannot be among
@@ -2535,15 +2581,15 @@ def erase_team(team_id: str, *, dry_run: bool = False,
     if anything_stored:
         late = _stored_under_team(team_id, {})
         _delete_stored_under_team(team_id, late)
-        for membership_id in sorted(late["memberships"]):
-            membership_storage.delete_membership(membership_id)
+        membership_storage.delete_memberships(late["memberships"])
 
     # The indexes, last: none names the team or anything of the team's
-    # afterwards. Those of the memberships and the share links can have an
-    # entry with nothing behind it (an earlier erase stopped partway, say),
-    # which the deletes above did not come across.
+    # afterwards. Those of the memberships, the invites and the share links
+    # can have an entry with nothing behind it (an earlier erase stopped
+    # partway, say), which the deletes above did not come across.
     index_storage.remove_team_from_index(team_id, game_ids)
     membership_storage.remove_team_from_membership_index(team_id)
+    invite_storage.drop_entries_without_record()
     share_storage.drop_entries_without_record()
 
     return {
@@ -2552,5 +2598,6 @@ def erase_team(team_id: str, *, dry_run: bool = False,
         "counts": counts,
         "orphanedPlayerIds": survivors,
         "unmatchedShares": len(unmatched_shares),
+        "unmatchedAccessRecords": len(unmatched_access),
         "warnings": warnings,
     }

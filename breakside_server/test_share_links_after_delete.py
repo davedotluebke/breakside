@@ -1433,6 +1433,9 @@ class TestErasingATeamWithADamagedShareRecordAbout:
     def test_the_teams_own_goes_with_its_game_or_event_and_is_counted(
             self, client, world, links, which, shared):
         """As a link, and not as one that lets anybody watch."""
+        from storage import share_storage
+        if which == "a1":  # The event's link lets anybody watch this game too.
+            share_storage.revoke_share(links["event"]["id"], COACH_A["id"])
         tear(record_of(world["root"], links[which]))
 
         previewed, erased = erase_as(client, COACH_A, TEAM_A)
@@ -1573,6 +1576,55 @@ class TestErasingATeamWithADamagedShareRecordAbout:
                   if record.name.endswith("json_index")]
         assert links["a1"]["id"] in said
         assert "Team-A" not in said and links["a1"]["hash"] not in said
+
+
+class TestWhatTheEraseOfATeamSaysIsShared:
+    """The preview says how many of the team's games anybody can watch who
+    has a link: a link to the game, or one to an event, which shows every
+    game of the event."""
+
+    def off(self, *links):
+        from storage import share_storage
+        for link in links:
+            assert share_storage.revoke_share(link["id"], COACH_A["id"])
+
+    def test_a_link_to_an_event_shares_all_of_its_games(self, client, world, links):
+        self.off(links["a1"], links["a2"])
+
+        previewed, erased = erase_as(client, COACH_A, TEAM_A)
+
+        assert games_said_to_be_shared(previewed) == games_said_to_be_shared(erased) == [2]
+
+    def test_a_game_with_a_link_of_its_own_as_well_counts_once(self, client, world, links):
+        self.off(links["a2"])
+
+        previewed, _ = erase_as(client, COACH_A, TEAM_A)
+
+        assert games_said_to_be_shared(previewed) == [2]
+
+    def test_one_that_was_turned_off_or_has_run_out_shares_nothing(self, client, world, links):
+        from storage import share_storage
+        self.off(links["a1"], links["a2"], links["event"])
+        ran_out = share_storage.create_event_share_link(world["event"], TEAM_A, COACH_A["id"])
+        record_of(world["root"], ran_out).write_text(
+            json.dumps(dict(ran_out, expiresAt="2026-01-01T00:00:00Z")))
+
+        previewed, _ = erase_as(client, COACH_A, TEAM_A)
+
+        assert games_said_to_be_shared(previewed) == []
+
+    def test_the_games_are_the_ones_the_link_would_show(self, client, world, links):
+        """Stored, and this team's, whatever else is on the event's list."""
+        self.off(links["a1"], links["a2"])
+        event = world["root"] / "events" / f"{world['event']}.json"
+        event.write_text(json.dumps(dict(json.loads(event.read_text()), gameIds=[
+            GAME_A2, GAME_B1, "2026-09-12_Team-A_vs_Team-H_1789000000009", 7, None])))
+        shown = client.get(f"/api/share/{links['event']['hash']}").json()["games"]
+
+        previewed, _ = erase_as(client, COACH_A, TEAM_A)
+
+        assert [card["id"] for card in shown] == [GAME_A2]
+        assert games_said_to_be_shared(previewed) == [1]
 
 
 class TestErasingATeamLeavesNoEntryOfItsLinks:
