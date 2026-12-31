@@ -79,7 +79,9 @@ export async function openApp(page: Page) {
 export async function teamWithAlice(page: Page) {
   await openApp(page);
   const uploaded = page.waitForRequest(r => TEAM_UPLOADS.test(r.url()) && r.method() === 'POST');
-  await createTeam(page, 'Refresh Test Team');
+  // A game's id is made of the names and the time, and tests that run side by
+  // side could come to the same one: so each run has a name of its own.
+  await createTeam(page, `Refresh Test Team ${coach().slice(-9)}`);
   const teamId = (await uploaded).postDataJSON().id as string;
   await openEditRoster(page);
   await addPlayer(page, 'Alice', '7', 'FMP');

@@ -871,7 +871,7 @@ function startScrimmage(trackSquad) {
         if (canManageCurrentTeam() && squadNamesChanged(currentTeam, names)) {
             currentTeam.squadNames = { ...names };
             currentTeam.updatedAt = new Date().toISOString();
-            syncTeamToCloud(currentTeam);
+            syncTeamToCloud(currentTeam, { fields: ['squadNames'] });
         }
         const games = createSquadGames(currentTeam, {
             names, ids, label, pullingSquad, trackSquad, rules,

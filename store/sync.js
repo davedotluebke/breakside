@@ -13,6 +13,7 @@ import { Role, Gender, Team, generatePlayerId, generateTeamId } from './models.j
 import {
     teams, serializeGame, saveAllTeamsData, deserializePlayer,
     deserializePointsFromServer, deserializeGame, serializeTournamentEvent,
+    currentTeam, currentEvent,
 } from './storage.js';
 import { currentGame } from '../utils/helpers.js';
 // Import cycle with controllerState.js (it imports authFetch/API_BASE_URL from
@@ -23,6 +24,9 @@ import { mergePendingNextLine } from './pendingLineLogic.js';
 import { newerSquadDefinition, applySquadDefinition, squadDefinition } from './scrimmage.js';
 import { makeAuthFetch } from './authFetchLogic.js';
 import { syncAnswer, makeQueuePause, saidByServer } from './syncQueuePolicy.js';
+import {
+    noteChange, mergeTeam, samePersonHere, replaceIdOnTeam, replaceIdOnEvent, replaceIdInGame,
+} from './teamMerge.js';
 import { log } from '../utils/logger.js';
 import { resolveApiOverride } from '../utils/apiOrigin.js';
 import { newIdTable, toIdTable } from '../utils/idTable.js';
@@ -230,6 +234,15 @@ const takenOffHere = new Set();
 // Teams erased on this device, by id. An answer that lists one is from before.
 const teamsErasedHere = new Set();
 
+// An upload that waits outlives the page, and so does the note of what it is
+// to bring (store/teamMerge.js). One that an older version of the app has
+// queued has no such note: anything may have been changed.
+for (const item of syncQueue) {
+    if (item?.type !== 'team' || !item.data) continue;
+    item.changes = noteChange(item.changes ?? { fields: Object.keys(item.data) });
+    item.changes.removed.playerIds.forEach(playerId => notePlayerTakenOff(item.id, playerId));
+}
+
 // The queue sends nothing before this moment, on the performance.now() clock.
 // Set when a server asks for a wait (holdSyncQueueAsAsked); 0, or in the
 // past, the rest of the time.
@@ -266,12 +279,13 @@ window.addEventListener('offline', () => {
 
 /**
  * Load sync queue from local storage
- * Queue items have structure: { type, action, id, data, timestamp, retryCount }
+ * Queue items have structure: { type, action, id, data, timestamp, retryCount },
+ * and a team's has `changes` (store/teamMerge.js).
  */
 function loadSyncQueue() {
     try {
-        const stored = localStorage.getItem(SYNC_QUEUE_KEY);
-        return stored ? JSON.parse(stored) : [];
+        const stored = JSON.parse(localStorage.getItem(SYNC_QUEUE_KEY));
+        return Array.isArray(stored) ? stored : [];
     } catch (e) {
         console.error('Failed to load sync queue:', e);
         return [];
@@ -291,8 +305,9 @@ function saveSyncQueue() {
  * @param {string} action - Action: 'create', 'update', or 'delete'
  * @param {string} id - Entity ID
  * @param {object} data - Entity data
+ * @param {object} [changes] - for a team: what was changed on it (store/teamMerge.js)
  */
-function addToSyncQueue(type, action, id, data) {
+function addToSyncQueue(type, action, id, data, changes) {
     // Remove any existing pending sync for this entity
     syncQueue = syncQueue.filter(item => !(item.type === type && item.id === id));
     
@@ -303,7 +318,8 @@ function addToSyncQueue(type, action, id, data) {
         id: id,
         data: data,
         timestamp: Date.now(),
-        retryCount: 0
+        retryCount: 0,
+        ...(changes ? { changes } : {})
     });
     
     saveSyncQueue();
@@ -335,6 +351,11 @@ function noteStored(type, id) {
     lastStoredAt.set(`${type}:${id}`, performance.now());
 }
 
+/** Whether that was noted at `time` (performance.now()) or later. */
+function wasStoredSince(type, id, time) {
+    return (lastStoredAt.get(`${type}:${id}`) ?? -Infinity) >= time;
+}
+
 /**
  * Whether the server's answer to a question asked at `askedAt`
  * (performance.now()) can be from before a change to the entity made on this
@@ -347,7 +368,7 @@ function noteStored(type, id) {
  * they look hours newer than they are.
  */
 function answerMayPredateChange(type, id, askedAt) {
-    return hasPendingSync(type, id) || (lastStoredAt.get(`${type}:${id}`) ?? -Infinity) >= askedAt;
+    return hasPendingSync(type, id) || wasStoredSince(type, id, askedAt);
 }
 
 /**
@@ -371,11 +392,16 @@ function passOver(what) {
 
 /**
  * Note that a player was taken off a team on this device. An answer from
- * before that still lists them, and without this note syncUserTeams could not
- * tell them from a player another coach has just added.
+ * before that still lists them, and without this note neither a refresh
+ * (syncUserTeams) nor an upload of the team (withStoredTeam) could tell them
+ * from a player another coach has just added.
  */
 function notePlayerTakenOff(teamId, playerId) {
     takenOffHere.add(`${teamId}:${playerId}`);
+}
+
+function wasTakenOffHere(teamId, playerId) {
+    return takenOffHere.has(`${teamId}:${playerId}`);
 }
 
 // After this many failed attempts a queue item is assumed to be permanently
@@ -595,7 +621,12 @@ async function processSyncQueue() {
         if (!syncQueue.includes(item)) continue;
 
         try {
-            await syncQueueItem(item);
+            let toSend = item;
+            if (item.type === 'team' && item.action === 'update') {
+                toSend = await withStoredTeam(item);
+                if (!toSend) continue;
+            }
+            await syncQueueItem(toSend);
 
             // The server is storing changes: the next answer that asks for a
             // wait is the first of its run.
@@ -635,6 +666,18 @@ async function processSyncQueue() {
             }
 
             console.error(`❌ Failed to sync ${item.type} ${item.id}:`, error);
+
+            // The stored team could not be read in time (askAboutTeam). The
+            // change waits for the next pass and keeps its tries: sent
+            // without that answer, it could take off whoever another coach
+            // has added. What is behind it goes on, above all the game.
+            if (error.noAnswer) {
+                item.lastError = error.message;
+                item.lastAttemptAt = Date.now();
+                saveSyncQueue();
+                failed = true;
+                continue;
+            }
 
             // A connectivity failure isn't the item's fault — stop processing
             // and let the online listener / retry timer pick it back up. Don't
@@ -698,6 +741,21 @@ async function processSyncQueue() {
     if (syncQueue.length > 0 && isOnline) {
         scheduleSyncPass(Math.max(failed ? 5000 : 0, syncNotBefore - performance.now()));
     }
+}
+
+/**
+ * The error for an answer that is a refusal, with what processSyncQueue has
+ * to know of it: not every answer is about the item (store/syncQueuePolicy.js).
+ * @param {Response} response
+ * @returns {Promise<Error>}
+ */
+async function refusal(response) {
+    const errorText = await response.text();
+    const error = new Error(`Server returned ${response.status}: ${errorText}`);
+    error.status = response.status;
+    error.retryAfter = response.headers.get('Retry-After');
+    error.said = saidByServer(errorText);
+    return error;
 }
 
 /**
@@ -802,16 +860,7 @@ async function syncQueueItem(item) {
         ...(headers ? { headers } : {}),
     });
     
-    if (!response.ok) {
-        const errorText = await response.text();
-        const error = new Error(`Server returned ${response.status}: ${errorText}`);
-        // What the answer was, for processSyncQueue: not every answer is
-        // about the item (store/syncQueuePolicy.js).
-        error.status = response.status;
-        error.retryAfter = response.headers.get('Retry-After');
-        error.said = saidByServer(errorText);
-        throw error;
-    }
+    if (!response.ok) throw await refusal(response);
 
     const result = await response.json();
     log(`✅ Synced ${type} ${id}:`, result);
@@ -1468,10 +1517,20 @@ function createTeamOffline(teamData) {
 }
 
 /**
- * Sync a team to the cloud (create or update)
+ * Sync a team to the cloud (create or update).
+ *
+ * The upload is of the whole team as this device has it, and stores what was
+ * changed here next to what other coaches have stored (withStoredTeam). A
+ * setting that is not named in `change` stays as it is stored.
+ *
  * @param {object} team - Team object
+ * @param {object} [change] - what was changed (store/teamMerge.js TeamChanges);
+ *     nothing for a player or a line that was added
+ * @param {string[]} [change.fields] - the settings
+ * @param {{playerIds?: string[], lines?: object[]}} [change.removed] - who was
+ *     taken off, and the lines that were deleted
  */
-async function syncTeamToCloud(team) {
+async function syncTeamToCloud(team, change = {}) {
     if (!team || !team.id) {
         throw new Error('Team must have an ID');
     }
@@ -1508,13 +1567,136 @@ async function syncTeamToCloud(team) {
         iconUrl: iconForLog(teamData.iconUrl)
     });
     
-    // Queue for sync
-    addToSyncQueue('team', 'update', team.id, teamData);
+    change.removed?.playerIds?.forEach(playerId => notePlayerTakenOff(team.id, playerId));
+
+    // Queue for sync. It takes the place of an upload that still waits, and a
+    // team that is waiting to be created still is.
+    const waiting = syncQueue.find(item => item.type === 'team' && item.id === team.id);
+    const action = waiting?.action === 'create' ? 'create' : 'update';
+    addToSyncQueue('team', action, team.id, teamData, noteChange(waiting?.changes, change));
     
     // Try to process immediately if online
     if (isOnline) {
         processSyncQueue();
     }
+}
+
+// How long an upload of a team waits for the answer about the stored one to
+// begin. All of it may take longer: it holds the team's icon.
+const STORED_TEAM_LIMIT_MS = 10000;
+
+/**
+ * Ask for a stored team, or for a part of it, before an upload.
+ * @param {string} teamId
+ * @param {string} [part] - '/players': the records of everyone on it
+ * @returns {Promise<object|null>} null: this account has no such team stored,
+ *     and the upload may be the one that makes it
+ * @throws what a failed upload throws, or an error with `noAnswer`
+ */
+async function askAboutTeam(teamId, part = '') {
+    const limit = new AbortController();
+    const timer = setTimeout(() => limit.abort(), STORED_TEAM_LIMIT_MS);
+    let response;
+    try {
+        response = await authFetch(`${API_BASE_URL}/api/teams/${teamId}${part}`, { signal: limit.signal });
+    } catch (error) {
+        if (!limit.signal.aborted) throw error;
+        const seconds = STORED_TEAM_LIMIT_MS / 1000;
+        throw Object.assign(new Error(`The stored team could not be read within ${seconds} s`), { noAnswer: true });
+    } finally {
+        clearTimeout(timer);
+    }
+    if (response.status === 403 || response.status === 404) return null;
+    if (!response.ok) throw await refusal(response);
+    return response.json();
+}
+
+/**
+ * The upload of a team, made to fit the team as it is stored by now
+ * (store/teamMerge.js mergeTeam). Players whom another coach has added are
+ * put on the team here as well: this coach sees them on the roster, and can
+ * pick them for the next point.
+ * @param {object} item - the queued item; it stays as it is
+ * @returns {Promise<object|null>} the item to send; null if it is not to be
+ *     sent any more
+ */
+async function withStoredTeam(item) {
+    const askedAt = performance.now();
+    const stored = await askAboutTeam(item.id);
+    const storedIds = new Set(stored?.playerIds);
+    const isNew = id => !item.data.playerIds.includes(id) && !wasTakenOffHere(item.id, id);
+    const answer = [...storedIds].some(isNew) ? await askAboutTeam(item.id, '/players') : null;
+
+    // Replaced by a newer one while the server was asked, or the team was
+    // erased, or somebody has signed out.
+    if (!syncQueue.includes(item)) return null;
+    // A player was erased meanwhile. What was read can be from before that,
+    // with their name in a line.
+    if (wasStoredSince('team', item.id, askedAt)) return withStoredTeam(item);
+    if (!stored) return item;
+
+    // First these: a player here can get another id by it.
+    addStoredPlayers(item.id, storedIds, answer?.players ?? []);
+    const data = mergeTeam(item.data, stored, item.changes, id => wasTakenOffHere(item.id, id));
+    return { ...item, data };
+}
+
+/**
+ * Put everyone on the stored team who is new to this device on the team here,
+ * and show them.
+ * @param {string} teamId
+ * @param {Set<string>} storedIds - the ids of everyone on the stored team
+ * @param {object[]} players - their records
+ */
+function addStoredPlayers(teamId, storedIds, players) {
+    const team = teams.find(t => t.id === teamId);
+    if (!team || players.length === 0) return;
+
+    for (const player of players) {
+        const isNew = storedIds.has(player.id) && !wasTakenOffHere(teamId, player.id)
+            && !team.teamRoster.some(p => p.id === player.id);
+        if (!isNew) continue;
+        const same = samePersonHere(team.teamRoster, player, storedIds);
+        if (same) {
+            adoptStoredId(team, same, player.id);
+        } else {
+            log(`👥 ${player.name} was added to ${team.name} by another coach`);
+            team.teamRoster.push(deserializePlayer(player));
+            team.playerIds = [...(team.playerIds || []), player.id];
+        }
+    }
+    saveAllTeamsData();
+    if (team !== currentTeam) return;
+
+    // Data→UI notifications, late-bound as in autoSyncOnce.
+    if (document.getElementById('teamRosterScreen')?.style.display !== 'none') {
+        window.updateTeamRosterDisplay?.({ keepTicks: true });
+    }
+    if (currentGame()) window.updateSelectLinePanel?.();
+}
+
+/**
+ * Give a player here the id under which another coach has stored them
+ * (samePersonHere), wherever this device lists them by id: on the team, on
+ * the event and in the game that are on, and in what is queued of the team
+ * and its events. Where the old id stayed, they would be on the team twice, or
+ * could not be picked for the next point. The caller saves the team.
+ */
+function adoptStoredId(team, player, storedId) {
+    const from = player.id;
+    log(`🪪 Adopting server id for ${player.name}: ${from} → ${storedId}`);
+    player.id = storedId;
+    replaceIdOnTeam(team, from, storedId);
+    if (team === currentTeam) replaceIdInGame(currentGame(), from, storedId);
+    const event = currentEvent?.teamId === team.id ? currentEvent : null;
+    const isOnEvent = replaceIdOnEvent(event, from, storedId);
+
+    for (const { type, id, data } of syncQueue) {
+        if (type === 'team' && id === team.id) replaceIdOnTeam(data, from, storedId);
+        if (type === 'event' && data?.teamId === team.id) replaceIdOnEvent(data, from, storedId);
+    }
+    saveSyncQueue();
+    if (isOnEvent) syncEventToCloud(event);
 }
 
 /**
@@ -2523,7 +2705,7 @@ async function syncUserTeams() {
                                 let existingIndex = localTeam.teamRoster.findIndex(p => p.id === serverPlayer.id);
 
                                 if (existingIndex === -1
-                                        && takenOffHere.has(`${serverTeam.id}:${serverPlayer.id}`)
+                                        && wasTakenOffHere(serverTeam.id, serverPlayer.id)
                                         && answerMayPredateChange('team', serverTeam.id, playersAskedAt)) {
                                     // Taken off here, and the answer can be
                                     // from before that: not somebody another
@@ -2533,21 +2715,13 @@ async function syncUserTeams() {
                                 }
 
                                 if (existingIndex === -1) {
-                                    // Unstable-id fallback: legacy rosters stored
-                                    // without player ids mint a fresh RANDOM id on
-                                    // every deserialize, so the same player can
-                                    // carry different ids locally vs. on the
-                                    // server — matching strictly by id would
-                                    // append a duplicate. Match by name when
-                                    // unambiguous (exactly one local candidate
-                                    // whose own id the server doesn't know) and
-                                    // adopt the server id as canonical.
-                                    const candidates = localTeam.teamRoster.filter(p =>
-                                        p.name === serverPlayer.name && !serverIds.has(p.id));
-                                    if (candidates.length === 1) {
-                                        existingIndex = localTeam.teamRoster.indexOf(candidates[0]);
-                                        log(`🪪 Adopting server id for ${serverPlayer.name}: ${candidates[0].id} → ${serverPlayer.id}`);
-                                        candidates[0].id = serverPlayer.id;
+                                    // Matching strictly by id would append a
+                                    // duplicate of somebody who is here under
+                                    // another one.
+                                    const same = samePersonHere(localTeam.teamRoster, serverPlayer, serverIds);
+                                    if (same) {
+                                        existingIndex = localTeam.teamRoster.indexOf(same);
+                                        adoptStoredId(localTeam, same, serverPlayer.id);
                                         teamPlayersUpdated++;
                                     }
                                 }
@@ -3024,7 +3198,7 @@ export {
     clearLocalOnlyFlag,
     createPlayerOffline, syncPlayerToCloud, loadPlayerFromCloud,
     listCloudPlayers, deletePlayerFromCloud,
-    createTeamOffline, syncTeamToCloud, notePlayerTakenOff, loadTeamFromCloud,
+    createTeamOffline, syncTeamToCloud, loadTeamFromCloud,
     listCloudTeams, deleteTeamFromCloud,
     syncEventToCloud, createEventOnCloud, updateEventOnCloud,
     deleteEventFromCloud, listTeamEvents, getEventFromCloud, updateGamePhase,
