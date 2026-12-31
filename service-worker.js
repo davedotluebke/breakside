@@ -89,6 +89,13 @@ self.addEventListener('fetch', e => {
         return;
     }
 
+    // Nothing under /.well-known/ is part of the app: it is there for readers
+    // from outside, and security.txt says until when it holds. Left to the
+    // browser too, so that no copy of it is ever kept or answered from here.
+    if (requestUrl.pathname.startsWith('/.well-known/')) {
+        return;
+    }
+
     // Another origin's request is not ours to answer: leave it to the browser
     // (no respondWith), exactly as if no worker were installed. Such a
     // response was never cached here anyway, which is why the app shell

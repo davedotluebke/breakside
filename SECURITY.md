@@ -1,84 +1,90 @@
 # Security Policy
 
-Breakside is free beta software maintained by one person in their spare time. 
-There is no security team and no bug bounty. Reports are still very welcome — 
-just calibrate your expectations accordingly.
+Breakside is free beta software, maintained by one person in their spare time.
+There is no security team and no bug bounty. Reports are very welcome all the
+same.
 
 ## Reporting a vulnerability
 
-**Please do not open a public GitHub issue for a security problem.** A public
-issue is visible to everyone the moment it is filed, including before there is
-a fix.
+**Please do not open a public GitHub issue for a security problem.** Everyone
+can read an issue from the moment it is filed, before there is a fix.
 
-Use one of these instead:
+Use one of these instead, the first if you can:
 
-1. **GitHub private vulnerability reporting** — go to the repository's
-   **Security** tab and choose **Report a vulnerability**. This creates a
-   private draft advisory visible only to the maintainer.
-2. **Email** — help@breakside.pro
+1. **[Report it privately on GitHub](https://github.com/davedotluebke/breakside/security/advisories/new).**
+   Only you and the maintainer can see the report. You need a GitHub account.
+2. **Email** help@breakside.pro.
 
-Please include enough detail for reproducing the problem: the URL or endpoint,
-what you did, what you got back, and why you believe it is a problem. A
-proof-of-concept request or a short screen recording helps a lot.
+Say what you did, at which address, what you got back, and why you believe it
+is a problem. The request itself or a short screen recording helps a lot. Leave
+other people's data out of the report: describe it, do not attach it.
 
 ## What to expect
 
-- **Acknowledgement:** best effort, usually within a week.
-- **Fix:** no committed timeline. Breakside is a side project. Serious issues
-  (anything exposing other people's data) get priority over everything else.
-- **Credit:** happy to credit you in the fix commit or release notes if you
-  want it, and happy to keep you anonymous if you don't.
+- **An answer:** in days, not hours, usually within a week. If a week goes by,
+  please send a reminder.
+- **A fix:** no promised date. Anything that exposes other people's data comes
+  before all other work.
+- **Credit:** in the fix's commit or the release notes if you want it, and none
+  if you don't.
 - **Bounty:** none. There is no money in this project.
+
+## Supported version
+
+Only the version now running at `www.breakside.pro`, which is deployed from the
+`main` branch of this repository. Fixes go there; older tagged versions get
+none. If you run a copy of your own, update it from `main`.
 
 ## Scope
 
 In scope:
 
-- The web app at `www.breakside.pro` and `staging.breakside.pro`
+- The site and the app at `www.breakside.pro`, and the staging copy at
+  `staging.breakside.pro`
 - The API at `api.breakside.pro`
-- Public game share links (`/view/{hash}`, rendered by the web app as a read-only guest session)
+- Share links to a game or an event (`/view/...`), which open without an
+  account, and team invite links (`/join/...`)
+- Team email lists: who can write to a list, and who receives it
 - The code in this repository, including the deploy scripts under `scripts/`
-  and the GitHub Actions workflow
+  and the GitHub Actions workflows
 
 Out of scope:
 
-- **Third-party services.** Supabase (authentication), OpenAI (speech
-  transcription), Anthropic (narration processing), Google (fonts and OAuth),
-  Cloudflare's cdnjs (icon font), and AWS (hosting) each run their own
-  disclosure programs — report issues in their infrastructure to them. A
-  *misconfiguration on Breakside's side* of one of those integrations is in
-  scope.
-- Denial of service, load testing, or anything that would degrade service for
-  real users mid-game.
-- Social engineering of the maintainer or of any Breakside user.
-- Attacks that require an already-compromised device, browser, or account.
-- Reports consisting only of automated-scanner output with no demonstrated
-  impact, and best-practice observations with no exploit path (missing
-  hardening headers, TLS cipher preferences, and similar). These are still
-  useful — just file them as normal public issues rather than as
-  vulnerabilities.
+- **The services Breakside is built on**: Supabase (accounts and sign-in),
+  Amazon Web Services (hosting and mail), Google (sign-in, Google Sheets
+  export, and fonts on the pages outside the app), OpenAI and Anthropic (voice
+  narration) and GitHub. Please report a problem in one of them to the company
+  that runs it. A mistake in how Breakside sets one up or uses it is in scope.
+- Denial of service by volume, and load testing. Coaches use the app during
+  games.
+- Social engineering of the maintainer or of anyone who uses Breakside.
+- Attacks that need a device, browser or account that is already compromised.
+- Reports from automated scanners with no demonstrated effect.
 
 ## Testing rules
 
-Breakside holds rosters of real people, including minors. When testing:
+Breakside holds the names of real people, children among them. When you test:
 
-- Use your own account, your own team, and your own test data.
-- Do not access, modify, or download another user's teams, players, or games.
-  If a bug gives you access to someone else's data, stop, note what you saw,
-  and report it — do not enumerate further and do not keep a copy.
-- Do not delete or corrupt data you did not create.
-- Prefer `staging.breakside.pro` over production where the bug reproduces
-  there. Note that staging currently talks to the **production API**, so
-  server-side testing on staging still touches real data — be careful.
+- Use your own account, a test team you made yourself, made-up player names,
+  and only email addresses that are yours.
+- Do not open, change or download anyone else's teams, players or games. If a
+  bug shows you someone else's data, stop there, keep no copy, and report it.
+- Do not delete or damage data you did not create.
+- Staging is not a separate system. It talks to the **production API**, so a
+  test there reaches the same server and the same data as one on
+  `www.breakside.pro`.
+- Much can be tried on your own machine instead: `./scripts/dev-server.sh`
+  serves the app and `./scripts/dev-backend.sh --fresh` runs the server with an
+  empty data store. That server runs with sign-in switched off, so it does not
+  show who may do what.
 
 Testing that follows these rules will not be treated as an attack.
 
-## Known limitations
+## Working as intended
 
-These are documented deliberately rather than reported as vulnerabilities:
+- Anyone who has a share link can see that game, or that event and its games,
+  without signing in. The code in the link is random, the link expires, and a
+  coach can revoke it at any time. What it shows is listed on the
+  [privacy page](https://www.breakside.pro/privacy.html#shares).
 
-- Anyone holding a share-link URL can view that game, without signing in.
-  Share links are unguessable (high entropy) and expire, but they are not
-  access-controlled.  See [privacy.html](privacy.html).
-
-Last updated: 2026-09-01
+Last updated: 2026-12-30

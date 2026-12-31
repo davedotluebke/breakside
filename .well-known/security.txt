@@ -1,0 +1,7 @@
+# How to report a security problem in Breakside. The policy says what to expect.
+Contact: https://github.com/davedotluebke/breakside/security/advisories/new
+Contact: mailto:help@breakside.pro
+Expires: 2027-12-01T00:00:00Z
+Preferred-Languages: en
+Canonical: https://www.breakside.pro/.well-known/security.txt
+Policy: https://github.com/davedotluebke/breakside/blob/main/SECURITY.md

@@ -79,6 +79,7 @@ breakside/
 ├── manifest.json           # PWA manifest
 ├── service-worker.js       # Service worker for offline functionality
 ├── version.json            # Version tracking
+├── .well-known/security.txt # Where to report a security problem (RFC 9116)
 │
 ├── store/                   # Data layer
 │   ├── models.js           # Data structure definitions (Player, Game, Team, etc.)
@@ -1073,6 +1074,8 @@ The service worker implements a network-first strategy with cache fallback:
    link's code). Any other file is stored as it was asked for
 3. On failure (or timeout), serve from cache
 4. API calls to `api.breakside.pro` are never cached
+5. Files under `/.well-known/` are left to the browser: never answered or
+   cached here (§ CI/CD, "security.txt")
 
 Only **same-origin** responses are ever cached, so anything the app shell loads
 from a CDN is missing offline. That is why `vendor/` holds supabase-js, Font
@@ -4310,7 +4313,9 @@ and a systemd unit named `breakside`), `scripts/deploy-staging.sh`
 `scripts/backup-data.sh`, `scripts/cloudfront-csp-function.js`, the
 environment variables listed in `breakside_server/config.py`, and the sign-in
 mails for the Supabase project in `docs/sign-in-mail-templates.md`, without
-which a password-reset link does not work (§ Sign-in mail links).
+which a password-reset link does not work (§ Sign-in mail links). Put your own
+contact and address in `.well-known/security.txt` and `SECURITY.md`: both name
+this project's.
 
 ### CI/CD
 
@@ -4338,6 +4343,8 @@ The client (`main.js` `checkForAppUpdate`) compares builds and deploy stamps by 
 - Every page, script and stylesheet is sent with `Cache-Control: no-cache`: the browser may keep its copy and must ask before it uses it, so an unchanged file costs one short answer. This is for a browser in which no worker is in control: a first visit, an invite link or a link from a sign-in mail opened in a browser that has never had the app, a private window, another app's built-in browser. Pages, scripts and stylesheets are what must fit together, so all of them are listed and not the pages alone: a page that is asked about while its scripts are not would come up new with old scripts after a deploy. Under a worker the header changes nothing, since `cache: 'reload'` fetches each file whole whatever the header says. The list is `scripts/deploy-revalidate.txt`, shared by both deploys. Each sends the listed files a second time after the sync (`aws s3 cp --recursive`, with the exclude list applied after the list, so nothing is sent that the sync does not publish), because one `sync` puts the same headers on everything it uploads, and skips a file it takes to be unchanged, which would then stay without. The second upload has to follow the sync, which replaces a file together with its headers. If it fails, the deploy carries on with a warning: the files are up, without the header.
 
 `tests/unit/deployRevalidate.test.mjs` fails when a published page, script or stylesheet is not covered by the list, when a page loads something from this site that is not, and when the two deploys differ in how they send it. Pictures, fonts and video are left to the browser's rule of thumb: an old copy of one of those breaks nothing. Both deploys look for the two shared lists before they upload anything and stop if one is missing. A change to either list alone deploys nothing (`scripts/` is among the paths a push may touch without a deploy), so it takes effect with the next deploy.
+
+**security.txt** — `.well-known/security.txt` (RFC 9116) says where to report a security problem and links to `SECURITY.md`. It is a plain file that both deploys publish like any other: no line of the exclude list matches it, and a push that changes it deploys. It has an `Expires` date, after which nobody should go by it, so it must be renewed about once a year, and an old copy must not outlive the renewal. That is why it is on the `deploy-revalidate.txt` list although no page loads it, and why the service worker leaves `/.well-known/` alone. The AWS CLI sends it as `text/plain` without a charset, so it is kept to ASCII. Neither CloudFront function changes it: the short-link one answers only `/view/<hash>` and `/join/<code>`, and the content security policy one adds its header and nothing else. `tests/unit/securityTxt.test.mjs` holds all of this, and fails from 30 days before the `Expires` date as the reminder to renew it.
 
 **Staging** — Manual deploy via `./scripts/deploy-staging.sh "<short version description>"`:
 
