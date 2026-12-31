@@ -8,7 +8,8 @@
  * header is for a browser without one. Pages, scripts and stylesheets are
  * what must fit together, so the list is held to this: every one of them
  * that a deploy publishes is sent with the header, with whatever else a
- * page loads from this site, and nothing else is.
+ * page loads from this site, and nothing else is but security.txt, which
+ * says until when it holds (securityTxt.test.mjs).
  *
  * The filter rule is the AWS CLI's, written out below: the filters are read
  * in order, the last one that matches decides, and * also matches "/". The
@@ -159,8 +160,9 @@ test('nothing else is sent: not what a deploy does not publish, and not pictures
     }
     // These two are uploaded by themselves, with a stronger header.
     for (const path of ['service-worker.js', 'version.json']) assert.ok(!sent(path), `${path} would be sent`);
-    // Everything published that is not a page, a script or a stylesheet.
-    const others = FILES.filter(path => !/\.(html|js|css)$/.test(path));
+    // Everything published that is not a page, a script or a stylesheet, but
+    // for the one text file the list names.
+    const others = FILES.filter(path => !/\.(html|js|css)$/.test(path) && path !== '.well-known/security.txt');
     assert.ok(others.some(path => path.endsWith('.png')) && others.some(path => path.endsWith('.woff2')),
         'the pictures and fonts were not found');
     for (const path of others) assert.ok(!sent(path), `${path} would be sent`);

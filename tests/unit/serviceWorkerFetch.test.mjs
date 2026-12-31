@@ -289,6 +289,19 @@ test('API requests and non-GET requests are left to the browser', async () => {
     assert.equal(await dispatch(new FakeRequest(ORIGIN + '/', { method: 'POST', mode: 'navigate' })), undefined);
 });
 
+// security.txt says until when it holds, so a copy from an earlier visit must
+// never be what a reader is shown (tests/unit/securityTxt.test.mjs).
+test('a file under /.well-known/ is left to the browser, opened as a page or not', async () => {
+    const file = ORIGIN + '/.well-known/security.txt';
+    const { dispatch, puts } = loadWorker({
+        fetch: async () => { throw new Error('should not be called'); },
+        cached: { [ORIGIN + '/index.html']: shell, [file]: new FakeResponse('an old copy') },
+    });
+    assert.equal(await dispatch(nav(file)), undefined);
+    assert.equal(await dispatch(new FakeRequest(file)), undefined);
+    assert.deepEqual(puts, []);
+});
+
 // A request the worker re-issues with fetch() is checked against the WORKER's
 // content security policy as a connection (connect-src), whatever the page
 // wanted it for. So a page's outside stylesheet, font, script or API call must

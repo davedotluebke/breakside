@@ -16,6 +16,9 @@
 # another app's built-in browser. Pictures, fonts and video are left to the
 # browser: an old copy of one of those breaks nothing.
 #
+# And security.txt, which says until when it holds (its Expires line): once it
+# is renewed, a copy kept from before must not be what a reader is shown.
+#
 # The shared exclude list (deploy-excludes.txt) is applied after this one, so
 # nothing is sent that the deploy does not publish. A unit test
 # (tests/unit/deployRevalidate.test.mjs) fails when a published page, or
@@ -24,3 +27,4 @@
 *.html
 *.js
 *.css
+.well-known/security.txt

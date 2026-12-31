@@ -1480,6 +1480,8 @@ Remaining work:
 
 ## Backlog
 
+- [ ] **Renew `Expires` in `.well-known/security.txt` before 2027-11-01** (it reads 2027-12-01; `tests/unit/securityTxt.test.mjs` fails from 2027-11-01 and says how).
+
 - [x] **Point clock / pull reception follow-ups** (built 2026-09-22, merged 2026-09-26 as 2.6.0; see ARCHITECTURE.md § Point clock and the first touch). D points start on the pull since 2.6.1 (stopwatch tap / Proceed / landing tap / dismissal). Mid-point pickups after a block / stall / opponent error log a `Pickup` too since 2026-09-26 (turnover-to-pickup gaps are therefore measurable). Pull catches (`Pickup.pullCatch_flag`) and dropped pulls (`Turnover.isPullDrop()`) count at the Full stats level as *Pull catches* / *Pull drops* (a dropped pull stays inside Drops / TOs), and the replay editor edits a `Pickup` (receiver, spot, and the *caught the pull* flag for the pull reception only) — shipped in 2.6.2 (2026-09-26, `pull-reception-stats`). Still open, small: the Full tab's modifier strip skips a `Pickup`, so a mis-tapped *Picks Up* / *Catches Pull* is fixed by Undo or in the Log tab's editor.
 
 - [ ] **Public game listing, admin-only (the "Happening on Breakside" section).**
