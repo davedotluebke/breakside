@@ -10,8 +10,8 @@ Two concerns this module centralizes:
    the same directory and ``os.replace``s it into place — readers always see
    either the old or the new complete file, never a partial one.
 
-2. **Per-entity locking** — read-modify-write sequences (incrementing an
-   invite's ``uses``, adding to ``_index.json``, etc.) race under concurrent
+2. **Per-entity locking** — read-modify-write sequences (adding a game to an
+   event, changing a contact of an email list, etc.) race under concurrent
    requests: both read the old value, both write back, one update is lost.
    ``entity_lock(key)`` returns a process-wide lock for a logical key so those
    sequences can be serialized. The server runs single-worker (see
@@ -148,8 +148,9 @@ def entity_lock(key: str) -> threading.Lock:
     """Return a process-wide lock for ``key`` (created on first use).
 
     Use the same key string for every read-modify-write of the same logical
-    resource, e.g. ``entity_lock(f"membership-index")`` or
-    ``entity_lock(f"invite:{invite_id}")``.
+    resource, e.g. ``entity_lock(f"mail:{team_id}")``. (Memberships, invites
+    and share links have one lock each for all there is of them:
+    ``json_index``.)
     """
     with _locks_guard:
         lock = _locks.get(key)

@@ -254,11 +254,10 @@ class TestCodeLength:
             team_id=seeded["team_id"], role="viewer", created_by=OWNER["id"])
         # Re-mint the record under a 5-character code, the way it would have
         # been stored before the change.
-        invite_storage._update_index_remove(legacy)
         legacy["code"] = "X7K2M"
         invite_storage.atomic_write_json(
             invite_storage._invite_file(legacy["id"]), legacy)
-        invite_storage._update_index_add(legacy)
+        invite_storage.rebuild_invite_index()
 
         joiner = {"id": "len-joiner-5", "email": "5@test", "role": "authenticated"}
         _as(joiner)

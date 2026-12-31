@@ -455,7 +455,7 @@ class TestANewGameStartsWithNoLink:
 
         def not_asked(*args):
             raise AssertionError("every share record was read")
-        monkeypatch.setattr(share_storage, "_stored", not_asked)
+        monkeypatch.setattr(share_storage, "stored_shares", not_asked)
 
         assert share_storage.delete_leftover_shares(GAME_A1_AND_MORE) == 0
 
@@ -833,12 +833,13 @@ class TestBesideOtherWork:
         assert lock_was_free == [False]
 
     def test_a_record_that_goes_while_it_is_looked_up_is_not_found(self, world, links, monkeypatch):
-        from storage import share_storage
+        from storage import json_index, share_storage
 
         def open_too_late(path, *args, **kwargs):
-            Path(path).unlink()
+            if path.stem != "_index":
+                path.unlink()
             return open(path, *args, **kwargs)
-        monkeypatch.setattr(share_storage, "open", open_too_late, raising=False)
+        monkeypatch.setattr(json_index, "open", open_too_late, raising=False)
 
         assert share_storage.get_share(links["a1"]["id"]) is None
         assert share_storage.get_share_by_hash(links["a2"]["hash"]) is None
@@ -851,7 +852,8 @@ class TestBesideOtherWork:
 class TestWhenTheLookUpFileAndTheRecordsDisagree:
     """The look-up file is worked out from the share records, and the two
     can come apart: a record written or removed by hand, an older copy of the
-    file put back. A link goes by what its record says."""
+    file put back. A link goes by what its record says. (A look-up file that
+    is itself damaged or missing is made anew: test_damaged_records.py.)"""
 
     def test_a_record_the_look_up_file_does_not_have_goes_too(self, world, links):
         from storage import game_storage
@@ -871,9 +873,9 @@ class TestWhenTheLookUpFileAndTheRecordsDisagree:
 
         assert game_storage.delete_game(GAME_A1) is True
 
-        assert sorted(share_records(world["root"])) == sorted(
-            links[name]["id"] for name in ("a2", "event", "b1"))
-        assert not (world["root"] / "shares" / "_index.json").exists()
+        left = sorted(links[name]["id"] for name in ("a2", "event", "b1"))
+        assert sorted(share_records(world["root"])) == left
+        assert sorted(share_index(world["root"])["byHash"].values()) == left
 
     def test_an_entry_with_no_record_goes_too(self, client, world, links):
         from storage import game_storage
@@ -974,17 +976,18 @@ class TestWhenTheLookUpFileAndTheRecordsDisagree:
     ])
     def test_a_look_up_file_that_holds_no_index_does_not_stop_a_delete(
             self, client, world, links, content):
-        """The records say which links are the game's. The file is left as it
-        is, for whoever puts it right (``rebuild_share_index``)."""
+        """The records say which links are the game's. The file is made anew
+        from them."""
         from storage import event_storage, share_storage
-        look_up_file = world["root"] / "shares" / "_index.json"
-        look_up_file.write_bytes(content)
+        (world["root"] / "shares" / "_index.json").write_bytes(content)
 
         assert delete_as(client, COACH_A, GAME_A1).status_code == 200
 
-        assert look_up_file.read_bytes() == content
+        stored = comparable(share_index(world["root"]))
+        assert GAME_A1 not in stored["byGame"]
+        assert len(stored["byHash"]) == 3
+        assert stored == comparable(share_storage.rebuild_share_index())
         assert event_storage.get_event(world["event"])["gameIds"] == [GAME_A2]
-        share_storage.rebuild_share_index()
         assert answer(client, links["a1"]) == 404
         assert answer(client, links["a2"]) == 200
 
@@ -1341,14 +1344,14 @@ class TestWhenAnEventsLinksAndTheLookUpFileDisagree:
     def test_a_look_up_file_that_holds_no_index_does_not_stop_a_delete(
             self, client, world, links, content):
         from storage import share_storage
-        look_up_file = world["root"] / "shares" / "_index.json"
-        look_up_file.write_bytes(content)
+        (world["root"] / "shares" / "_index.json").write_bytes(content)
 
         assert delete_event_as(client, COACH_A, world["event"]).status_code == 200
 
-        assert look_up_file.read_bytes() == content
+        stored = comparable(share_index(world["root"]))
+        assert stored["byEvent"] == {} and len(stored["byHash"]) == 4
+        assert stored == comparable(share_storage.rebuild_share_index())
         assert not (world["root"] / "events" / f"{world['event']}.json").exists()
-        share_storage.rebuild_share_index()
         assert answer(client, links["event"]) == 404
         assert answer(client, links["a1"]) == 200
 
@@ -1567,7 +1570,7 @@ class TestErasingATeamWithADamagedShareRecordAbout:
         client.get(f"/api/games/{GAME_A1}/shares")
 
         [said] = [record.getMessage() for record in caplog.records
-                  if record.name.endswith("share_storage")]
+                  if record.name.endswith("json_index")]
         assert links["a1"]["id"] in said
         assert "Team-A" not in said and links["a1"]["hash"] not in said
 
@@ -1697,28 +1700,24 @@ class TestErasingATeamLeavesNoEntryOfItsLinks:
 
         erasure.erase_team(team)
 
-    @pytest.mark.parametrize("content, said", [
-        (b"[]", True), (b"null", True), (b"{ torn", True), (b"\xff\xfe\x00", True), (b"{}", True),
-        (b'{"byHash": 7, "byGame": [], "byEvent": null}', False),
+    @pytest.mark.parametrize("content", [
+        b"[]", b"null", b"{ torn 2026-09-12_Team-A_vs_Team-H", b"\xff\xfe\x00", b"{}",
+        b'{"byHash": 7, "byGame": [], "byEvent": null}',
     ])
     def test_a_look_up_file_that_holds_no_index_does_not_stop_an_erase(
-            self, client, world, links, content, said, caplog):
-        """The records say which links are the team's. The file is left as it
-        is, for whoever puts it right, and the log says so: a torn one can
-        still name the team's games."""
+            self, client, world, links, content):
+        """The records say which links are the team's. The file is made anew
+        from them: a torn one could still name the team's games."""
         from storage import share_storage
         share_storage.create_share_link(
             "2026-09-12_Team-A_vs_Team-H_1789000000009", TEAM_A, COACH_A["id"])
-        look_up_file = world["root"] / "shares" / "_index.json"
-        look_up_file.write_bytes(content)
+        (world["root"] / "shares" / "_index.json").write_bytes(content)
 
         previewed, erased = erase_as(client, COACH_A, TEAM_A)
 
         assert previewed["willErase"]["shares"] == erased["erased"]["shares"] == 5
         assert games_said_to_be_shared(previewed) == [2]  # The fifth's is not stored
-        assert share_files(world["root"]) == [links["b1"]["id"]]
-        assert look_up_file.read_bytes() == content
-        assert ("does not hold an index" in caplog.text) is said
+        assert only_team_b_is_left(world["root"], links)
 
     @pytest.mark.parametrize("opens", ["game", "event"])
     @pytest.mark.parametrize("before_the_record", [True, False], ids=["before", "after"])
@@ -1845,9 +1844,9 @@ class TestErasingATeamFindsItsLinksByTheirRecords:
             self, client, world, links, monkeypatch):
         """Another request deleted it after the folder was listed."""
         from storage import share_storage
-        record_files = share_storage._record_files
-        monkeypatch.setattr(share_storage, "_record_files", lambda: [
-            world["root"] / "shares" / "share_000000000000.json", *record_files()])
+        record_ids = share_storage.record_ids
+        monkeypatch.setattr(share_storage, "record_ids", lambda folder: [
+            "share_000000000000", *record_ids(folder)])
 
         previewed, erased = erase_as(client, COACH_A, TEAM_A)
 
@@ -1861,17 +1860,17 @@ class TestErasingATeamFindsItsLinksByTheirRecords:
 
         assert previewed["willErase"]["shares"] == erased["erased"]["shares"] == 0
         assert not (world["root"] / "shares").exists()
-        assert "does not hold an index" not in caplog.text
+        assert "could not be used" not in caplog.text
 
     @requires_nonroot
     def test_a_folder_that_cannot_be_listed_is_not_taken_for_an_empty_one(self, world, links):
         """An erase that cannot see the links does not say that there are none."""
-        from storage import erasure
+        from storage import RecordsUnreadable, erasure
         folder = world["root"] / "shares"
         before = tree(folder)
         folder.chmod(0o300)
         try:
-            with pytest.raises(PermissionError):
+            with pytest.raises(RecordsUnreadable):
                 erasure.erase_team(TEAM_A)
         finally:
             folder.chmod(0o755)

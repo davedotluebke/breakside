@@ -25,6 +25,7 @@ try:
     from auth.jwt_validation import assert_auth_configured, start_loading_signing_keys
     from auth import signing_keys
     from storage.file_utils import assert_data_dir_writable
+    from storage.json_index import RecordsUnreadable
     from storage.mail_storage import purge_expired_quarantine_everywhere
     from storage.tombstones import TeamClosed
     from auth.dependencies import team_closed_error
@@ -43,6 +44,7 @@ except ImportError:
     )
     from breakside_server.auth import signing_keys
     from breakside_server.storage.file_utils import assert_data_dir_writable
+    from breakside_server.storage.json_index import RecordsUnreadable
     from breakside_server.storage.mail_storage import purge_expired_quarantine_everywhere
     from breakside_server.storage.tombstones import TeamClosed
     from breakside_server.auth.dependencies import team_closed_error
@@ -64,6 +66,10 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(__name__)
+
+# How long the app waits before it asks again when the answer needs a file
+# that the server cannot read. That takes somebody to put it right.
+RECORDS_UNREADABLE_RETRY_SECONDS = 60
 
 # The SQS long-poll is 20s; give a stopping poller one full poll to return.
 RECEIVE_SHUTDOWN_SECONDS = 25
@@ -231,6 +237,16 @@ async def team_closed_handler(request: Request, exc: TeamClosed):
     routes that expect it answer it themselves; this is for the rest."""
     error = team_closed_error(exc)
     return JSONResponse(status_code=error.status_code, content={"detail": error.detail})
+
+
+@app.exception_handler(RecordsUnreadable)
+async def records_unreadable_handler(request: Request, exc: RecordsUnreadable):
+    """A file that the answer depends on is there and cannot be read: "I
+    cannot tell" (503), from whichever route came across it. Storage has
+    named the file in the log, once and not for every request."""
+    return JSONResponse(
+        status_code=503, content={"detail": str(exc)},
+        headers={"Retry-After": str(RECORDS_UNREADABLE_RETRY_SECONDS)})
 
 
 @app.exception_handler(Exception)

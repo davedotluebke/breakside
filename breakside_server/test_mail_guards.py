@@ -247,6 +247,24 @@ class TestAddressNames:
         assert ms.get_mail_slug_for_team(world.team_a) == "teama"
         assert ms.list_mail_event_locals() == {"teama-b-a": ("teama", "b-a")}
 
+    @pytest.mark.parametrize("name, event", [("team-c-states", None), ("team", "c-states")])
+    def test_a_new_name_may_not_make_an_event_lists_address_another_teams(self, world, name, event):
+        """Team A has an event list ``states``. Named ``team-c``, it would
+        have ``team-c-states@`` for it, and that is Team B already: its name,
+        or its own event list."""
+        from storage import mail_storage as ms
+        ms.add_mail_event(world.team_a, {"slug": "states", "name": "States"})
+        ms.create_mail_directory(world.team_b, name, "Team B")
+        if event:
+            ms.add_mail_event(world.team_b, {"slug": event, "name": "Team C States"})
+        slugs, events = ms.list_mail_slugs(), ms.list_mail_event_locals()
+        with pytest.raises(ValueError, match="team-c-states"):
+            ms.update_mail_settings(world.team_a, slug="team-c")
+        assert ms.get_mail_directory(world.team_a)["slug"] == "teama"
+        assert (ms.list_mail_slugs(), ms.list_mail_event_locals()) == (slugs, events)
+        ms.update_mail_settings(world.team_a, slug="team-d")
+        assert ms.list_mail_event_locals()["team-d-states"] == ("team-d", "states")
+
     def test_a_player_is_not_given_an_address_that_an_event_list_has(self, world):
         """Team B is ``alice`` with an event list ``teamc``. A new Team C
         takes ``teamc`` and has an Alice: she gets the next free name, and

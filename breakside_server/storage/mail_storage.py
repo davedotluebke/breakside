@@ -23,6 +23,9 @@ for that event and never receive the team's other mail. Their address
 local parts are registered in the slug index so inbound routing can match
 them exactly without opening every directory.
 
+The slug index is worked out from the directories, and made anew from them
+when it is damaged (json_index).
+
 Address rules (what a slug or alias may look like) live in mail/addresses.py;
 this module only enforces uniqueness and shape.
 """
@@ -31,15 +34,16 @@ import logging
 import os
 import re
 import secrets
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Collection, Dict, Iterable, List, Optional, Tuple
 
 from . import tombstones
 from ._config import config
 from .file_utils import atomic_write_json, entity_lock
 from .index_storage import is_valid_id
-from .json_index import JsonIndex
+from .json_index import DAMAGED, JsonIndex, RecordsUnreadable
 
 logger = logging.getLogger(__name__)
 
@@ -71,12 +75,6 @@ QUARANTINE_TTL_DAYS = 14
 # A team's display name is the "via <name>" of every From line and the start
 # of every default subject tag.
 DISPLAY_NAME_MAX = 60
-
-_slugs = JsonIndex(
-    path_getter=lambda: Path(MAIL_DIR) / "_slugs.json",
-    lock_key="mail-slugs",
-    empty=lambda: {"bySlug": {}, "byTeam": {}, "events": {}},
-)
 
 
 def _now() -> str:
@@ -140,22 +138,126 @@ def _append_record(path: Path, record: Dict[str, Any]) -> None:
 # Slug index
 # ==========================================================================
 
+def _team_folders() -> List[str]:
+    """The teams that have a folder here, by their IDs."""
+    try:
+        return sorted(path.name for path in Path(MAIL_DIR).iterdir() if path.is_dir())
+    except FileNotFoundError:
+        return []
+
+
+def _is_directory(team_id: str, record: Dict[str, Any]) -> bool:
+    """Whether what a file holds is this team's directory: it says under
+    which name the team's mail comes in."""
+    slug = record.get("slug")
+    return record.get("teamId") == team_id and isinstance(slug, str) and bool(slug)
+
+
+def _index_entry_add(index: Dict[str, Any], directory: Dict[str, Any]) -> None:
+    """Record a stored directory in the index: its slug and the addresses of
+    its event lists. Each was free when the team took it (``_claim_slug``,
+    ``_check_event_local``), and is not weighed against the others again.
+
+    All the same two teams can have one: a team takes it while the directory
+    that has it is torn, and then somebody puts that right. The older of the
+    two directories keeps it, if both can be read (what a damaged one has is
+    in the index already). The other team is not told, so the log says it.
+    """
+    team_id, slug = directory["teamId"], directory["slug"]
+    by_slug, by_event, lost = index["bySlug"], index["events"], []
+    if slug in by_slug or slug in by_event:
+        lost.append(slug)
+    if slug not in by_slug:
+        by_slug[slug], index["byTeam"][team_id] = team_id, slug
+        events = directory.get("events")
+        for event in events if isinstance(events, list) else ():
+            name = event.get("slug") if isinstance(event, dict) else None
+            if not isinstance(name, str) or not name:
+                continue
+            local, entry = f"{slug}-{name}", {"team": team_id, "slug": slug, "event": name}
+            if (local in by_slug and not _is_older_than_the_name(index, local, team_id)
+                    or by_event.setdefault(local, entry)["team"] != team_id):
+                lost.append(local)
+    if lost and _slugs.is_news(_directory_file(team_id)):
+        logger.error("mail: two teams have the same address name (%s). If both teams' email lists "
+                     "can be read, the older ones keep it. What is sent there does not reach the "
+                     "other team: its coach has to choose another name.", ", ".join(lost))
+
+
+def _is_older_than_the_name(index: Dict[str, Any], local: str, team_id: str) -> bool:
+    """Whether this team's event list has the address ``local`` although it is
+    another team's name. The directories are entered by age, so of two that can
+    be read it is not. A damaged one does not say how old it is. But if both
+    had the address in the index before this one, the event list was entered
+    first, unless it was only kept there for a directory that was damaged."""
+    other = index["bySlug"][local]
+    return other in index.get(DAMAGED, ()) and any(
+        before["bySlug"].get(local) == other
+        and before["events"].get(local, {}).get("team") == team_id
+        and team_id not in before.get(DAMAGED, ())
+        for before in _slugs.before(whole=True))
+
+
+def _teams_in_entry(bucket: str, key: str, value: Any) -> List[str]:
+    """The team that an entry of the index is about."""
+    if bucket == "byTeam":
+        return [key]
+    team = value.get("team") if bucket == "events" else value
+    return [team] if isinstance(team, str) else []
+
+
+_slugs = JsonIndex(
+    what="email directory",
+    path_getter=lambda: Path(MAIL_DIR) / "_slugs.json",
+    maps={"bySlug": str, "byTeam": str, "events": dict},
+    stored_ids=_team_folders,
+    file_of=_directory_file,
+    is_record=_is_directory,
+    add_entry=_index_entry_add,
+    ids_of=_teams_in_entry,
+)
+
+
 def list_mail_slugs() -> Dict[str, str]:
     """``{slug: teamId}`` for every team with mail configured."""
-    return dict(_slugs.load().get("bySlug", {}))
+    return dict(_slugs.load()["bySlug"])
 
 
 def resolve_mail_slug(slug: str) -> Optional[str]:
-    return _slugs.load().get("bySlug", {}).get(slug)
+    return _slugs.load()["bySlug"].get(slug)
 
 
 def get_mail_slug_for_team(team_id: str) -> Optional[str]:
-    return _slugs.load().get("byTeam", {}).get(team_id)
+    return _slugs.load()["byTeam"].get(team_id)
+
+
+def _has_name(team_id: str, slug: str) -> bool:
+    """Whether mail to ``slug`` comes to this team."""
+    index = _slugs.load()
+    return index["bySlug"].get(slug) == team_id and slug not in index["events"]
+
+
+def _assert_every_name_known(index: Dict[str, Any]) -> None:
+    """Before a team takes a name, for itself, an event list or a player. A
+    directory that nothing places has names as well, and as long as its file
+    is unreadable nobody can tell which: this one could be among them, and
+    that team's mail would come to this team. Raises RecordsUnreadable then."""
+    if _slugs.unknown(index):
+        raise RecordsUnreadable()
+
+
+def assert_mail_names_known() -> None:
+    """Before a message is dropped because no team has the address, or held
+    for a team that has no such player: the team that has it may be one whose
+    directory the server cannot read, and that nothing else names. Raises
+    RecordsUnreadable then."""
+    _assert_every_name_known(_slugs.load())
 
 
 def _claim_slug(index: Dict[str, Any], slug: str, team_id: str) -> None:
     """Point ``slug`` at ``team_id`` inside an open index update, releasing
     whatever slug the team held before. Raises ValueError if taken."""
+    _assert_every_name_known(index)
     owner = index["bySlug"].get(slug)
     if owner and owner != team_id:
         raise ValueError(f"The address name \"{slug}\" is already in use by another team.")
@@ -186,15 +288,20 @@ def list_mail_event_locals() -> Dict[str, Tuple[str, str]]:
     """
     index = _slugs.load()
     return {local: (entry["slug"], entry["event"])
-            for local, entry in (index.get("events") or {}).items()
+            for local, entry in index["events"].items()
             if entry.get("slug") and entry.get("event")}
 
 
 def _sync_event_locals(index: Dict[str, Any], team_id: str, slug: str,
-                       event_slugs: Iterable[str]) -> None:
+                       event_slugs: Iterable[str], new: Collection[str] = ()) -> None:
     """Make the index's event entries for ``team_id`` exactly ``event_slugs``
-    under ``slug``, inside an open index update. Raises ValueError when a
-    new local would shadow another team's address."""
+    under ``slug``, inside an open index update. Raises ValueError when one
+    of the ``new`` ones would shadow another team's address.
+
+    An older one that does has lost its address to that team
+    (``_index_entry_add``). It has no entry, and does not keep the rest from
+    being changed. If the team has lost its own ``slug`` like that, none has
+    one. Here it gets back what the other team has given up since."""
     events = index.setdefault("events", {})
     # A local already registered to this team keeps its place: an event
     # address matches before the slug rules, so a team that later claimed a
@@ -202,10 +309,22 @@ def _sync_event_locals(index: Dict[str, Any], team_id: str, slug: str,
     held = {l for l, e in events.items() if e.get("team") == team_id}
     for local in held:
         del events[local]
+    if index["bySlug"].get(slug) != team_id:
+        try:
+            _claim_slug(index, slug, team_id)
+        except (ValueError, RecordsUnreadable):
+            if new:
+                raise
+            return
     for event in event_slugs:
         local = f"{slug}-{event}"
         if local not in held:
-            _check_event_local(index, local, team_id)
+            try:
+                _check_event_local(index, local, team_id)
+            except (ValueError, RecordsUnreadable):
+                if event in new:
+                    raise
+                continue
         events[local] = {"team": team_id, "slug": slug, "event": event}
 
 
@@ -213,6 +332,7 @@ def _check_event_local(index: Dict[str, Any], local: str, team_id: str) -> None:
     """Refuse an event address that already means something to another team:
     its whole slug, one of its lists, or a player alias of its (see
     mail/addresses.py on why the two address shapes can meet)."""
+    _assert_every_name_known(index)
     other = (index.get("events") or {}).get(local)
     if other and other.get("team") != team_id:
         raise ValueError(f"The address \"{local}\" is already used by another team's event list.")
@@ -292,13 +412,31 @@ def normalize_contact(contact: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def get_mail_directory(team_id: str) -> Optional[Dict[str, Any]]:
+    """The team's directory, or None if it has none.
+
+    Raises if the file is damaged, and also if it holds another team's: this
+    team's mail would go to their people, and what a coach here changes would
+    be stored there.
+    """
     path = _directory_file(team_id)
     if not path.exists():
         return None
     with open(path, "r") as f:
         directory = _read_record(f.read())
+    if not isinstance(directory, dict) or not _is_directory(team_id, directory):
+        raise ValueError("The file with this team's email lists is damaged.")
     _normalize_directory(directory)
     return directory
+
+
+def count_mail_contacts(team_id: str) -> Optional[int]:
+    """How many contacts the team's directory has, or None if its file is
+    damaged and nobody can tell. (Raises if the folder it is in cannot be
+    entered. Then it cannot be deleted either.)"""
+    if not _directory_file(team_id).exists():
+        return 0
+    found, damaged = _directories_of([team_id])
+    return None if damaged else sum(len(directory.get("contacts") or []) for directory in found)
 
 
 def _normalize_directory(directory: Dict[str, Any]) -> None:
@@ -329,6 +467,14 @@ def _check_size(directory: Dict[str, Any]) -> None:
                             "Remove what is no longer needed first.")
 
 
+@contextmanager
+def _changing_names(team_id: str):
+    """Held while an address name of a team changes, until its directory is
+    stored: an index made anew in between would be made without the change."""
+    with entity_lock(f"mail:{team_id}"), _slugs.lock():
+        yield
+
+
 def _save_directory(directory: Dict[str, Any]) -> None:
     directory["updatedAt"] = _now()
     atomic_write_json(_directory_file(directory["teamId"]), directory)
@@ -341,10 +487,13 @@ def create_mail_directory(team_id: str, slug: str, display_name: str) -> Dict[st
         ValueError: slug already taken by another team, or directory exists.
     """
     display_name = clean_display_name(display_name)
-    with entity_lock(f"mail:{team_id}"):
+    with _changing_names(team_id):
         if _directory_file(team_id).exists():
             raise ValueError("Mail is already configured for this team.")
         with _slugs.update() as index:
+            # What a delete that was stopped has left. It would also speak for
+            # the age of the new directory (_is_older_than_the_name).
+            _slugs.drop(index, [team_id])
             _claim_slug(index, slug, team_id)
         directory = {
             "teamId": team_id,
@@ -369,11 +518,14 @@ def update_mail_settings(team_id: str, *, slug: Optional[str] = None,
     """
     if display_name is not None:
         display_name = clean_display_name(display_name)
-    with entity_lock(f"mail:{team_id}"):
+    with _changing_names(team_id):
         directory = get_mail_directory(team_id)
         if directory is None:
             raise FileNotFoundError(team_id)
-        if slug and slug != directory["slug"]:
+        # The name in the directory counts as a new one if mail to it does not
+        # come to the team: a change was not stored, or another team has that
+        # address (_index_entry_add). So the coach gets it back, or is told.
+        if slug and (slug != directory["slug"] or not _has_name(team_id, slug)):
             for contact in directory["contacts"]:
                 if contact.get("alias") == slug:
                     raise ValueError(f"The address name \"{slug}\" is already {contact['name']}'s player address name.")
@@ -383,7 +535,8 @@ def update_mail_settings(team_id: str, *, slug: Optional[str] = None,
             with _slugs.update() as index:
                 _claim_slug(index, slug, team_id)
                 # Event addresses carry the slug: cudo-states → cudo-mixed-states.
-                _sync_event_locals(index, team_id, slug, [e["slug"] for e in directory.get("events", [])])
+                events = [e["slug"] for e in directory.get("events", [])]
+                _sync_event_locals(index, team_id, slug, events, new=events)
                 # So do the players': alice-cudo → alice-cudo-mixed. None of
                 # them may come out as an event list's address, another
                 # team's or this one's: an event address is matched first.
@@ -406,10 +559,12 @@ def update_mail_settings(team_id: str, *, slug: Optional[str] = None,
 
 def team_has_mail(team_id: str) -> bool:
     """Whether anything mail-related is stored for the team: its folder
-    (directory, held mail, logs) or an address name claimed in its name."""
-    if _team_dir(team_id).exists():
-        return True
-    return team_id in (_slugs.load().get("byTeam") or {})
+    (directory, held mail, logs) or an address name claimed in its name. Looks
+    for both in any case: ``delete_mail_directory`` needs the index as well,
+    and whoever is about to delete a team hears from here, with nothing gone
+    yet, if it cannot be had (RecordsUnreadable)."""
+    named = team_id in _slugs.load()["byTeam"]
+    return named or _team_dir(team_id).exists()
 
 
 def delete_mail_directory(team_id: str) -> bool:
@@ -424,14 +579,14 @@ def delete_mail_directory(team_id: str) -> bool:
     """
     with entity_lock(f"mail:{team_id}"), entity_lock(f"mail-log:{team_id}"), \
             entity_lock(f"mail-delivery:{team_id}"), entity_lock(f"mail-held:{team_id}"):
+        # The folder first, and then the team's addresses. Stopped in
+        # between, that leaves addresses that lead nowhere. The other way
+        # round, an index made anew would give the team its addresses back.
         existed = _team_dir(team_id).exists()
-        with _slugs.update() as index:
-            previous = index["byTeam"].pop(team_id, None)
-            if previous:
-                index["bySlug"].pop(previous, None)
-            _sync_event_locals(index, team_id, previous or "", [])
         if existed:
             _rmtree(_team_dir(team_id))
+        with _slugs.update() as index:
+            _slugs.drop(index, [team_id])
         for provider_id in [p for p, team in _send_teams.items() if team == team_id]:
             _send_teams.pop(provider_id, None)
         return existed
@@ -447,20 +602,9 @@ def _rmtree(path: Path) -> None:
 
 
 def list_mail_directories() -> List[Dict[str, Any]]:
-    """Every team directory on disk (bounce intake scans these)."""
-    base = Path(MAIL_DIR)
-    if not base.exists():
-        return []
-    found = []
-    for path in sorted(base.glob("*/directory.json")):
-        try:
-            with open(path, "r") as f:
-                directory = _read_record(f.read())
-        except (json.JSONDecodeError, IOError):
-            continue
-        _normalize_directory(directory)
-        found.append(directory)
-    return found
+    """Every team directory on disk (bounce intake scans these). One that is
+    damaged is left out."""
+    return _directories_of(None)[0]
 
 
 # ==========================================================================
@@ -645,8 +789,11 @@ def _validate_contact(directory: Dict[str, Any], contact: Dict[str, Any],
     if not emails and kind != "player":
         raise ValueError("An email address is required.")
     if alias:
+        index = _slugs.load()
+        if not any(c["id"] == exclude_id and c.get("alias") == alias for c in directory["contacts"]):
+            _assert_every_name_known(index)  # It is a new one
         local = f"{alias}-{directory['slug']}"
-        event_owner = (_slugs.load().get("events") or {}).get(local)
+        event_owner = (index.get("events") or {}).get(local)
         if event_owner:
             raise ValueError(f"The address name \"{alias}\" would clash with an event list's address.")
         # In the subdomain spelling (alice@cudo.<base>) an alias shares its
@@ -919,7 +1066,7 @@ def add_mail_event(team_id: str, event: Dict[str, Any]) -> Dict[str, Any]:
     if "slug" not in clean or "name" not in clean:
         raise ValueError("slug and name are required.")
     _drop_erased_players(team_id, clean)
-    with entity_lock(f"mail:{team_id}"):
+    with _changing_names(team_id):
         directory = get_mail_directory(team_id)
         if directory is None:
             raise FileNotFoundError(team_id)
@@ -942,7 +1089,8 @@ def add_mail_event(team_id: str, event: Dict[str, Any]) -> Dict[str, Any]:
         directory["events"].append(record)
         _check_size(directory)
         with _slugs.update() as index:
-            _sync_event_locals(index, team_id, directory["slug"], [e["slug"] for e in directory["events"]])
+            _sync_event_locals(index, team_id, directory["slug"],
+                               [e["slug"] for e in directory["events"]], new=[record["slug"]])
         _save_directory(directory)
     return record
 
@@ -957,7 +1105,7 @@ def update_mail_event(team_id: str, event_id: str, updates: Dict[str, Any]) -> O
     event or the roster players on it. None when the list does not exist."""
     clean = _clean_event_updates(updates)
     _drop_erased_players(team_id, clean)
-    with entity_lock(f"mail:{team_id}"):
+    with _changing_names(team_id):
         directory = get_mail_directory(team_id)
         if directory is None:
             raise FileNotFoundError(team_id)
@@ -973,13 +1121,14 @@ def update_mail_event(team_id: str, event_id: str, updates: Dict[str, Any]) -> O
         _check_size(directory)
         if renamed:
             with _slugs.update() as index:
-                _sync_event_locals(index, team_id, directory["slug"], [e["slug"] for e in directory["events"]])
+                _sync_event_locals(index, team_id, directory["slug"],
+                                   [e["slug"] for e in directory["events"]], new=[event["slug"]])
         _save_directory(directory)
         return event
 
 
 def remove_mail_event(team_id: str, event_id: str) -> bool:
-    with entity_lock(f"mail:{team_id}"):
+    with _changing_names(team_id):
         directory = get_mail_directory(team_id)
         if directory is None:
             return False
@@ -2089,20 +2238,25 @@ def _links_player(directory: Dict[str, Any], player_id: str) -> bool:
     return False
 
 
-def _directories_of(teams: Optional[Iterable[str]]) -> List[Dict[str, Any]]:
+def _directories_of(teams: Optional[Iterable[str]]) -> Tuple[List[Dict[str, Any]], int]:
     """Every team's directory, or with ``teams`` given only theirs (and then
-    nobody else's file is opened)."""
+    nobody else's file is opened). One that is damaged is left out: it must
+    not stop whoever goes through them all. The second value says how many
+    those are."""
     if teams is None:
-        return list_mail_directories()
-    found = []
+        base = Path(MAIL_DIR)
+        teams = [path.parent.name for path in base.glob("*/directory.json")] if base.exists() else []
+    found, damaged = [], 0
     for team_id in sorted({t for t in teams if isinstance(t, str) and t}):
         try:
             directory = get_mail_directory(team_id)
-        except (json.JSONDecodeError, IOError):
+        except Exception as exc:  # noqa: BLE001 — whatever is wrong with one, the others are asked for
+            logger.warning("The email directory of a team is damaged and was left out: %s", type(exc).__name__)
+            damaged += 1
             continue
         if directory is not None:
             found.append(directory)
-    return found
+    return found, damaged
 
 
 def mail_teams_for_player(player_id: str, *, teams: Optional[Iterable[str]] = None) -> List[str]:
@@ -2110,7 +2264,7 @@ def mail_teams_for_player(player_id: str, *, teams: Optional[Iterable[str]] = No
 
     With ``teams`` given, only those teams' directories are read.
     """
-    return [directory["teamId"] for directory in _directories_of(teams)
+    return [directory["teamId"] for directory in _directories_of(teams)[0]
             if directory.get("teamId") and _links_player(directory, player_id)]
 
 
@@ -2186,12 +2340,13 @@ def scrub_player_from_mail(player_id: str, *, dry_run: bool = False,
     that hold the player some other way).
 
     Returns ``{"contacts", "quarantine", "logLines", "freeText",
-    "freeTextLeft", "textChecked", "held", "heldText"}``: contacts removed,
+    "freeTextLeft", "textChecked", "held", "heldText", "damaged"}``: contacts removed,
     held messages removed, log and delivery lines removed, lines of free
     text rewritten, lines that hold a single word the player went by (left
     as they are), directories whose free text was looked through, held
-    messages that stay, and how many of those name the player in the
-    subject. Held mail that stays is left as it is: its text is not
+    messages that stay, how many of those name the player in the subject,
+    and damaged directories, which could not be searched. Held mail that
+    stays is left as it is: its text is not
     searched, and it is deleted ``QUARANTINE_TTL_DAYS`` days after it
     arrived (what is already past that goes here, unless this is a dry run).
 
@@ -2200,7 +2355,7 @@ def scrub_player_from_mail(player_id: str, *, dry_run: bool = False,
     in ``text_teams`` is not rewritten and its logs are not read.
     """
     counts = {"contacts": 0, "quarantine": 0, "logLines": 0, "freeText": 0,
-              "freeTextLeft": 0, "textChecked": 0, "held": 0, "heldText": 0}
+              "freeTextLeft": 0, "textChecked": 0, "held": 0, "heldText": 0, "damaged": 0}
     wanted_text = {t for t in text_teams if isinstance(t, str)} if rewrite else set()
 
     def reword(holder: Dict[str, Any], key: str) -> bool:
@@ -2220,7 +2375,8 @@ def scrub_player_from_mail(player_id: str, *, dry_run: bool = False,
         changed = reword(entry, "subject")
         return reword(entry, "fromName") or changed
 
-    for directory in _directories_of(teams):
+    directories, counts["damaged"] = _directories_of(teams)
+    for directory in directories:
         team_id = directory.get("teamId")
         if not team_id:
             continue
