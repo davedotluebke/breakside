@@ -4322,6 +4322,8 @@ which a password-reset link does not work (§ Sign-in mail links).
 5. Uploads the stamped `version.json` and `service-worker.js` with no-cache headers
 6. Invalidates the CloudFront cache
 
+**Actions by commit** — Both workflows (`main.yml` and `tag-release.yml`) name each action by the full commit id of a release, with the release in a comment on the same line (`# v7.0.1`), so a run uses the same code until that line changes. `.github/dependabot.yml` has Dependabot propose newer releases once a week, as a pull request that moves the commit and the comment together. `.github/` is not on the deploy workflow's skip list, so merging one deploys the site again.
+
 **Version stamping** — Build numbers are **never committed**. The committed `version.json` carries the placeholder `build: "dev"` (and `service-worker.js` the cacheName `'build-dev'`); the committed semver `version` string is bumped manually via `python3 increment-version.py major|minor|patch`. At deploy time, both the production workflow and `deploy-staging.sh` run `increment-version.py stamp`, which:
 - computes the build number as `git rev-list --count HEAD` (deterministic, monotonic on `main`, no committed state);
 - writes it (plus `deployStamp`, and `deployLabel` on staging) into the *deployed* `version.json`;

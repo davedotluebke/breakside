@@ -1,0 +1,9 @@
+# The workflows name each action by the commit of a release, with the release
+# in a comment on the same line. Dependabot looks for newer releases once a
+# week and proposes a pull request that moves both.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
