@@ -1183,7 +1183,9 @@ function clearLocalOnlyFlag(type, id) {
  * @param {string|string[]} [playerNames] - Display names (name and nickname),
  *   matched in lines[].players alongside the ID.
  * @returns {{dropped: number, scrubbed: number, queuedGames: number,
- *            localPlayers: number, deadLetter: number}}
+ *            localPlayers: number, deadLetter: number, deadLetterScrubbed: number}}
+ *   `deadLetter`: set-aside uploads of the player, dropped.
+ *   `deadLetterScrubbed`: set-aside teams and events that listed them, cleaned.
  */
 function purgeErasedPlayerFromSync(playerId, playerNames) {
     // The erase took the player off every team, and that is stored by now.
@@ -1199,18 +1201,20 @@ function purgeErasedPlayerFromSync(playerId, playerNames) {
     const localRemoved = dropFromEntityMap(localPlayers, id => id === playerId);
     if (localRemoved) saveLocalPlayers();
 
-    const deadLetter = purgeDeadLetterFor({ playerId });
+    const deadLetter = purgeDeadLetterFor({ playerId, playerNames });
 
     log(`🧹 Post-erasure cleanup for player ${playerId}: ` +
         `${result.dropped} queued write(s) dropped, ${result.scrubbed} payload(s) scrubbed, ` +
-        `${localRemoved} offline record(s), ${deadLetter} quarantined item(s)`);
+        `${localRemoved} offline record(s), ${deadLetter.dropped} quarantined item(s) dropped, ` +
+        `${deadLetter.scrubbed} scrubbed`);
 
     return {
         dropped: result.dropped,
         scrubbed: result.scrubbed,
         queuedGames: result.queuedGames,
         localPlayers: localRemoved,
-        deadLetter,
+        deadLetter: deadLetter.dropped,
+        deadLetterScrubbed: deadLetter.scrubbed,
     };
 }
 
@@ -1242,7 +1246,7 @@ function purgeErasedTeamFromSync(teamId, gameIds = []) {
         localGames, (id, game) => known.has(id) || (game && game.teamId === teamId));
     if (gamesRemoved) saveLocalGames();
 
-    const deadLetter = purgeDeadLetterFor({ teamId, gameIds: [...known] });
+    const deadLetter = purgeDeadLetterFor({ teamId, gameIds: [...known] }).dropped;
 
     log(`🧹 Post-erasure cleanup for team ${teamId}: ` +
         `${result.dropped} queued write(s) dropped, ${teamsRemoved} offline team(s), ` +
@@ -1256,16 +1260,21 @@ function purgeErasedTeamFromSync(teamId, gameIds = []) {
     };
 }
 
-/** Rewrite the dead-letter list without the erased entity. Never throws. */
+/**
+ * Rewrite the dead-letter list without the erased entity: its own uploads
+ * dropped, and an erased player taken out of the teams and events that stay.
+ * Never throws.
+ * @returns {{dropped: number, scrubbed: number}}
+ */
 function purgeDeadLetterFor(target) {
     try {
         const stored = JSON.parse(localStorage.getItem(DEAD_LETTER_KEY) || '[]');
-        const { entries, dropped } = purgeDeadLetter(stored, target);
-        if (dropped) localStorage.setItem(DEAD_LETTER_KEY, JSON.stringify(entries));
-        return dropped;
+        const { entries, dropped, scrubbed } = purgeDeadLetter(stored, target);
+        if (dropped || scrubbed) localStorage.setItem(DEAD_LETTER_KEY, JSON.stringify(entries));
+        return { dropped, scrubbed };
     } catch (e) {
         console.warn('Failed to purge quarantined items after erasure:', e);
-        return 0;
+        return { dropped: 0, scrubbed: 0 };
     }
 }
 
