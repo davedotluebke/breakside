@@ -69,8 +69,16 @@ bold "pulled  : $AFTER  $(git log -1 --format=%s)"
 # compileall also doubles as a syntax gate — a file that will not compile
 # aborts the deploy BEFORE the restart, so a bad push cannot take the API
 # down.
+#
+# -I starts the interpreter in isolated mode: it takes modules from its own
+# library and the venv only, not from the folder it is started in (this one,
+# the checkout), and reads no PYTHON* setting. So the compiler is always the
+# standard one, and the files always go where the service looks for them:
+# __pycache__ beside each source, named for this interpreter's version. Keep
+# it on every line here that starts Python
+# (tests/unit/deployBackendScript.test.mjs).
 bold "compiling bytecode..."
-if ! "$VENV_PY" -m compileall -q "$SERVER_DIR"; then
+if ! "$VENV_PY" -I -m compileall -q "$SERVER_DIR"; then
     red   "=============================================================="
     red   " BYTECODE COMPILATION FAILED — NOT RESTARTING"
     red   " The working tree is at $AFTER but the service still runs the"
