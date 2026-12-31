@@ -4307,7 +4307,9 @@ To self-host, everything needed is here: `breakside_server/` (the API),
 `scripts/deploy-backend.sh` (assumes a root-owned clone at `/opt/breakside`
 and a systemd unit named `breakside`), `scripts/deploy-staging.sh`
 (parameterised by `STAGING_BUCKET`, `STAGING_CF_DIST`, `AWS_PROFILE`),
-`scripts/backup-data.sh`, `scripts/cloudfront-csp-function.js`, the
+`scripts/backup-data.sh` (run by root's cron; it reads the data directory as
+the account that owns it, so that account needs the instance role too, and it
+skips symbolic links), `scripts/cloudfront-csp-function.js`, the
 environment variables listed in `breakside_server/config.py`, and the sign-in
 mails for the Supabase project in `docs/sign-in-mail-templates.md`, without
 which a password-reset link does not work (§ Sign-in mail links).
