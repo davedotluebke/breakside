@@ -150,7 +150,7 @@ class TestTheMintedToken:
             "expires_after": {"anchor": "created_at", "seconds": 30},
             "session": {
                 "type": "transcription",
-                "audio": {"input": {"transcription": {"model": "gpt-4o-mini-transcribe"}}},
+                "audio": {"input": {"transcription": {"model": "gpt-live-transcribe"}}},
             },
         }
 
@@ -165,11 +165,33 @@ class TestTheMintedToken:
         assert speech.requests[0].json["expires_after"] == {
             "anchor": "created_at", "seconds": 45}
 
-    def test_the_other_transcription_model_gets_the_same_lifetime(self, client, speech):
-        assert mint(client, transcription_model="gpt-4o-transcribe").status_code == 200
-        sent = speech.requests[0].json
-        assert sent["expires_after"] == {"anchor": "created_at", "seconds": 30}
-        assert sent["session"]["audio"]["input"]["transcription"]["model"] == "gpt-4o-transcribe"
+    @pytest.mark.parametrize("model", [
+        "gpt-live-transcribe", "gpt-transcribe",
+        # Copies of the app in the field ask for these two until OpenAI
+        # shuts them down (2027-02-26).
+        "gpt-4o-transcribe", "gpt-4o-mini-transcribe",
+    ])
+    def test_every_model_the_app_can_ask_for_gets_the_same_body(self, client, speech, model):
+        resp = mint(client, transcription_model=model)
+        assert resp.status_code == 200
+        assert resp.json()["model"] == model
+        (sent,) = speech.requests
+        assert sent.json == {
+            "expires_after": {"anchor": "created_at", "seconds": 30},
+            "session": {
+                "type": "transcription",
+                # No turn_detection: gpt-live-transcribe must not be sent any.
+                "audio": {"input": {"transcription": {"model": model}}},
+            },
+        }
+
+    @pytest.mark.parametrize("model", [
+        "gpt-4o-transcribe-diarize", "gpt-realtime-whisper", "whisper-1",
+        "gpt-live-transcribe-2", "GPT-Live-Transcribe", "gpt-realtime", "", None,
+    ])
+    def test_a_model_that_is_not_on_the_list_is_refused_unasked(self, client, speech, model):
+        assert mint(client, transcription_model=model).status_code == 422
+        assert speech.requests == []
 
     def test_the_conversational_session_gets_the_same_lifetime(self, client, speech, monkeypatch):
         """The session kind an operator can switch back to by environment
@@ -186,7 +208,7 @@ class TestTheMintedToken:
         resp = mint(client)
         assert resp.json() == {
             "token": SECRET, "expires_at": 1_700_000_030,
-            "mode": "transcription", "model": "gpt-4o-mini-transcribe",
+            "mode": "transcription", "model": "gpt-live-transcribe",
         }
         assert OPENAI_KEY not in resp.text
 

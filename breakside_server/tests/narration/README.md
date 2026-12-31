@@ -127,9 +127,10 @@ These are good follow-ups; see `TODO.md` under "Audio-Driven Test Suite".
 
 Roughly a cent per scenario:
 
-- **Realtime API** (transcription session, audio in → text out): ~$0.003 per
-  minute of audio for `gpt-4o-mini-transcribe` (an earlier ~$0.06/min figure
-  here was ~20x too high — see `docs/narration-stt-research-2026-07.md`)
+- **Realtime API** (transcription session, audio in → text out): $0.017 per
+  minute of audio for `gpt-live-transcribe`, the runner's default as it is the
+  app's (OpenAI's pricing page, read 2026-12-30). The scenarios here have not
+  been run on it from this runner yet.
 - **Claude Haiku** (slow pass, `NARRATION_SLOW_MODEL`): ~$0.003–0.01 per scenario depending on transcript length
 
 A full suite of 10 scenarios runs for well under a dollar.
