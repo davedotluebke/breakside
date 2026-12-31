@@ -9,7 +9,7 @@
  * real one.
  *
  * The venv's interpreter is a stand-in too. It writes down every call with
- * its arguments and its whole environment, and then plays pip from a list of
+ * its arguments, its whole environment and its umask, and then plays pip from a list of
  * what is "installed" (state/installed.txt): `freeze` prints the list, a dry
  * run reports what differs from the lock, an install changes the list, and a
  * file in state/ makes a step fail (dry-run-fails, install-fails,
@@ -156,6 +156,7 @@ function scratchServer(t, { lock = LOCK, installed = AS_THE_LOCK, commitLock = t
     standIn(join(box, 'venv', 'bin', 'python'), `echo "python $*" | head -1 >> "${state}/calls"
 number=$(grep -c '^python ' "${state}/calls")
 env > "${state}/env.$number"
+umask > "${state}/umask.$number"
 if [[ $2 == -c ]]; then exec "${REAL_PYTHON}" -I -c "$3" "\${@:4}"; fi
 exec "${REAL_PYTHON}" -I "${state}/played_pip.py" "${state}" "$@"`);
     writeFileSync(join(box, 'venv', 'pyvenv.cfg'), 'home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.12.14\n');
@@ -178,9 +179,10 @@ exec "${REAL_PYTHON}" -I "${state}/played_pip.py" "${state}" "$@"`);
         /** The copies of the venv beside the checkout. */
         copies: () => readdirSync(root).filter(name => name.includes('-venv-')).sort(),
         /** Runs the script from `/`, with the script on standard input as a pipe through ssh has it. */
-        run(args = [], extraEnv = {}) {
+        run(args = [], extraEnv = {}, { umask } = {}) {
             writeFileSync(join(state, 'calls'), '');
-            const done = spawnSync('bash', ['-s', '--', ...args], {
+            const shell = umask ? ['-c', `umask ${umask} && exec bash -s -- "$@"`, 'bash', ...args] : ['-s', '--', ...args];
+            const done = spawnSync('bash', shell, {
                 cwd: '/', env: { ...env, ...extraEnv }, encoding: 'utf8', input: readFileSync(copy, 'utf8'), timeout: 60_000,
             });
             const calls = text(join(state, 'calls')).split('\n').filter(Boolean);
@@ -191,6 +193,8 @@ exec "${REAL_PYTHON}" -I "${state}/played_pip.py" "${state}" "$@"`);
                 /** The calls of pip, each without the part that is the same for all. */
                 pip: calls.filter(call => call.startsWith(`python ${PIP}`)).map(call => call.slice(`python ${PIP} `.length)),
                 services: calls.filter(call => !call.startsWith('python ')),
+                /** The umask each call of the interpreter was started with. */
+                umasks: calls.filter(call => call.startsWith('python ')).map((call, index) => text(join(state, `umask.${index + 1}`)).trim()),
                 /** The environment each call of the interpreter was started with, bash's own additions left out. */
                 environments: calls.filter(call => call.startsWith('python ')).map((call, index) => ({
                     call,
@@ -287,6 +291,14 @@ test('pip gets nothing from the environment it is started in', t => {
     for (const { call, env } of ofPip) {
         assert.deepEqual(env, { HOME: '/nonexistent', PATH: '/usr/bin:/bin', PIP_CONFIG_FILE: '/dev/null', TMPDIR: '/var/tmp' }, call);
     }
+});
+
+test('what root installs stays readable by the service: pip runs with umask 022, whatever the caller has', t => {
+    const server = scratchServer(t, { installed: BEHIND });
+    const ran = server.run(['--install'], {}, { umask: '077' });
+    assert.equal(ran.status, 0, ran.out);
+    assert.equal(ran.umasks.length, 7, ran.calls.join('\n'));
+    assert.deepEqual([...new Set(ran.umasks)], ['0022']);
 });
 
 test('a look says what an install would change, and changes nothing', t => {

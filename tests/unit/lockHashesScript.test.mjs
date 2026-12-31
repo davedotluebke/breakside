@@ -50,13 +50,18 @@ function scratch(t, lock, answers) {
 
 const TWO = '# The set.\nPyYAML==6.0.3\n\n# Added later.\ncertifi==2026.10.19\n';
 const TWO_ANSWERS = {
-    'pyyaml/6.0.3': [wheel('c', 'pyyaml-6.0.3-cp312-cp312-manylinux_2_28_x86_64.whl'), sdist('e'), wheel('a', 'pyyaml-6.0.3-cp312-cp312-macosx_11_0_arm64.whl')],
+    // In an order that is neither sorted nor sorted backwards.
+    'pyyaml/6.0.3': [
+        wheel('c', 'pyyaml-6.0.3-cp312-cp312-manylinux_2_28_x86_64.whl'), sdist('e'),
+        wheel('a', 'pyyaml-6.0.3-cp312-cp312-macosx_11_0_arm64.whl'), wheel('d', 'pyyaml-6.0.3-cp312-cp312-win_amd64.whl'),
+    ],
     'certifi/2026.10.19': [sdist('f'), wheel('b')],
 };
 const TWO_WRITTEN = `# The set.
 PyYAML==6.0.3 \\
     --hash=sha256:${digest('a')} \\
-    --hash=sha256:${digest('c')}
+    --hash=sha256:${digest('c')} \\
+    --hash=sha256:${digest('d')}
 
 # Added later.
 certifi==2026.10.19 \\
@@ -68,12 +73,12 @@ test('it writes the hash of every wheel and of no source archive, and keeps comm
     const done = lock.run();
     assert.equal(done.code, 0, done.err);
     assert.equal(lock.text(), TWO_WRITTEN);
-    assert.match(done.out, /2 requirements, 3 wheel hashes: \S+ rewritten \(2 requirement\(s\) changed\)\n$/);
+    assert.match(done.out, /2 requirements, 4 wheel hashes: \S+ rewritten \(2 requirement\(s\) changed\)\n$/);
     assert.deepEqual(lock.files(), ['answers', 'requirements.lock'], 'nothing else is left behind');
 
     const again = lock.run();
     assert.equal(again.code, 0);
-    assert.equal(again.out, '2 requirements, 3 wheel hashes: nothing to change\n');
+    assert.equal(again.out, '2 requirements, 4 wheel hashes: nothing to change\n');
     assert.equal(lock.text(), TWO_WRITTEN);
 });
 
@@ -81,7 +86,7 @@ test('--check says the lock is as PyPI lists it, and changes nothing either way'
     const lock = scratch(t, TWO_WRITTEN, TWO_ANSWERS);
     const same = lock.run('--check');
     assert.equal(same.code, 0, same.err);
-    assert.equal(same.out, '2 requirements, 3 wheel hashes: the lock has exactly the hashes PyPI lists\n');
+    assert.equal(same.out, '2 requirements, 4 wheel hashes: the lock has exactly the hashes PyPI lists\n');
 
     // A wheel for another platform is added to a version that is pinned.
     lock.answer('certifi/2026.10.19', [wheel('b'), wheel('d', 'certifi-2026.10.19-new-platform.whl')]);
@@ -195,12 +200,17 @@ test('what follows a requirement must be its hashes', t => {
     }
 });
 
-test('a wheel entry without a SHA-256 is refused', t => {
-    const lock = scratch(t, TWO, { ...TWO_ANSWERS, 'certifi/2026.10.19': [{ packagetype: 'bdist_wheel', filename: 'b.whl', digests: { md5: 'a'.repeat(32) } }] });
-    const done = lock.run();
-    assert.equal(done.code, 2);
-    assert.match(done.err, /a wheel entry without a sha256/);
-    assert.equal(lock.text(), TWO);
+test('an entry called a wheel that has no SHA-256, or is not a .whl file, is refused', t => {
+    for (const entry of [
+        { packagetype: 'bdist_wheel', filename: 'b.whl', digests: { md5: 'a'.repeat(32) } },
+        { packagetype: 'bdist_wheel', filename: 'certifi-2026.10.19.tar.gz', digests: { sha256: digest('b') } },
+    ]) {
+        const lock = scratch(t, TWO, { ...TWO_ANSWERS, 'certifi/2026.10.19': [entry] });
+        const done = lock.run();
+        assert.equal(done.code, 2, entry.filename);
+        assert.match(done.err, /a wheel entry without a sha256 or a \.whl name/);
+        assert.equal(lock.text(), TWO);
+    }
 });
 
 test('the script uses the standard library alone, and asks PyPI alone', () => {
