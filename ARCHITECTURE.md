@@ -2885,7 +2885,7 @@ Two limits on what a page sees of an answer from another origin. It can read `Re
 
 Tests: `tests/unit/syncQueuePolicy.test.mjs`, `tests/scenarios/42-sync-queue-waits.spec.ts`.
 
-**What a refresh takes over.** At every refresh interval the app asks for the account's teams and their players (`syncUserTeams`, `store/sync.js`): on the teams screen each time, elsewhere only outside a game, and when a quick check has found that something changed on the server (`checkForUpdates`). A team or a player whose stored `updatedAt` is later than this device's is taken over, unless the answer can be from before a change made on this device (`answerMayPredateChange`: the change is still on the queue, or was not known to be stored when the question was asked). Without that rule a player just added could drop off this device's copy, and the next change made here would be uploaded without them. What is passed over is asked for again at the next interval, because another coach's change can be in it, too, and so is an answer that did not come (`askAgain`). The times alone do not tell:
+**What a refresh takes over.** At every refresh interval the app asks for the account's teams and their players (`syncUserTeams`, `store/sync.js`): on the teams screen each time, elsewhere only outside a game, and when a quick check has found that something changed on the server (`checkForUpdates`). What a device takes over during a game is further down. A team or a player whose stored `updatedAt` is later than this device's is taken over, unless the answer can be from before a change made on this device (`answerMayPredateChange`: the change is still on the queue, or was not known to be stored when the question was asked). Without that rule a player just added could drop off this device's copy, and the next change made here would be uploaded without them. What is passed over is asked for again at the next interval, because another coach's change can be in it, too, and so is an answer that did not come (`askAgain`). The times alone do not tell:
 
 - An upload leaves this device's own `updatedAt` at its old value on purpose: were it moved, an upload that never arrives would hold off what other coaches change. Adding a player to a team or taking one off does not move it either. So the stored team often looks newer.
 - The server writes its times without a time zone, and the app reads them as local ones. To a device west of the server, a stored player looks hours newer than an edit made a moment ago.
@@ -2905,7 +2905,7 @@ What a coach is in the middle of on a screen outlives a refresh:
 
 Tests: `tests/scenarios/45-team-refresh.spec.ts`, `46-team-lines.spec.ts`.
 
-**What an upload of a team stores.** The server replaces the stored team with the one it is sent, and a device's copy can be old: the teams are not refreshed while a game is on, and a change made without a connection is sent before anything is refreshed. So the app asks for the stored team before it uploads one, and makes the upload from the two (`withStoredTeam`, `store/sync.js`; the rules are in `store/teamMerge.js`, a pure module):
+**What an upload of a team stores.** The server replaces the stored team with the one it is sent, and a device's copy can be old: while a game is on it takes over only what was added to the team, and a change made without a connection is sent before anything is refreshed. So the app asks for the stored team before it uploads one, and makes the upload from the two (`withStoredTeam`, `store/sync.js`; the rules are in `store/teamMerge.js`, a pure module):
 
 - **Players**: everyone on this device's copy, and everyone on the stored team who was not taken off here.
 - **Lines**: in the same way. A line has no id, so two with the same name and the same players are one line.
@@ -2913,7 +2913,7 @@ Tests: `tests/scenarios/45-team-refresh.spec.ts`, `46-team-lines.spec.ts`.
 
 The two copies do not tell a player who was taken off here from one whom another coach has added, or an old setting from a new one. So an upload carries a note of what was changed (`changes`, on its item in the queue), and every call of `syncTeamToCloud` says what that is: `{ fields: ['teamSymbol', 'iconUrl'] }` for settings, `{ removed: { playerIds } }` or `{ removed: { lines } }` for what was taken away, nothing for a player or a line that was added. A setting that is not named there is not stored, so a new one has to be.
 
-A player found on the stored team this way is on this device's roster from then on, and on the Line tab of the game that is on (in an event's game, once they are on the event's roster). Other coaches' lines and settings come with the next refresh.
+A player or a line found on the stored team this way is on this device's team from then on, and on the Line tab of the game that is on (in an event's game, once the player is on the event's roster). Other coaches' settings come with the next refresh.
 
 When two coaches have added the same person, each device has given them an id. A player here who is not on the stored team, but has the name of one who is, takes the stored id, as in a refresh: on the team, in the event and the game that are on, and in what is queued of the team and its events (`adoptStoredId`).
 
@@ -2922,6 +2922,21 @@ While the stored team cannot be read, the change stays on the device: sent witho
 One gap is left. What another coach stores between the question and the upload is replaced, until the next change to the team on their device. And an older copy of the app still replaces the whole team with its own.
 
 Tests: `tests/unit/teamMerge.test.mjs`, `tests/scenarios/48-team-upload.spec.ts`.
+
+**What another coach adds during a game.** The teams are not refreshed while a game is on. A refresh takes over everything, and lines and points name their players: one who is gone by then, or has another name, would be missing from the point that is being played. What was added takes nobody away, so a new player or a new line does not wait (`followStoredTeam`, `store/sync.js`). It is on the roster and the Line tab as soon as this device learns of it, with nothing pressed. Everything else, such as another number or a player who was taken off, comes after the game.
+
+The device learns of it from a change stamp of the stored team (`teamStamp`, the time its file was written), and asks for the team only when the stamp is not the one it saw last:
+
+- **On the game screen** the stamp is in the answer to the controller ping: every 2 seconds with several coaches, every 10 for a coach alone.
+- **On the roster, opened from the game,** the ping rests. The roster poll asks `GET /api/games/{id}/poll` instead, at every refresh interval (`lookAtStoredTeam`).
+
+The rules are those of a refresh and of an upload: whoever was taken off here stays off, and an answer that can be from before a change made here is not used. Nothing is asked while an upload of the team waits, because that asks for the stored one itself. In these cases, and when there is no answer, the stamp counts as not seen, and the next one asks again. Three more things to know:
+
+- Taking something over uploads nothing. Every phone in the game does it at about the same moment, and if each of them stored its game, all of them would read it again. (When a player here takes the stored id, the game does change, and is stored.)
+- An event lists its players by id. When both have changed, the game screen looks at the event after the team (`pingController`, `game/controllerState.js`), so that a new player can be picked, and is named in the message about the roster.
+- A server without the stamp changes nothing: what was added then comes with the next upload of the team, or after the game.
+
+Tests: `tests/scenarios/49-team-during-game.spec.ts`; that an idle game asks for no team, `09-in-game-change-gate.spec.ts`; the stamp, `breakside_server/test_game_poll.py`.
 
 ### Diverged game copies
 
@@ -4559,7 +4574,8 @@ thing they updated didn't exist.
 ### The shared base tick
 
 The plan says *whether* a loop may run; `breakside:power-tick` says *when*. The
-four out-of-game polls (`TICK_DRIVEN_LOOPS` in `powerPolicy.js`) don't own
+four out-of-game polls (`TICK_DRIVEN_LOOPS` in `powerPolicy.js`; the roster poll
+goes on while the roster is open over a game) don't own
 intervals at all — `powerManager` runs one interval and dispatches a tick
 carrying the ids that are due:
 
@@ -4623,6 +4639,12 @@ Two sources, and the cheap one is the point:
 yet — has to mean refetch. That is the only direction in which this can lose
 data, and it would fail silently rather than loudly, which is why the rule lives
 in one pure module with its own tests.
+
+The ping also carries the stamps of the game's event and of its team
+(`eventStamp`: § Tournament Events and Phases, "Editing the event roster during
+an event"; `teamStamp`: § Offline Support, "What another coach adds during a
+game"). For those two an unknown stamp means "leave it alone": an older server
+sends none, and the app then does what it did before there were any.
 
 **The stamp is claimed before the fetch, never after.** A write landing in
 between costs one extra refetch next tick; recording the later stamp would mark
