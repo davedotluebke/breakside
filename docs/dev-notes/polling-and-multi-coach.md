@@ -24,6 +24,13 @@ Three races were left in the specs that do this. All of them are closed by helpe
 - **A role moves to B in one step** (`takeRoleFrom()`), not by a release and a claim. In between nobody holds it, and a page that pings just then says "You no longer hold ..." and never names the new holder.
 - **The server has the page's answer before the next request goes out** (`answerHandoff()`). The page takes the question away at the press of the button and sends the answer then. Until it arrives the hand-off is pending, and the server refuses another one with a 409.
 
+## The ping away from the game screen
+
+Seen 2026-12-31. The ping stops on every screen that is not the game's (`manageControllerPolling`, `screens/navigation.js`), so a coach who opens the roster from the game is away for the others after a while. Two things follow that are easy to miss:
+
+- **One account on two phones: the other phone slows down.** The latch that keeps a phone at the fast interval goes by accounts (`multiCoachSeen`, `game/controllerState.js`). With one account it is never set, and the phone that stays in the game pings every 10 s until the other one is back. Whatever it learns from the ping can take that long.
+- **A ping does not mean that the game screen is showing.** A phone that is locked on the roster and taken out again pings there too: the wake recovery starts the ping for the game that is on, whatever the screen, and the next change of screen stops it.
+
 ## Tuning knob
 
 If discovery latency (a solo coach is up to one slow interval late noticing an arrival) matters in the field, `BREAKSIDE_PING_INTERVAL_SOLO` tunes it server-side with no client deploy.
