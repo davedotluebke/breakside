@@ -2,14 +2,14 @@
  * One team in two places: on the device a test drives, and on the server.
  *
  * For the specs about what the app sends of a team and what it takes over
- * (45-team-refresh, 46-team-lines, 48-team-upload): a coach's own team to work
- * with, what a coach does on the roster screen, what each side has of the team
- * afterwards, another coach's change made on the server, and ways to put one
- * request in front of another.
+ * (45-team-refresh, 46-team-lines, 48-team-upload, 49-team-during-game): a
+ * coach's own team to work with, what a coach does on the roster screen and
+ * during a game, what each side has of the team afterwards, another coach's
+ * change made on the server, and ways to put one request in front of another.
  */
-import { test, expect, Page } from '@playwright/test';
+import { test, expect, Browser, Page } from '@playwright/test';
 import { TEST_PARAMS, BACKEND_URL } from './constants';
-import { createTeam, openEditRoster, addPlayer } from './app';
+import { createTeam, openEditRoster, addPlayer, backToStartGame, startGame } from './app';
 import { coachHeaders } from './controllerApi';
 
 /**
@@ -21,12 +21,16 @@ export function coach() {
   return `coach-${testId}-${repeatEachIndex}-${retry}`;
 }
 
+/** The player whom another coach adds, in the tests about that. */
+export const DANA = { id: 'Dana-d0d0', name: 'Dana', gender: 'FMP', number: '22' };
+
 // ─── The requests ───────────────────────────────────────────────────────────
 
 export const TEAM_UPLOADS = /\/api\/teams$/;
 export const PLAYER_UPLOADS = /\/api\/players$/;
 export const TEAMS_LIST = /\/api\/auth\/teams$/;
 export const PLAYERS_LIST = /\/api\/teams\/[^/]+\/players$/;
+export const STORED_TEAM = /\/api\/teams\/[^/]+$/;
 
 /** Something to wait for, and the call that ends the wait. */
 export function gate() {
@@ -123,6 +127,78 @@ export async function createLine(page: Page, name: string) {
   await page.click('.add-line-button');
 }
 
+/** Delete the line that comes first in the list. */
+export async function deleteFirstLine(page: Page) {
+  await page.click('.delete-line-button');
+  await page.check('#line-0');
+  await page.click('.delete-line-dialog .delete');
+}
+
+/** On the first screen. A team with a game that is on can be open already. */
+export async function openTeamCard(page: Page) {
+  await expect(page.locator('.team-header')).toBeVisible();
+  if (!await page.locator('.team-games-container').isVisible()) await page.locator('.team-header').click();
+}
+
+/** From the roster to the card of the team on the first screen. */
+export async function backToTeamCard(page: Page) {
+  await backToStartGame(page);
+  await page.click('#backFromStartGameBtn');
+  await openTeamCard(page);
+}
+
+// ─── During a game ──────────────────────────────────────────────────────────
+
+/** How often the app looks for changes on the roster screen. */
+export const REFRESH_INTERVAL_MS = 10_000;
+
+/** From the game to the team's roster. */
+export async function openRoster(page: Page) {
+  await page.click('#gameMenuBtn');
+  await page.click('#menuRoster');
+  await expect(page.locator('#rosterList')).toBeVisible();
+}
+
+/** From the roster to the game it was opened from. */
+export async function backToGame(page: Page) {
+  await page.click('#backToStartGameBtn');
+  await expect(page.locator('.game-screen-container')).toBeVisible();
+}
+
+/** A game of a team with Alice is on; the coach is on the team's roster. */
+export async function gameOn(page: Page) {
+  const teamId = await teamWithAlice(page);
+  await backToStartGame(page);
+  await startGame(page, 'offense');
+  await openRoster(page);
+  await everythingStored(page);
+  return teamId;
+}
+
+/** As gameOn, with a game of an event. */
+export async function eventGameOn(page: Page) {
+  const teamId = await teamWithAlice(page);
+  await backToTeamCard(page);
+  await page.click('.new-event-btn');
+  await page.fill('#newEventName', 'Fall Test Classic');
+  await page.click('#createEventBtn');
+  await page.click('.event-new-game-btn');
+  await startGame(page, 'offense');
+  await openRoster(page);
+  await everythingStored(page);
+  return teamId;
+}
+
+/** Another device in the game that is on. Its context is the caller's to close. */
+export async function joinGame(browser: Browser) {
+  const page = await (await browser.newContext()).newPage();
+  await openApp(page);
+  await openTeamCard(page);
+  await page.locator('.game-item .game-join-btn', { hasText: 'Join' }).click();
+  await expect(page.locator('.game-screen-container')).toBeVisible();
+  return page;
+}
+
 // ─── What the team is, here and on the server ───────────────────────────────
 
 type Line = { name: string; players: string[] };
@@ -165,10 +241,11 @@ export const storedLines = async (page: Page, teamId: string) => asText((await s
 
 /**
  * Another coach's device stores these players, and the team with them on it.
- * `changes` is what else that coach changed about the team.
+ * `changes` is what else that coach changed about the team; given a whole
+ * team, theirs is made from that one instead of from what is stored by now.
  */
 export async function storeElsewhere(page: Page, teamId: string, players: { id: string }[], changes = {}) {
-  const team = await storedTeam(page, teamId);
+  const team = { ...await storedTeam(page, teamId), ...changes };
   const updatedAt = new Date().toISOString();
   const playerIds = [...new Set([...team.playerIds, ...players.map(p => p.id)])];
   const store = async (kind: string, data: object) => {
@@ -176,5 +253,5 @@ export async function storeElsewhere(page: Page, teamId: string, players: { id: 
     expect(resp.ok(), `${kind}: ${resp.status()}`).toBe(true);
   };
   for (const player of players) await store('players', { ...player, teamId, updatedAt });
-  await store('teams', { ...team, ...changes, playerIds, updatedAt });
+  await store('teams', { ...team, playerIds, updatedAt });
 }

@@ -25,11 +25,12 @@ import { newerSquadDefinition, applySquadDefinition, squadDefinition } from './s
 import { makeAuthFetch } from './authFetchLogic.js';
 import { syncAnswer, makeQueuePause, saidByServer } from './syncQueuePolicy.js';
 import {
-    noteChange, mergeTeam, samePersonHere, replaceIdOnTeam, replaceIdOnEvent, replaceIdInGame,
+    noteChange, mergeTeam, mergeLines, samePersonHere, replaceIdOnTeam, replaceIdOnEvent, replaceIdInGame,
 } from './teamMerge.js';
 import { log } from '../utils/logger.js';
 import { resolveApiOverride } from '../utils/apiOrigin.js';
 import { newIdTable, toIdTable } from '../utils/idTable.js';
+import { normalizeStamp, stampSaysChanged } from '../utils/changeStamp.js';
 import {
     purgePlayerFromQueue, purgeTeamFromQueue, dropFromEntityMap, purgeDeadLetter,
 } from './erasureCleanup.js';
@@ -233,6 +234,9 @@ const lastStoredAt = new Map();
 const takenOffHere = new Set();
 // Teams erased on this device, by id. An answer that lists one is from before.
 const teamsErasedHere = new Set();
+// The change stamp each stored team had when this device last looked at it
+// during a game, by team id (followStoredTeam).
+const teamStampsSeen = new Map();
 
 // An upload that waits outlives the page, and so does the note of what it is
 // to bring (store/teamMerge.js). One that an older version of the app has
@@ -1586,7 +1590,7 @@ async function syncTeamToCloud(team, change = {}) {
 const STORED_TEAM_LIMIT_MS = 10000;
 
 /**
- * Ask for a stored team, or for a part of it, before an upload.
+ * Ask for a stored team, or for a part of it.
  * @param {string} teamId
  * @param {string} [part] - '/players': the records of everyone on it
  * @returns {Promise<object|null>} null: this account has no such team stored,
@@ -1612,20 +1616,31 @@ async function askAboutTeam(teamId, part = '') {
 }
 
 /**
+ * Ask for a stored team, and for the records of those on it who are new to
+ * this device.
+ * @param {string} teamId
+ * @returns {Promise<{stored: object|null, players: object[]}>}
+ * @throws what askAboutTeam throws
+ */
+async function readStoredTeam(teamId) {
+    const stored = await askAboutTeam(teamId);
+    const here = new Set(teams.find(t => t.id === teamId)?.teamRoster.map(p => p.id));
+    const isNew = id => !here.has(id) && !wasTakenOffHere(teamId, id);
+    const answer = [...new Set(stored?.playerIds)].some(isNew) ? await askAboutTeam(teamId, '/players') : null;
+    return { stored, players: answer?.players ?? [] };
+}
+
+/**
  * The upload of a team, made to fit the team as it is stored by now
- * (store/teamMerge.js mergeTeam). Players whom another coach has added are
- * put on the team here as well: this coach sees them on the roster, and can
- * pick them for the next point.
+ * (store/teamMerge.js mergeTeam). What another coach has added is put on the
+ * team here as well.
  * @param {object} item - the queued item; it stays as it is
  * @returns {Promise<object|null>} the item to send; null if it is not to be
  *     sent any more
  */
 async function withStoredTeam(item) {
     const askedAt = performance.now();
-    const stored = await askAboutTeam(item.id);
-    const storedIds = new Set(stored?.playerIds);
-    const isNew = id => !item.data.playerIds.includes(id) && !wasTakenOffHere(item.id, id);
-    const answer = [...storedIds].some(isNew) ? await askAboutTeam(item.id, '/players') : null;
+    const { stored, players } = await readStoredTeam(item.id);
 
     // Replaced by a newer one while the server was asked, or the team was
     // erased, or somebody has signed out.
@@ -1635,27 +1650,33 @@ async function withStoredTeam(item) {
     if (wasStoredSince('team', item.id, askedAt)) return withStoredTeam(item);
     if (!stored) return item;
 
-    // First these: a player here can get another id by it.
-    addStoredPlayers(item.id, storedIds, answer?.players ?? []);
+    // First this: a player here can get another id by it.
+    addFromStoredTeam(item.id, stored, players, item.changes);
     const data = mergeTeam(item.data, stored, item.changes, id => wasTakenOffHere(item.id, id));
     return { ...item, data };
 }
 
 /**
- * Put everyone on the stored team who is new to this device on the team here,
- * and show them.
+ * Put on the team here what another coach has added to the stored one, and
+ * show it: this coach sees the new players on the roster, and can pick them,
+ * or a new line, for the next point.
  * @param {string} teamId
- * @param {Set<string>} storedIds - the ids of everyone on the stored team
- * @param {object[]} players - their records
+ * @param {object} stored - the stored team
+ * @param {object[]} players - the records of those on it who are new here
+ * @param {object} [changes] - what was changed here and is not stored yet
+ *     (store/teamMerge.js TeamChanges)
  */
-function addStoredPlayers(teamId, storedIds, players) {
+function addFromStoredTeam(teamId, stored, players, changes = noteChange()) {
     const team = teams.find(t => t.id === teamId);
-    if (!team || players.length === 0) return;
+    if (!team) return;
+    const storedIds = new Set(stored.playerIds);
+    let added = false;
 
     for (const player of players) {
         const isNew = storedIds.has(player.id) && !wasTakenOffHere(teamId, player.id)
             && !team.teamRoster.some(p => p.id === player.id);
         if (!isNew) continue;
+        added = true;
         const same = samePersonHere(team.teamRoster, player, storedIds);
         if (same) {
             adoptStoredId(team, same, player.id);
@@ -1665,7 +1686,15 @@ function addStoredPlayers(teamId, storedIds, players) {
             team.playerIds = [...(team.playerIds || []), player.id];
         }
     }
-    saveAllTeamsData();
+    const lines = mergeLines(team.lines, stored.lines, changes.removed.lines);
+    if (lines.some(line => !team.lines.includes(line))) {
+        team.lines = lines;
+        added = true;
+    }
+    if (!added) return;
+
+    // Without an upload of the game: every phone in it gets here.
+    saveAllTeamsData({ syncCurrentGame: false });
     if (team !== currentTeam) return;
 
     // Data→UI notifications, late-bound as in autoSyncOnce.
@@ -1687,7 +1716,7 @@ function adoptStoredId(team, player, storedId) {
     log(`🪪 Adopting server id for ${player.name}: ${from} → ${storedId}`);
     player.id = storedId;
     replaceIdOnTeam(team, from, storedId);
-    if (team === currentTeam) replaceIdInGame(currentGame(), from, storedId);
+    const isInGame = team === currentTeam && replaceIdInGame(currentGame(), from, storedId);
     const event = currentEvent?.teamId === team.id ? currentEvent : null;
     const isOnEvent = replaceIdOnEvent(event, from, storedId);
 
@@ -1697,6 +1726,58 @@ function adoptStoredId(team, player, storedId) {
     }
     saveSyncQueue();
     if (isOnEvent) syncEventToCloud(event);
+    if (isInGame) syncGameToCloud(currentGame());
+}
+
+/**
+ * While a game is on: take over what another coach has added to the team,
+ * once the stored one has another change stamp than when this device last
+ * looked at it.
+ *
+ * The teams are not refreshed during a game (autoSyncOnce, pollRosterOnce),
+ * because a refresh takes over everything, and lines and points name their
+ * players: one who is gone by then, or has another name, would be missing
+ * from the point that is on. What was added takes nobody away. All the rest
+ * comes with the first refresh after the game.
+ *
+ * @param {string} teamId
+ * @param {*} stamp - from the controller ping (game/controllerState.js) or
+ *     from lookAtStoredTeam. A server that is older than the app sends none,
+ *     and then this does nothing.
+ */
+async function followStoredTeam(teamId, stamp) {
+    const current = normalizeStamp(stamp);
+    if (current === null || !stampSaysChanged(teamStampsSeen.get(teamId), current)) return;
+    // Noted before asking: what is stored from now on has another stamp.
+    teamStampsSeen.set(teamId, current);
+    const taken = await takeOverAdditions(teamId).catch(error => {
+        log(`👥 The stored team could not be read: ${error.message}`);
+        return false;
+    });
+    // Not yet: the next stamp asks again, even if it is the same.
+    if (!taken) teamStampsSeen.delete(teamId);
+}
+
+/** @returns {Promise<boolean>} whether the team has now what was added */
+async function takeOverAdditions(teamId) {
+    // An upload of the team that waits asks for the stored one itself.
+    if (hasPendingSync('team', teamId)) return false;
+    const askedAt = performance.now();
+    const { stored, players } = await readStoredTeam(teamId);
+    // What was read can have a line that was deleted here meanwhile.
+    if (answerMayPredateChange('team', teamId, askedAt)) return false;
+    if (stored) addFromStoredTeam(teamId, stored, players);
+    return true;
+}
+
+/**
+ * The same on a screen where the ping rests: the roster, opened from the game.
+ * @param {string} teamId
+ * @param {string} gameId - the game that is on
+ */
+async function lookAtStoredTeam(teamId, gameId) {
+    const response = await authFetch(`${API_BASE_URL}/api/games/${gameId}/poll`);
+    if (response.ok) await followStoredTeam(teamId, (await response.json()).teamStamp);
 }
 
 /**
@@ -2915,7 +2996,8 @@ async function autoSyncOnce() {
         return;
     }
     
-    // Don't poll during active game (to avoid interference)
+    // Don't poll during active game (to avoid interference). What another
+    // coach adds to the team arrives all the same (followStoredTeam).
     if (typeof currentGame === 'function') {
         try {
             const game = currentGame();
@@ -3146,6 +3228,7 @@ function clearSyncData() {
     lastStoredAt.clear();
     takenOffHere.clear();
     teamsErasedHere.clear();
+    teamStampsSeen.clear();
     
     // Clear from localStorage. The dead-letter list is part of this: each
     // quarantined entry is a full team/player/game payload — precisely the
@@ -3199,6 +3282,7 @@ export {
     createPlayerOffline, syncPlayerToCloud, loadPlayerFromCloud,
     listCloudPlayers, deletePlayerFromCloud,
     createTeamOffline, syncTeamToCloud, loadTeamFromCloud,
+    followStoredTeam, lookAtStoredTeam,
     listCloudTeams, deleteTeamFromCloud,
     syncEventToCloud, createEventOnCloud, updateEventOnCloud,
     deleteEventFromCloud, listTeamEvents, getEventFromCloud, updateGamePhase,

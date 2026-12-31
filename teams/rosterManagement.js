@@ -47,7 +47,7 @@ import {
 import { renderFunStats, clearFunStats } from '../ui/funStatsView.js';
 import {
     createPlayerOffline, syncPlayerToCloud, syncTeamToCloud, syncEventToCloud,
-    checkForUpdates, syncUserTeams, listServerGames,
+    checkForUpdates, syncUserTeams, lookAtStoredTeam, listServerGames,
     listTeamEvents, loadGameFromCloud,
 } from '../store/sync.js';
 import { buildTeamWorkbook, buildEventWorkbook, buildGameWorkbook } from '../utils/exportWorkbook.js';
@@ -1988,19 +1988,15 @@ async function pollRosterOnce() {
         return;
     }
     
-    // Don't poll during active game
-    if (typeof currentGame === 'function') {
-        try {
-            const game = currentGame();
-            if (game && !game.gameEndTimestamp) {
-                return;
-            }
-        } catch (e) {
-            // No current game
-        }
-    }
-    
     try {
+        // The teams are not refreshed during a game. Whom another coach has
+        // added to this one appears all the same.
+        const game = currentTeam ? currentGame() : null;
+        if (game && !game.gameEndTimestamp) {
+            await lookAtStoredTeam(currentTeam.id, game.id);
+            return;
+        }
+
         // Check for updates
         if (typeof checkForUpdates === 'function') {
             const hasUpdates = await checkForUpdates();

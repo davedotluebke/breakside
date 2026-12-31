@@ -11,7 +11,8 @@
  * Only one user can hold each role at a time. Handoffs allow smooth
  * transitions when coaches want to swap responsibilities.
  */
-import { authFetch, API_BASE_URL, refreshGameStateFromCloud } from '../store/sync.js';
+import { authFetch, API_BASE_URL, refreshGameStateFromCloud, followStoredTeam } from '../store/sync.js';
+import { currentTeam } from '../store/storage.js';
 import { isTestGame } from '../store/models.js';
 import { currentGame } from '../utils/helpers.js';
 import { normalizeStamp, stampSaysChanged } from '../utils/changeStamp.js';
@@ -305,6 +306,10 @@ let lastPingGameStamp = null;
 // ping to ping so a move — another coach edited the event roster — can tell
 // the game screen to refetch the event (breakside:event-stamp-changed).
 let lastPingEventStamp = null;
+// Pings can come faster than the stored team is read, so what they ask to have
+// looked at in it goes one after another. Whoever needs what is new on the team
+// waits for this.
+let teamFollowed = Promise.resolve();
 
 /**
  * The change stamp from the last ping, for a specific game.
@@ -481,6 +486,12 @@ async function pingController(gameId) {
                 }));
             }
 
+            // The team's stamp: another coach may have added a player.
+            if (currentGame()?.id === gameId) {
+                const teamId = currentTeam.id;
+                teamFollowed = teamFollowed.then(() => followStoredTeam(teamId, data.teamStamp));
+            }
+
             // The event's stamp travels the same way, for an event game: the
             // stored event's mtime, which a PUT from any device moves. The
             // first ping for a game sets the baseline; a later move tells
@@ -492,9 +503,13 @@ async function pingController(gameId) {
                 && stampSaysChanged(lastPingEventStamp, eventStamp);
             lastPingEventStamp = eventStamp;
             if (eventMoved) {
-                document.dispatchEvent(new CustomEvent('breakside:event-stamp-changed', {
-                    detail: { gameId, stamp: eventStamp }
-                }));
+                // After the team: a new player has to be on it to be offered
+                // for the next point, and to be named in the message.
+                teamFollowed.then(() => {
+                    document.dispatchEvent(new CustomEvent('breakside:event-stamp-changed', {
+                        detail: { gameId, stamp: eventStamp }
+                    }));
+                });
             }
 
             return data;

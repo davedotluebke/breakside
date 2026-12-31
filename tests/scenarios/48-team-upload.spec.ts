@@ -7,75 +7,39 @@
  * a device can be old: while a game is on the app does not refresh the teams,
  * and a change made without a connection is sent before anything is refreshed.
  * Sent as it was, that copy took off the team whoever another coach had added
- * meanwhile. So the app asks for the stored team first, and adds to it.
+ * meanwhile. So the app asks for the stored team first, and adds to it. (What
+ * it takes over with no upload to make: 49-team-during-game.spec.ts.)
  *
  * In most of these tests another coach changes the team while a game is on
  * here, and then this device does. Dana is always the other coach's player.
  */
 import { test, expect, Page } from '@playwright/test';
 import { BACKEND_URL } from '../helpers/constants';
-import { createTeam, addPlayer, backToStartGame, startGame, lineTabNames } from '../helpers/app';
+import { createTeam, addPlayer, lineTabNames } from '../helpers/app';
 import { coachHeaders } from '../helpers/controllerApi';
 import {
-  TEAM_UPLOADS, PLAYER_UPLOADS, PLAYERS_LIST, coach, holdUploads, holdAnswers, everythingStored,
-  openApp, teamWithAlice, tickBox, takeOff, erasePlayer, confirmErase, createLine,
+  DANA, TEAM_UPLOADS, PLAYER_UPLOADS, PLAYERS_LIST, STORED_TEAM, REFRESH_INTERVAL_MS, coach, holdUploads, holdAnswers,
+  everythingStored, teamWithAlice, tickBox, takeOff, erasePlayer, confirmErase, createLine, deleteFirstLine,
+  openRoster, backToGame, gameOn, eventGameOn, backToTeamCard, joinGame,
   rosterHere, keptHere, storedTeam, storedNames, storedLines, storeElsewhere,
 } from '../helpers/storedTeam';
 
-const DANA = { id: 'Dana-d0d0', name: 'Dana', gender: 'FMP', number: '22' };
-
-/** What the app asks before it uploads a team. */
-const STORED_TEAM = /\/api\/teams\/[^/]+$/;
-
-/** From the game to the team's roster. */
-async function openRoster(page: Page) {
-  await page.click('#gameMenuBtn');
-  await page.click('#menuRoster');
-  await expect(page.locator('#rosterList')).toBeVisible();
+/** As gameOn, with a scrimmage, which lists its players by id. */
+async function scrimmageOn(page: Page) {
+  const teamId = await teamWithAlice(page);
+  await addPlayer(page, 'Bob', '11', 'MMP');
+  await backToTeamCard(page);
+  await page.click('.new-scrimmage-btn');
+  await page.click('#scrimmageStartX');
+  await expect(page.locator('.game-screen-container')).toBeVisible();
+  await openRoster(page);
+  return teamId;
 }
 
 /** The names that can be picked for the next point, in the game the roster was opened from. */
 async function pickable(page: Page) {
-  await page.click('#backToStartGameBtn');
-  await expect(page.locator('.game-screen-container')).toBeVisible();
+  await backToGame(page);
   return lineTabNames(page);
-}
-
-/** A game of a team with Alice is on; the coach is on the team's roster. */
-async function gameOn(page: Page) {
-  const teamId = await teamWithAlice(page);
-  await backToStartGame(page);
-  await startGame(page, 'offense');
-  await openRoster(page);
-  await everythingStored(page);
-  return teamId;
-}
-
-/** On the first screen. A team with a game that is on can be open already. */
-async function openTeamCard(page: Page) {
-  await expect(page.locator('.team-header')).toBeVisible();
-  if (!await page.locator('.team-games-container').isVisible()) await page.locator('.team-header').click();
-}
-
-/** From the roster to the card of the team on the first screen. */
-async function backToTeamCard(page: Page) {
-  await backToStartGame(page);
-  await page.click('#backFromStartGameBtn');
-  await openTeamCard(page);
-}
-
-/** As gameOn, with a game of an event. */
-async function eventGameOn(page: Page) {
-  const teamId = await teamWithAlice(page);
-  await backToTeamCard(page);
-  await page.click('.new-event-btn');
-  await page.fill('#newEventName', 'Fall Test Classic');
-  await page.click('#createEventBtn');
-  await page.click('.event-new-game-btn');
-  await startGame(page, 'offense');
-  await openRoster(page);
-  await everythingStored(page);
-  return teamId;
 }
 
 /** Everybody called Dana: on the stored team, on the roster here, and in the game's event. */
@@ -90,6 +54,15 @@ async function danas(page: Page, teamId: string) {
     here: (await rosterHere(page, teamId)).filter(isDana),
     ...(event ? { inEvent: event.roster.playerIds.filter(isDana) } : {}),
   };
+}
+
+/** The ids under which she is in the game that is on. */
+async function danasInGame(page: Page) {
+  const ids = (game: any) => game.rosterSnapshot.players.map((p: any) => p.id)
+    .filter((id: string) => id.startsWith('Dana'));
+  const game = await page.evaluate(() => (window as any).currentGame());
+  const stored = await page.request.get(`${BACKEND_URL}/api/games/${game.id}`, { headers: coachHeaders(coach()) });
+  return { stored: ids(await stored.json()), here: ids(game) };
 }
 
 /** From the game to the settings of its team. */
@@ -107,10 +80,7 @@ test.describe('an upload of a team', () => {
 
   test('two coaches each add a player during a game, and both players are on the team', async ({ page, browser }) => {
     const teamId = await gameOn(page);
-    const other = await (await browser.newContext()).newPage();
-    await openApp(other);
-    await openTeamCard(other);
-    await other.locator('.game-item .game-join-btn', { hasText: 'Join' }).click();
+    const other = await joinGame(browser);
     await openRoster(other);
 
     await addPlayer(other, 'Dana', '22', 'FMP');
@@ -269,22 +239,29 @@ test.describe('an upload of a team', () => {
     });
 
     test('in a scrimmage', async ({ page }) => {
-      const teamId = await teamWithAlice(page);
-      await addPlayer(page, 'Bob', '11', 'MMP');
-      await backToTeamCard(page);
-      await page.click('.new-scrimmage-btn');
-      await page.click('#scrimmageStartX');
-      await expect(page.locator('.game-screen-container')).toBeVisible();
-      await openRoster(page);
-
+      const teamId = await scrimmageOn(page);
       await storeElsewhere(page, teamId, [DANA]);
       await addPlayer(page, 'Dana', '22', 'FMP');
       await everythingStored(page);
 
       expect(await danas(page, teamId)).toEqual({ stored: [DANA.id], here: ['Dana 22'] });
+      expect(await danasInGame(page)).toEqual({ stored: [DANA.id], here: [DANA.id] });
       expect(await pickable(page)).toContain('Dana');
-      const squad = await page.evaluate(() => (window as any).currentGame().rosterSnapshot.players.map((p: any) => p.id));
-      expect(squad.filter((id: string) => id.startsWith('Dana'))).toEqual([DANA.id]);
+    });
+
+    // Neither upload had the other coach's Dana, and the one that came second
+    // is the team now. Nothing waits on this device any more.
+    test('in a scrimmage, when both have stored the team already', async ({ page }) => {
+      await page.clock.install();
+      const teamId = await scrimmageOn(page);
+      const before = await storedTeam(page, teamId);
+      await addPlayer(page, 'Dana', '22', 'FMP');
+      await everythingStored(page);
+      await storeElsewhere(page, teamId, [DANA], before);
+
+      await page.clock.runFor(REFRESH_INTERVAL_MS);
+      await expect.poll(() => danasInGame(page)).toEqual({ stored: [DANA.id], here: [DANA.id] });
+      expect(await danas(page, teamId)).toEqual({ stored: [DANA.id], here: ['Dana 22'] });
     });
 
     test('when a refresh has found out before the upload', async ({ page }) => {
@@ -309,9 +286,7 @@ test.describe('an upload of a team', () => {
       lines: [{ name: 'Handlers', players: ['Alice'] }, { name: 'Zone', players: ['Alice'] }],
     });
 
-    await page.click('.delete-line-button');
-    await page.check('#line-0');
-    await page.click('.delete-line-dialog .delete');
+    await deleteFirstLine(page);
     await everythingStored(page);
     expect(await storedLines(page, teamId)).toEqual(['Zone: Alice']);
   });

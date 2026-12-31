@@ -201,8 +201,10 @@ export function loopPlan(ctx) {
         [LOOPS.ACTIVE_GAME_POLL]: visible && !inGame,
 
         // Self-stops when the roster screen is hidden, but nothing stopped it
-        // for a coach who left that screen up and pocketed the phone.
-        [LOOPS.ROSTER_POLL]: visible && !inGame,
+        // for a coach who left that screen up and pocketed the phone. Not
+        // gated on `inGame`: the roster can be opened from the game, and is
+        // followed there too.
+        [LOOPS.ROSTER_POLL]: visible,
 
         // Auto-sync is deliberately NOT gated on `inGame`: it already skips
         // its own body while a game is live, and that in-callback guard also

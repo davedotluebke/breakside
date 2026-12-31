@@ -3,10 +3,11 @@
  * next to what other coaches have stored since it last saw the team.
  *
  * The server replaces the stored team with the one it is sent, and the copy on
- * a device can be old: the teams are not refreshed while a game is on, and a
- * change made without a connection is sent before anything is refreshed. So
- * store/sync.js asks for the stored team before it sends one (withStoredTeam),
- * and what it sends is made here from the two (mergeTeam):
+ * a device can be old: while a game is on it takes over only what was added
+ * (followStoredTeam), and a change made without a connection is sent before
+ * anything is refreshed. So store/sync.js asks for the stored team before it
+ * sends one (withStoredTeam), and what it sends is made here from the two
+ * (mergeTeam):
  *
  *   players   everyone on this device's copy, and everyone on the stored team
  *             who was not taken off here.
@@ -82,13 +83,18 @@ function mergeTeam(here, stored, { fields, removed }, wasTakenOff) {
     // The stored ones first, so that their order stays the same for everybody.
     team.playerIds = union(asList(stored?.playerIds).filter(id => !wasTakenOff(id)), here.playerIds);
 
-    const deleted = new Set(removed.lines.map(lineKey));
-    const lines = [
-        ...asList(stored?.lines).filter(line => !deleted.has(lineKey(line))),
-        ...asList(here.lines),
-    ];
-    team.lines = [...new Map(lines.map(line => [lineKey(line), line])).values()];
+    team.lines = mergeLines(here.lines, stored?.lines, removed.lines);
     return team;
+}
+
+/**
+ * This device's lines, and the stored ones that were not deleted here; in
+ * the same order as above.
+ */
+function mergeLines(here, stored, deletedHere) {
+    const deleted = new Set(deletedHere.map(lineKey));
+    const lines = [...asList(stored).filter(line => !deleted.has(lineKey(line))), ...asList(here)];
+    return [...new Map(lines.map(line => [lineKey(line), line])).values()];
 }
 
 /**
@@ -150,4 +156,6 @@ function replaceIdInGame(game, from, to, now = new Date()) {
     return true;
 }
 
-export { noteChange, mergeTeam, samePersonHere, replaceIdOnTeam, replaceIdOnEvent, replaceIdInGame };
+export {
+    noteChange, mergeTeam, mergeLines, samePersonHere, replaceIdOnTeam, replaceIdOnEvent, replaceIdInGame,
+};

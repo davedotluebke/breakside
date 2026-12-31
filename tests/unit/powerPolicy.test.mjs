@@ -50,7 +50,6 @@ test('in a game: in-game loops run, team-screen loops do not', () => {
 
     assert.equal(plan[LOOPS.TEAM_AUTO_REFRESH], false);
     assert.equal(plan[LOOPS.ACTIVE_GAME_POLL], false);
-    assert.equal(plan[LOOPS.ROSTER_POLL], false);
 });
 
 test('outside a game: team-screen loops run, in-game loops do not', () => {
@@ -72,6 +71,13 @@ test('auto-sync tracks visibility only, not game state', () => {
     assert.equal(loopPlan({ visible: true, inGame: true })[LOOPS.AUTO_SYNC], true);
     assert.equal(loopPlan({ visible: true, inGame: false })[LOOPS.AUTO_SYNC], true);
     assert.equal(loopPlan({ visible: false, inGame: false })[LOOPS.AUTO_SYNC], false);
+});
+
+test('the roster poll runs in a game too: the roster can be opened from there', () => {
+    // It stops itself where there is no roster to be seen. Gated on !inGame,
+    // it did not come back when the phone woke up on that screen.
+    assert.equal(loopPlan({ visible: true, inGame: true })[LOOPS.ROSTER_POLL], true);
+    assert.equal(loopPlan({ visible: false, inGame: true })[LOOPS.ROSTER_POLL], false);
 });
 
 test('missing or partial context is treated as hidden and out of game', () => {
@@ -102,7 +108,7 @@ test('hiding the page stops every running loop', () => {
     assert.deepEqual(start, []);
     assert.deepEqual(stop.sort(), [
         LOOPS.AUTO_SYNC, LOOPS.CONTROLLER_PING, LOOPS.GAME_STATE_REFRESH,
-        LOOPS.GAME_TIMER,
+        LOOPS.GAME_TIMER, LOOPS.ROSTER_POLL,
     ].sort());
 });
 
@@ -116,7 +122,7 @@ test('entering a game swaps team-screen loops for in-game ones', () => {
         LOOPS.GAME_TIMER,
     ].sort());
     assert.deepEqual(stop.sort(), [
-        LOOPS.ACTIVE_GAME_POLL, LOOPS.ROSTER_POLL, LOOPS.TEAM_AUTO_REFRESH,
+        LOOPS.ACTIVE_GAME_POLL, LOOPS.TEAM_AUTO_REFRESH,
     ].sort());
     // Auto-sync spans the transition and must not be churned.
     assert.ok(!start.includes(LOOPS.AUTO_SYNC));
