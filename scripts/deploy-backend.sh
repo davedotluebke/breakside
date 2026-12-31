@@ -53,6 +53,21 @@ bold "current : $BEFORE  $(git log -1 --format=%s)"
 git pull --ff-only origin main
 AFTER=$(git rev-parse --short HEAD)
 
+# Two things must hold before root compiles below. They are looked at after
+# the pull, so they hold for what it brought, and before the up-to-date
+# early exit, so a second run after a stop says the same again and not
+# "already current".
+#
+# No symbolic link in the source: the compile writes into the __pycache__
+# beside each source file, which must be a folder of this tree. The disk is
+# searched, not git's list, so caches of earlier compiles are covered.
+LINK=$(find "$SERVER_DIR" -type l -print -quit) || fail "could not search $SERVER_DIR for links — NOT RESTARTING"
+[[ -z "$LINK" ]] || fail "$LINK is a symbolic link — NOT RESTARTING. The service is left on the code it has. Roll back with: sudo git -C $REPO reset --hard $BEFORE"
+# Nothing under venv/ comes from the repository: the interpreter and its
+# packages are installed on this machine.
+TRACKED=$(git -C "$REPO" ls-files -- venv) || fail "could not list the tracked files under venv/ — NOT RESTARTING"
+[[ -z "$TRACKED" ]] || fail "the repository tracks files under venv/ — NOT RESTARTING. The service is left on the code it has, but its venv may have been written over: rebuild it before the next restart."
+
 if [[ "$BEFORE" == "$AFTER" ]]; then
     bold "already current — nothing to deploy, service left running"
     exit 0
@@ -69,8 +84,16 @@ bold "pulled  : $AFTER  $(git log -1 --format=%s)"
 # compileall also doubles as a syntax gate — a file that will not compile
 # aborts the deploy BEFORE the restart, so a bad push cannot take the API
 # down.
+#
+# -I starts the interpreter in isolated mode: it takes modules from its own
+# library and the venv only, not from the folder it is started in (this one,
+# the checkout), and reads no PYTHON* setting. So the compiler is always the
+# standard one, and the files always go where the service looks for them:
+# __pycache__ beside each source, named for this interpreter's version. Keep
+# it on every line here that starts Python
+# (tests/unit/deployBackendScript.test.mjs).
 bold "compiling bytecode..."
-if ! "$VENV_PY" -m compileall -q "$SERVER_DIR"; then
+if ! "$VENV_PY" -I -m compileall -q "$SERVER_DIR"; then
     red   "=============================================================="
     red   " BYTECODE COMPILATION FAILED — NOT RESTARTING"
     red   " The working tree is at $AFTER but the service still runs the"
@@ -89,7 +112,10 @@ UNCACHED=0
 while IFS= read -r src; do
     cache="$(dirname "$src")/__pycache__/$(basename "$src" .py).cpython-*.pyc"
     # shellcheck disable=SC2086
-    newest=$(ls -1t $cache 2>/dev/null | head -1)
+    # || true: with no cache file at all, ls fails, and under pipefail that
+    # would end the script here without a word. An empty answer is what the
+    # test below is for.
+    newest=$(ls -1t $cache 2>/dev/null | head -1 || true)
     if [[ -z "$newest" || "$src" -nt "$newest" ]]; then
         UNCACHED=$((UNCACHED + 1))
     fi
