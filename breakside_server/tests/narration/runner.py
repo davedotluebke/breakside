@@ -23,8 +23,8 @@ Environment:
   ANTHROPIC_API_KEY   required — for the slow pass to actually emit events
 
 Cost note: each scenario hits the Realtime API for the duration of the
-audio (≈ $0.06/min) plus one Claude Haiku call (≈ $0.003-0.01). A typical
-small scenario is well under $0.10.
+audio (≈ $0.017/min on the default model) plus one Claude Haiku call
+(≈ $0.003-0.01). A typical small scenario is about a cent.
 """
 from __future__ import annotations
 
@@ -186,11 +186,43 @@ def _read_pcm16_chunks(audio_path: Path, chunk_ms: int = 100, sample_rate: int =
 # that production uses in narration/realtimeSession.js.
 REALTIME_TRANSCRIPTION_URL = "wss://api.openai.com/v1/realtime?intent=transcription"
 
+# Models that find no turns themselves: they must be sent no turn detection,
+# and a turn ends when the client commits the buffer.
+MODELS_WITHOUT_TURN_DETECTION = frozenset({"gpt-live-transcribe"})
+
+
+def transcription_session_update(model: str, sample_rate: int = 24000) -> Dict[str, Any]:
+    """The session.update that opens a GA transcription session: nested under
+    audio.input.* with session.type=transcription. No tools, no instructions,
+    no response model — pure ASR. Mirrors realtimeSession.js."""
+    turn_detection: Optional[Dict[str, Any]] = {
+        "type": "server_vad",
+        "threshold": 0.5,
+        "prefix_padding_ms": 300,
+        "silence_duration_ms": 500,
+    }
+    if model in MODELS_WITHOUT_TURN_DETECTION:
+        turn_detection = None
+    return {
+        "type": "session.update",
+        "session": {
+            "type": "transcription",
+            "audio": {
+                "input": {
+                    # GA wants an object here, not a bare string.
+                    "format": {"type": "audio/pcm", "rate": sample_rate},
+                    "transcription": {"model": model},
+                    "turn_detection": turn_detection,
+                }
+            },
+        },
+    }
+
 
 async def stream_audio_for_transcription(
     audio_path: Path,
     sample_rate: int = 24000,
-    transcription_model: str = "gpt-4o-mini-transcribe",
+    transcription_model: str = "gpt-live-transcribe",
     timeout_s: float = 60.0,
 ) -> str:
     """
@@ -215,8 +247,9 @@ async def stream_audio_for_transcription(
 
     transcript_parts: List[str] = []
     # Transcription-only GA sessions never emit response.done — the
-    # input_audio_transcription.completed that follows our manual
-    # input_audio_buffer.commit IS the end-of-turn signal.
+    # input_audio_transcription.completed that follows the commit (the
+    # server's, or ours for a model without turn detection) IS the
+    # end-of-turn signal.
     transcription_completed = asyncio.Event()
     session_error: Dict[str, Any] = {}
 
@@ -227,32 +260,7 @@ async def stream_audio_for_transcription(
     async with websockets.connect(
         REALTIME_TRANSCRIPTION_URL, extra_headers=headers, max_size=2**24
     ) as ws:  # type: ignore[attr-defined]
-        # Configure the GA transcription session: nested under audio.input.*
-        # with session.type=transcription. No tools, no instructions, no
-        # response model — pure ASR. Mirrors realtimeSession.js.
-        await ws.send(
-            json.dumps(
-                {
-                    "type": "session.update",
-                    "session": {
-                        "type": "transcription",
-                        "audio": {
-                            "input": {
-                                # GA wants an object here, not a bare string.
-                                "format": {"type": "audio/pcm", "rate": sample_rate},
-                                "transcription": {"model": transcription_model},
-                                "turn_detection": {
-                                    "type": "server_vad",
-                                    "threshold": 0.5,
-                                    "prefix_padding_ms": 300,
-                                    "silence_duration_ms": 500,
-                                },
-                            }
-                        },
-                    },
-                }
-            )
-        )
+        await ws.send(json.dumps(transcription_session_update(transcription_model, sample_rate)))
 
         async def reader():
             async for raw in ws:
@@ -286,8 +294,9 @@ async def stream_audio_for_transcription(
 
             # Append ~800ms of trailing silence so server_vad sees the gap and
             # closes the turn (speech_stopped -> auto-commit -> transcription).
-            # A manual input_audio_buffer.commit is wrong here: VAD has usually
+            # A manual input_audio_buffer.commit is wrong then: VAD has usually
             # already drained the buffer, so commit errors on an empty buffer.
+            # Without turn detection it is the only thing that ends the turn.
             silence_chunk = base64.b64encode(
                 b"\x00\x00" * int(sample_rate * 0.1)
             ).decode("ascii")
@@ -296,6 +305,8 @@ async def stream_audio_for_transcription(
                     json.dumps({"type": "input_audio_buffer.append", "audio": silence_chunk})
                 )
                 await asyncio.sleep(0.05)
+            if transcription_model in MODELS_WITHOUT_TURN_DETECTION:
+                await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
 
         reader_task = asyncio.create_task(reader())
         writer_task = asyncio.create_task(writer())

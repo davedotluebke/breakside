@@ -149,11 +149,16 @@ class TokenRequest(BaseModel):
     # transcription (transcription-session tokens are model-agnostic; the
     # actual ASR model is selected via session.update from the client).
     model: Literal["gpt-realtime"] = "gpt-realtime"
-    # The two models offered by Advanced Settings ("Mini" / "Full") —
-    # settings/advancedSettings.js is the client-side source of this list.
+    # The models offered by Advanced Settings; settings/transcriptionModels.js
+    # is the client-side source of this list. The two gpt-4o ones are shut
+    # down by OpenAI on 2027-02-26 and stay here until then, because copies
+    # of the app already on people's phones ask for them by name.
     transcription_model: Literal[
-        "gpt-4o-mini-transcribe", "gpt-4o-transcribe"
-    ] = "gpt-4o-mini-transcribe"
+        "gpt-live-transcribe",
+        "gpt-transcribe",
+        "gpt-4o-transcribe",
+        "gpt-4o-mini-transcribe",
+    ] = "gpt-live-transcribe"
     # NOTE: no game_id. The field used to exist here, unread, above a comment
     # claiming it authenticated the requester against the game team. It never
     # did, and it can't: this endpoint is called before a game exists.
@@ -211,6 +216,10 @@ async def _mint_transcription_session_token(api_key: str, req: TokenRequest) -> 
     and a baseline transcription-model selection. The browser is free to
     refine the session via session.update (e.g. semantic_vad eagerness or
     noise-reduction profile) once connected.
+
+    The body is the same for every model on the list. gpt-live-transcribe
+    takes no turn detection, and OpenAI's guide has it either left out, as
+    here, or null.
     """
     session: Dict[str, Any] = {
         "type": "transcription",

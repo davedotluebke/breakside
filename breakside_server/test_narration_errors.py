@@ -173,7 +173,7 @@ class TestTheTokenRoute:
         resp = mint(client)
         assert resp.status_code == 200
         assert resp.json() == {"token": SECRET, "expires_at": 1_700_000_030,
-                               "mode": "transcription", "model": "gpt-4o-mini-transcribe"}
+                               "mode": "transcription", "model": "gpt-live-transcribe"}
 
     def test_the_older_shape_of_the_answer_is_still_read(self, client, speech):
         speech.reply = httpx.Response(200, json={
