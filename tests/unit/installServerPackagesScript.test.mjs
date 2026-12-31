@@ -26,9 +26,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
     chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync,
-    symlinkSync, writeFileSync,
+    symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -148,7 +149,7 @@ function scratchServer(t, { lock = LOCK, installed = AS_THE_LOCK, commitLock = t
     writeFileSync(join(state, 'played_pip.py'), PLAYED_PIP);
     writeFileSync(join(state, 'calls'), '');
     const noted = name => `echo "${name} $*" >> "${state}/calls"`;
-    standIn(join(bin, 'systemctl'), `${noted('systemctl')}\nif [[ $1 == is-active ]]; then cat "${state}/is-active" 2>/dev/null || echo active; fi`);
+    standIn(join(bin, 'systemctl'), `${noted('systemctl')}\nprintf '%s' "\${LC_ALL:-}" > "${state}/locale"\nif [[ $1 == is-active ]]; then cat "${state}/is-active" 2>/dev/null || echo active; fi`);
     standIn(join(bin, 'curl'), `${noted('curl')}\ncat "${state}/health" 2>/dev/null || printf 200`);
     standIn(join(bin, 'journalctl'), noted('journalctl'));
     standIn(join(bin, 'sleep'), noted('sleep'));
@@ -176,6 +177,8 @@ exec "${REAL_PYTHON}" -I "${state}/played_pip.py" "${state}" "$@"`);
         flag: name => writeFileSync(join(state, name), ''),
         answer: (name, value) => writeFileSync(join(state, name), value),
         installed: () => text(join(state, 'installed.txt')),
+        /** The locale the service's tools were last started in. */
+        locale: () => text(join(state, 'locale')),
         /** The copies of the venv beside the checkout. */
         copies: () => readdirSync(root).filter(name => name.includes('-venv-')).sort(),
         /** Runs the script from `/`, with the script on standard input as a pipe through ssh has it. */
@@ -299,6 +302,15 @@ test('what root installs stays readable by the service: pip runs with umask 022,
     assert.equal(ran.status, 0, ran.out);
     assert.equal(ran.umasks.length, 7, ran.calls.join('\n'));
     assert.deepEqual([...new Set(ran.umasks)], ['0022']);
+});
+
+test('the script works in the C locale, whatever the caller has', t => {
+    // What a letter is, and the words a tool answers in, do not depend on
+    // the shell the script was piped into.
+    const server = scratchServer(t, { installed: BEHIND });
+    const ran = server.run(['--install'], { LC_ALL: 'en_US.UTF-8', LANG: 'de_DE.UTF-8', LC_COLLATE: 'de_DE.UTF-8' });
+    assert.equal(ran.status, 0, ran.out);
+    assert.equal(server.locale(), 'C');
 });
 
 test('a look says what an install would change, and changes nothing', t => {
@@ -482,6 +494,34 @@ test('a lock that is not the committed one stops the run', t => {
     renameSync(linked.lockPath, join(linked.root, 'elsewhere.lock'));
     symlinkSync(join(linked.root, 'elsewhere.lock'), linked.lockPath);
     assertRefused(linked.run(['--install']), /requirements\.lock is not a plain file/);
+
+    // The bytes on the disk are compared, not what git would store for them:
+    // pip reads the file, not the repository.
+    const converted = scratchServer(t);
+    converted.git('config', 'core.autocrlf', 'true');
+    writeFileSync(converted.lockPath, LOCK.replaceAll('\n', '\r\n'));
+    assertRefused(converted.run(['--install']), /requirements\.lock differs from the committed one — nothing was installed/);
+});
+
+test('a look leaves every file of the checkout as it was, git\'s own included', t => {
+    /** Every file under the checkout, with a digest of what is in it. */
+    const files = folder => readdirSync(folder, { withFileTypes: true, recursive: true })
+        .filter(entry => entry.isFile())
+        .map(entry => join(entry.parentPath, entry.name)).sort()
+        .map(path => `${createHash('sha256').update(readFileSync(path)).digest('hex')} ${path}`);
+    for (const installed of [AS_THE_LOCK, BEHIND]) {
+        const server = scratchServer(t, { installed });
+        // The lock was written again since git last looked, with the same
+        // bytes: what a command that brings git's index up to date would note.
+        utimesSync(server.lockPath, new Date('2026-01-02T03:04:05Z'), new Date('2026-01-02T03:04:05Z'));
+        const before = files(server.box);
+        assert.ok(before.some(line => line.endsWith('/.git/index')));
+        const ran = server.run();
+        assert.equal(ran.status, 0, ran.out);
+        assert.match(ran.last, /^looked only: /);
+        assert.deepEqual(files(server.box), before);
+        assert.deepEqual(server.copies(), []);
+    }
 });
 
 test('a venv that also sees the system\'s packages stops the run', t => {

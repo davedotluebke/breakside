@@ -58,6 +58,9 @@
 # the whole file before it runs any of it, and no command below can take the
 # rest of the script for its input (the script arrives on standard input).
 set -euo pipefail
+# Letters and digits mean ASCII ones in every test below, and every tool
+# answers in the same words, whatever locale the caller has.
+export LC_ALL=C
 
 REPO=/opt/breakside
 UNIT=breakside
@@ -138,18 +141,22 @@ main() {
     cd /
 
     # ------------------------------------------------------------- the lock --
+    # The file on the disk must be the one of the checkout's commit, byte for
+    # byte (--no-filters: as it lies there, no line ending converted). The two
+    # are compared by their git object ids, which writes nothing: a look
+    # leaves the checkout as it found it, its index included.
     [[ -f "$LOCK" && ! -L "$LOCK" ]] || fail "$LOCK is not a plain file"
-    git -C "$REPO" ls-files --error-unmatch -- "$LOCK_IN_REPO" >/dev/null 2>&1 \
-        || fail "$LOCK_IN_REPO is not a file of the repository"
-    git -C "$REPO" diff --quiet HEAD -- "$LOCK_IN_REPO" \
+    local COMMITTED ON_DISK HEAD_AT
+    COMMITTED=$(git -C "$REPO" rev-parse --verify --quiet "HEAD:$LOCK_IN_REPO") \
+        || fail "$LOCK_IN_REPO is not a file of the repository at the commit that is checked out"
+    ON_DISK=$(git -C "$REPO" hash-object --no-filters -- "$LOCK") || fail "could not read $LOCK"
+    [[ "$ON_DISK" == "$COMMITTED" ]] \
         || fail "$LOCK differs from the committed one — nothing was installed. See: sudo git -C $REPO diff HEAD -- $LOCK_IN_REPO"
     check_lock "$LOCK"
-    local HEAD_AT LOCK_BLOB
     HEAD_AT=$(git -C "$REPO" log -1 --format='%h %s')
-    LOCK_BLOB=$(git -C "$REPO" rev-parse --short=12 "HEAD:$LOCK_IN_REPO")
     if [[ $MODE == install ]]; then bold "mode     : install"; else bold "mode     : look only, nothing is changed"; fi
     bold "checkout : $HEAD_AT"
-    bold "lock     : $LOCK_BLOB  $LOCK_IN_REPO, $LOCK_COUNT requirements"
+    bold "lock     : ${COMMITTED:0:12}  $LOCK_IN_REPO, $LOCK_COUNT requirements"
 
     # ------------------------------------------------------------- the venv --
     # A venv that also sees the system's packages would count one of those as
