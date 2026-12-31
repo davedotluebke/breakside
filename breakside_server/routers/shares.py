@@ -23,7 +23,7 @@ from typing import List, Optional, Tuple
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ._shared import (
-    MAX_EVENT_GAMES,
+    listed_game_ids,
     auth_required,
     config,
     create_event_share_link,
@@ -304,16 +304,6 @@ def _viewer_stats_level(team_id):
 # way, or changed teams after it did, is not published by a link its own team
 # never made.
 
-def _listed_game_ids(event: dict) -> List[str]:
-    """The game IDs on an event's list, at most ``MAX_EVENT_GAMES`` of them.
-    A list from before there was a limit can be longer: the newest are kept,
-    since a game joins at the end."""
-    listed = event.get("gameIds")
-    if not isinstance(listed, list):
-        return []
-    return [g for g in listed[-MAX_EVENT_GAMES:] if isinstance(g, str) and g]
-
-
 def _game_stamp(game_id: str) -> Optional[int]:
     """A stored game's change stamp, or None when there is no such game."""
     try:
@@ -407,7 +397,7 @@ def _event_games(event: dict) -> List[Tuple[str, int, dict]]:
     a half-finished delete or a restore can leave a dangling id.
     """
     shown = []
-    for game_id in _listed_game_ids(event):
+    for game_id in listed_game_ids(event):
         stamp = _game_stamp(game_id)
         known = _game_card(game_id, stamp) if stamp is not None else None
         if known is None or known[1] is None or not _is_events_team(known[0], event):
@@ -455,7 +445,7 @@ def _event_listing_game_or_raise(share: dict, game_id: str) -> dict:
     (so a game removed from the event drops off the link)."""
     validate_id(game_id, "game_id")
     event = _shared_event_or_raise(share)
-    if game_id not in _listed_game_ids(event):
+    if game_id not in listed_game_ids(event):
         raise HTTPException(status_code=404, detail="Game not found")
     return event
 

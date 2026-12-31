@@ -139,6 +139,7 @@ from .event_storage import (
     get_event_mtime_ns,
     list_team_events,
     MAX_EVENT_GAMES,
+    listed_game_ids,
     add_game_to_event,
     remove_game_from_event,
 )
@@ -391,6 +392,7 @@ __all__ = [
     "get_event_mtime_ns",
     "list_team_events",
     "MAX_EVENT_GAMES",
+    "listed_game_ids",
     "add_game_to_event",
     "remove_game_from_event",
     # Mail (team mailing lists — storage/mail_storage.py)
