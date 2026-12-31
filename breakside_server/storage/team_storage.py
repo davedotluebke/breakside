@@ -91,6 +91,18 @@ def get_team(team_id: str) -> dict:
     return team
 
 
+def get_team_mtime_ns(team_id: str) -> Optional[int]:
+    """Change stamp for a team: its file's mtime in ns, or None if missing.
+
+    A coach in a game gets it with every ping, and learns from it that
+    another coach has added a player to the team.
+    """
+    try:
+        return _store._file(team_id).stat().st_mtime_ns
+    except (FileNotFoundError, ValueError):
+        return None
+
+
 def list_teams() -> List[dict]:
     """List all teams with their data, sorted by name."""
     teams = _store.list()

@@ -10,6 +10,8 @@ or not anything had changed. These endpoints are what let it stop:
 - GET  /api/games/{id}/poll returns the same stamp on its own, for in-game
   clients that hold no controller session and never ping (viewers).
 
+Both also carry the stamp of the game's team, and the ping that of its event.
+
 Both use the same stamp as the public share poll's `version`, so every live
 path in the app detects change identically.
 
@@ -193,6 +195,55 @@ class TestPingCarriesEventStamp:
         assert after != before
         # A game's own stamp is untouched by an event write.
         assert self._ping(client)["gameStamp"] == self._ping(client)["gameStamp"]
+
+
+class TestTeamStamp:
+    """The app does not refresh the team while a game is on. It learns that
+    another coach has added a player from the ping, or on the roster screen,
+    where the ping rests, from the poll."""
+
+    def _stamps(self, client):
+        ping = client.post(f"/api/games/{GAME_ID}/ping")
+        poll = client.get(f"/api/games/{GAME_ID}/poll")
+        assert (ping.status_code, poll.status_code) == (200, 200)
+        return ping.json()["teamStamp"], poll.json()["teamStamp"]
+
+    def test_the_ping_and_the_poll_carry_the_same_stamp(self, client, seeded):
+        _as(COACH)
+        on_ping, on_poll = self._stamps(client)
+        assert on_ping and on_ping == on_poll
+
+    def test_it_is_stable_while_nobody_changes_the_team(self, client, seeded):
+        _as(COACH)
+        before = self._stamps(client)
+        _touch_game()
+        assert self._stamps(client) == before
+
+    def test_it_moves_when_a_coach_adds_a_player(self, client, seeded):
+        """As the app does it: the player's record, then the team."""
+        _as(COACH)
+        team_id = seeded["team_id"]
+        before = self._stamps(client)
+        player = {"id": "Dana-d0d0", "name": "Dana", "teamId": team_id}
+        assert client.post("/api/players", json=player).status_code == 200
+        team = client.get(f"/api/teams/{team_id}").json()
+        team["playerIds"] = [*team["playerIds"], player["id"]]
+        assert client.post("/api/teams", json=team).status_code == 200
+
+        on_ping, on_poll = self._stamps(client)
+        assert on_ping != before[0] and on_poll != before[1]
+
+    def test_a_game_whose_team_is_not_stored_has_none(self, client, seeded, monkeypatch):
+        """A server without sign-in checks no membership, and may have such a
+        game."""
+        from storage import game_storage
+
+        monkeypatch.setenv("BREAKSIDE_AUTH_REQUIRED", "false")
+        _as(COACH)
+        game_id = "2026-08-03_Gone-Test-Team_vs_Rivals_g0ne"
+        game_storage.save_game_version(game_id, {"id": game_id, "teamId": "Gone-Test-Team-g0ne", "points": []})
+        assert client.post(f"/api/games/{game_id}/ping").json()["teamStamp"] is None
+        assert client.get(f"/api/games/{game_id}/poll").json()["teamStamp"] is None
 
 
 class TestGamePoll:

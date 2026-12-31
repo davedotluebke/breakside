@@ -323,9 +323,8 @@ def _stored_game_team_id(request: Request) -> str:
 
     Shared by the game write dependencies. Validates the id before the auth
     short-circuit so traversal is rejected even with auth disabled; 404s a
-    missing game; 400s a game with no teamId. Leaves the parsed game on
-    ``request.state.game`` for a handler that needs a field of it (the
-    ping's eventStamp) so it is not parsed a second time.
+    missing game; 400s a game with no teamId. Leaves the parsed game for a
+    handler that needs a field of it (``checked_game``).
     """
     game_id = request.path_params.get("game_id")
     if not game_id or not game_exists(game_id):
@@ -343,6 +342,14 @@ def _stored_game_team_id(request: Request) -> str:
             detail="Game has no teamId"
         )
     return team_id
+
+
+def checked_game(request: Request, game_id: str) -> dict:
+    """The stored game named in the path, as the access check of this request
+    has read it, so that it is not parsed a second time. Only with auth
+    disabled, where nothing was checked, is it read here."""
+    game = getattr(request.state, "game", None) or get_game_current(game_id)
+    return game if isinstance(game, dict) else {}
 
 
 async def require_game_team_coach(
@@ -514,6 +521,7 @@ async def require_game_team_access(
         )
 
     game_data = get_game_current(game_id)
+    request.state.game = game_data   # for checked_game
     team_id = game_data.get("teamId")
 
     if not team_id:

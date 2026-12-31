@@ -2139,7 +2139,7 @@ below).
 
 #### Game Control (writes: Coach or Stat Keeper of the game's team)
 - `GET /api/games/{game_id}/controller` - Get controller state (roles, pending handoffs)
-- `POST /api/games/{game_id}/ping` - Ping to keep role alive; returns controller state + `connectedCoaches` list
+- `POST /api/games/{game_id}/ping` - Ping to keep role alive; returns controller state + `connectedCoaches` list, and change stamps of the game, its event and its team
 - `POST /api/games/{game_id}/claim-active` - Request Active Coach role
 - `POST /api/games/{game_id}/claim-line` - Request Line Coach role
 - `POST /api/games/{game_id}/release` - Release current role
