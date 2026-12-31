@@ -112,7 +112,10 @@ UNCACHED=0
 while IFS= read -r src; do
     cache="$(dirname "$src")/__pycache__/$(basename "$src" .py).cpython-*.pyc"
     # shellcheck disable=SC2086
-    newest=$(ls -1t $cache 2>/dev/null | head -1)
+    # || true: with no cache file at all, ls fails, and under pipefail that
+    # would end the script here without a word. An empty answer is what the
+    # test below is for.
+    newest=$(ls -1t $cache 2>/dev/null | head -1 || true)
     if [[ -z "$newest" || "$src" -nt "$newest" ]]; then
         UNCACHED=$((UNCACHED + 1))
     fi
