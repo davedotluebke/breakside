@@ -53,6 +53,21 @@ bold "current : $BEFORE  $(git log -1 --format=%s)"
 git pull --ff-only origin main
 AFTER=$(git rev-parse --short HEAD)
 
+# Two things must hold before root compiles below. They are looked at after
+# the pull, so they hold for what it brought, and before the up-to-date
+# early exit, so a second run after a stop says the same again and not
+# "already current".
+#
+# No symbolic link in the source: the compile writes into the __pycache__
+# beside each source file, which must be a folder of this tree. The disk is
+# searched, not git's list, so caches of earlier compiles are covered.
+LINK=$(find "$SERVER_DIR" -type l -print -quit) || fail "could not search $SERVER_DIR for links — NOT RESTARTING"
+[[ -z "$LINK" ]] || fail "$LINK is a symbolic link — NOT RESTARTING. The service is left on the code it has. Roll back with: sudo git -C $REPO reset --hard $BEFORE"
+# Nothing under venv/ comes from the repository: the interpreter and its
+# packages are installed on this machine.
+TRACKED=$(git -C "$REPO" ls-files -- venv) || fail "could not list the tracked files under venv/ — NOT RESTARTING"
+[[ -z "$TRACKED" ]] || fail "the repository tracks files under venv/ — NOT RESTARTING. The service is left on the code it has, but its venv may have been written over: rebuild it before the next restart."
+
 if [[ "$BEFORE" == "$AFTER" ]]; then
     bold "already current — nothing to deploy, service left running"
     exit 0
