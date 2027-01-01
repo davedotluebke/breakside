@@ -38,6 +38,7 @@ import {
     teams, currentTeam, setCurrentTeam, saveAllTeamsData,
 } from '../store/storage.js';
 import { stripPlayerFromTeamRecord } from '../store/erasureCleanup.js';
+import { survivorNote } from './erasureNotes.js';
 import { isPointInProgress } from '../utils/helpers.js';
 import { escapeHtml, safeNumber } from '../utils/escapeHtml.js';
 import { log } from '../utils/logger.js';
@@ -439,11 +440,10 @@ function renderReceipt(receipt, cleanup) {
     }
     const orphaned = Array.isArray(receipt.orphanedPlayerIds) ? receipt.orphanedPlayerIds.length : 0;
     if (mode === 'team' && orphaned) {
-        const n = orphaned;
+        // `eraseOrphans` is what the erase was sent with: the box cannot be
+        // changed once the request is on its way (onOrphanToggle).
         parts.push(
-            `<p class="erase-note">${n} player record${n === 1 ? '' : 's'} ` +
-            `survived — ${n === 1 ? 'it was' : 'they were'} not erased with the team. ` +
-            'Erase them individually if that is what you meant.</p>'
+            `<p class="erase-note">${escapeHtml(survivorNote(orphaned, eraseOrphans))}</p>`
         );
     }
     if (cleanup && safeNumber(cleanup.queuedGames) > 0) {

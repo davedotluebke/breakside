@@ -33,6 +33,7 @@
  *   │   ├── accountDeletion.js  # Account section + delete-account preview/confirm dialog
  *   │   ├── accountPassword.js  # Change-password dialog; also where the reset-link lands
  *   │   ├── erasure.js          # Permanent erasure of a player or team: preview/confirm dialog
+ *   │   ├── erasureNotes.js     # What the receipt of a team erase says about players it left (pure)
  *   │   └── rosterManagement.js # Roster display, player management, and line management
  *   │
  *   ├── game/                    # Game core logic
@@ -161,6 +162,7 @@ import './teams/rosterRowHelpers.js';
 import { updateTeamRosterDisplay } from './teams/rosterManagement.js';
 import { showChangePasswordDialog } from './teams/accountPassword.js';
 import './teams/accountDeletion.js';
+import './teams/erasureNotes.js';
 import './teams/erasure.js';
 import { showSelectTeamScreen, findCloudTeam, selectCloudTeam } from './teams/teamList.js';
 import './teams/eventDialogs.js';
