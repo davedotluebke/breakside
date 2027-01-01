@@ -10,12 +10,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
 
 from ._shared import (
     add_game_to_event,
+    checked_game,
     config,
     delete_game,
     end_game,
@@ -30,6 +31,7 @@ from ._shared import (
     get_optional_user,
     get_recent_activity,
     get_team_games,
+    get_team_mtime_ns,
     get_user_teams,
     import_server_module,
     is_admin,
@@ -325,9 +327,12 @@ async def get_game(game_id: str, user: dict = Depends(require_game_team_access))
 
 
 @router.get("/api/games/{game_id}/poll")
-async def poll_game(game_id: str, user: dict = Depends(require_game_team_access)):
+async def poll_game(
+    request: Request, game_id: str, user: dict = Depends(require_game_team_access)
+):
     """
-    Lightweight change poll for a game — returns only a change stamp.
+    Lightweight change poll for a game — returns only change stamps: the
+    game's, and that of its team.
 
     The authenticated twin of GET /api/share/{hash}/poll. Callers refetch the
     full game via GET /api/games/{game_id} only when the stamp differs from the
@@ -336,7 +341,8 @@ async def poll_game(game_id: str, user: dict = Depends(require_game_team_access)
     Coaches don't need this: POST /api/games/{game_id}/ping already carries the
     same `gameStamp` and they already call it every 2s. It exists for the
     in-game paths that hold no controller session and therefore never ping —
-    viewers, most of all.
+    viewers, most of all, and a coach who has opened the roster from the game,
+    for whom the `teamStamp` is what counts.
 
     Requires: Coach or Viewer access to the game's team.
     """
@@ -344,7 +350,12 @@ async def poll_game(game_id: str, user: dict = Depends(require_game_team_access)
     if stamp is None:
         raise HTTPException(status_code=404, detail=f"Game {game_id} not found")
 
-    return {"version": str(stamp)}
+    team_id = checked_game(request, game_id).get("teamId")
+    team_stamp = get_team_mtime_ns(team_id) if team_id else None
+    return {
+        "version": str(stamp),
+        "teamStamp": str(team_stamp) if team_stamp is not None else None,
+    }
 
 
 def _enrich_game_with_activity(game: dict) -> None:

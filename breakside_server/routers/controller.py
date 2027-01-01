@@ -9,13 +9,14 @@ from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request
 from ._shared import (
     HANDOFF_EXPIRY_SECONDS,
     auto_assign_roles_if_unclaimed,
+    checked_game,
     claim_role,
     game_exists,
     get_connected_coaches,
     get_controller_state,
     get_event_mtime_ns,
-    get_game_current,
     get_game_current_mtime_ns,
+    get_team_mtime_ns,
     get_user,
     ping_role,
     record_coach_ping,
@@ -266,6 +267,10 @@ async def ping_controller(
     it moves, so an event roster edited in-game by one coach reaches the
     others' Line tabs without leaving the game. Null for a standalone game.
 
+    Carries a `teamStamp` in the same way: the client does not refresh the
+    team while a game is on, and learns from this that another coach has
+    added a player.
+
     Requires: Coach or Stat Keeper access to the game's team.
     """
     if not game_exists(game_id):
@@ -309,14 +314,11 @@ async def ping_controller(
     # poll's `version`, so both sides of the app detect change the same way.
     stamp = get_game_current_mtime_ns(game_id)
 
-    # The event's stamp needs the game's eventId. The auth dependency already
-    # parsed the game to find its team (and left it on request.state); only
-    # an auth-disabled dev server pays for the parse here.
-    game = getattr(request.state, "game", None)
-    if not isinstance(game, dict):
-        game = get_game_current(game_id)
-    event_id = game.get("eventId") if isinstance(game, dict) else None
+    game = checked_game(request, game_id)
+    event_id = game.get("eventId")
     event_stamp = get_event_mtime_ns(event_id) if event_id else None
+    team_id = game.get("teamId")
+    team_stamp = get_team_mtime_ns(team_id) if team_id else None
 
     return {
         "status": "ok",
@@ -332,5 +334,6 @@ async def ping_controller(
         "otherInstances": ping["otherInstances"],
         "gameStamp": str(stamp) if stamp is not None else None,
         "eventStamp": str(event_stamp) if event_stamp is not None else None,
+        "teamStamp": str(team_stamp) if team_stamp is not None else None,
         "serverTime": datetime.now().isoformat()
     }

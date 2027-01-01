@@ -57,6 +57,7 @@ require_game_team_coach = auth.require_game_team_coach
 require_game_team_recorder = auth.require_game_team_recorder
 require_game_sync_recorder = auth.require_game_sync_recorder
 require_game_team_access = auth.require_game_team_access
+checked_game = auth.checked_game
 require_event_team_coach = auth.require_event_team_coach
 require_event_team_access = auth.require_event_team_access
 require_body_team_coach = auth.require_body_team_coach
