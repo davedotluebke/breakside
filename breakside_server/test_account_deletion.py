@@ -787,6 +787,92 @@ class TestTeamsErasedWithTheAccount:
         assert not player_storage.player_exists(seeded["solo_player"])
         assert (seeded["data_dir"] / "games" / CO_GAME / "current.json").read_bytes() == before
 
+    def _name_in_the_co_teams_game(self, *players):
+        """Put players into a game of Co Team, which carries on."""
+        from storage import game_storage, index_storage
+
+        game = game_storage.get_game_current(CO_GAME)
+        game["rosterSnapshot"] = {"players": [
+            {"id": player_id, "name": name} for player_id, name in players]}
+        game_storage.save_game_version(CO_GAME, game)
+        index_storage.rebuild_index()
+
+    def test_the_preview_says_that_another_teams_records_of_such_a_player_stay(
+        self, client, seeded, monkeypatch, no_supabase_calls
+    ):
+        """The player goes with the team. What a team that carries on wrote
+        down about them does not, and the person is told before confirming:
+        the same line as for a record on no roster."""
+        self._name_in_the_co_teams_game((seeded["solo_player"], "Solo Only Player"))
+
+        _as(SOLO)
+        preview = client.get("/api/auth/me/delete-preview").json()
+
+        assert preview["willErase"]["players"] == 1
+        said = [w for w in preview["warnings"] if "another team" in w]
+        assert said == [
+            "1 of those players is also in another team's games, events or "
+            "email lists. The record is erased; what another team has written "
+            "down is that team's and stays as it is. To have a name taken out "
+            "there, write to us."
+        ]
+        # ...and the answer to the deletion itself says it again.
+        result = self._delete(client, monkeypatch)
+        assert said[0] in result["warnings"]
+
+    def test_it_says_nothing_of_the_kind_when_no_other_team_names_the_player(
+        self, client, seeded
+    ):
+        _as(SOLO)
+        preview = client.get("/api/auth/me/delete-preview").json()
+
+        assert preview["willErase"]["players"] == 1
+        assert not any("another team" in w for w in preview["warnings"])
+
+    def test_players_of_the_team_and_records_on_no_roster_are_counted_together(
+        self, client, seeded
+    ):
+        from storage import player_storage
+
+        loose = player_storage.save_player(
+            {"name": "Loose Player", "createdBy": SOLO["id"]})
+        self._name_in_the_co_teams_game(
+            (seeded["solo_player"], "Solo Only Player"), (loose, "Loose Player"))
+
+        _as(SOLO)
+        preview = client.get("/api/auth/me/delete-preview").json()
+
+        assert preview["willErase"]["players"] == 2
+        said = [w for w in preview["warnings"] if "another team" in w]
+        assert len(said) == 1
+        assert said[0].startswith(
+            "2 of those players are also in another team's games, events or email lists.")
+
+    def test_a_team_that_goes_with_the_account_too_is_not_another_team(
+        self, client, seeded
+    ):
+        """Its documents go with the account as well, so nothing of the
+        player stays in them."""
+        from storage import game_storage, index_storage, membership_storage, team_storage
+
+        second = team_storage.save_team({"name": "Solo Team Two", "playerIds": []})
+        membership_storage.create_membership(second, SOLO["id"], "coach")
+        second_game = "2026-08-04_Solo-Team-Two_vs_Rivals_5ec0"
+        game_storage.save_game_version(second_game, {
+            "id": second_game, "teamId": second, "team": "Solo Team Two",
+            "opponent": "Rivals", "points": [],
+            "rosterSnapshot": {"players": [
+                {"id": seeded["solo_player"], "name": "Solo Only Player"}]},
+        })
+        index_storage.rebuild_index()
+
+        _as(SOLO)
+        preview = client.get("/api/auth/me/delete-preview").json()
+
+        assert preview["willErase"]["teams"] == 2
+        assert preview["willErase"]["players"] == 1
+        assert not any("another team" in w for w in preview["warnings"])
+
     def test_two_teams_that_share_a_player_count_that_player_once(
         self, client, seeded, monkeypatch, no_supabase_calls
     ):

@@ -87,9 +87,11 @@ the server admits (``auth.admit_roster_entries``). A team can also *mention* a
 player: in a game, on an event roster, on an email list. Anybody can write
 such a mention into a document of their own team, so it gives that team no
 say, and it does not hold an erasure up. It is also not this caller's to
-rewrite: those documents stay as they are, the result says how many there
-were, and a coach of that team (or an administrator) erases the player from
-them the same way.
+rewrite: those documents stay as they are, and the result says how many there
+were. Through the API a coach of that team (or an administrator) erases the
+player from them the same way. The app has no button for that: it offers
+Erase for a player on a roster, and that team's roster does not list this
+one. So the result tells the caller to write in.
 
 A player with no record (a pickup player, who only ever exists inside a
 team's event and games; or a player whose record was deleted) belongs to the
@@ -146,6 +148,11 @@ logger = logging.getLogger(__name__)
 
 # Display name written over every erased player reference.
 TOMBSTONE_NAME = "Removed Player"
+
+# How a warning names the one way out where the app has no button: whoever
+# runs the service does it by hand. The app's menu and the privacy page say
+# where to write.
+WRITE_TO_US = "write to us"
 
 # Tombstone IDs look like an entity ID (so anything validating IDs against
 # ``^[A-Za-z0-9_-]+$`` keeps working) but carry no name.
@@ -1942,10 +1949,16 @@ def erase_player(player_id: str, *, dry_run: bool = False,
                 player_storage.delete_player(player_id)
 
         if run.name_only_matches:
+            # What "by name alone" can catch follows PlayerScrubber._claims:
+            # a name stays where the document itself lists a teammate who
+            # goes by it, and nowhere else.
             warnings.append(
                 f"{run.name_only_matches} reference(s) carry a name but no "
-                f"player ID and were matched by name alone; a teammate with the same "
-                f"display name would also be affected."
+                f"player ID and were matched by name alone. A name is left "
+                f"where the same document lists a teammate who goes by it. In "
+                f"a document that lists no such teammate, such as a game "
+                f"stored without its own copy of the roster, a teammate with "
+                f"the same display name is affected too."
             )
         if counts["versions"]:
             warnings.append(
@@ -1971,13 +1984,18 @@ def erase_player(player_id: str, *, dry_run: bool = False,
             )
         left_alone = run.left_alone
         if run.left_alone:
+            # No roster of those teams lists the player (the erasure would
+            # have been refused), and the app offers Erase for a player on a
+            # roster only. So nobody can do it from the app.
             teams_left = len(run.left_teams)
             warnings.append(
                 f"{run.left_alone} document(s) of {teams_left} other team"
                 f"{'' if teams_left == 1 else 's'} mention this player and were "
                 f"left as they are: what another team has written down is that "
                 f"team's. A coach of {'that team' if teams_left == 1 else 'those teams'} "
-                f"can erase the player there, and so can an administrator."
+                f"cannot erase the player there either: the app offers Erase "
+                f"only for a player on the team's roster. To have the name "
+                f"taken out of those documents, {WRITE_TO_US}."
             )
         if run.names_left:
             teams_left = len(run.names_left_teams)
@@ -2005,8 +2023,10 @@ def erase_player(player_id: str, *, dry_run: bool = False,
                 f"{'contain(s)' if replaced else 'email subject(s), name(s) or contact note(s) contain'} "
                 f"a single word this player went by. A single word can be an "
                 f"ordinary word or somebody else's name, so these are left as "
-                f"they are. A contact's name and note can be changed in Email "
-                f"Lists; a subject in the activity log cannot."
+                f"they are. A contact's name can be changed in Email Lists. "
+                f"The app has no field for a contact's note; for a note, "
+                f"{WRITE_TO_US}. A subject or a sender's name in the activity "
+                f"log cannot be changed and stays until the team is erased."
             )
         if mail_counts.get("textChecked"):
             warnings.append(
@@ -2021,12 +2041,18 @@ def erase_player(player_id: str, *, dry_run: bool = False,
                 f"or their contacts are in it, they still are."
             )
         if mail_counts.get("held"):
+            # The count comes from the subjects alone, and from names of two
+            # or more words alone (mail_storage.scrub_player_from_mail).
             named = mail_counts.get("heldText")
             warnings.append(
                 f"{mail_counts['held']} email(s) held for a coach's decision are "
-                f"left as they are; their text is not searched"
+                f"left as they are"
                 + (f" ({named} name this player in the subject)" if named else "")
-                + f". Held email is deleted {mail_storage.QUARANTINE_TTL_DAYS} "
+                + f". In held email only the subject is read, and only to "
+                f"count those that spell out a name of two or more words: a "
+                f"single word this player went by is not looked for, and the "
+                f"rest of the message is not read. Held email is deleted "
+                f"{mail_storage.QUARANTINE_TTL_DAYS} "
                 f"days after it arrives unless a coach releases it."
             )
 
@@ -2382,7 +2408,8 @@ def erase_team(team_id: str, *, dry_run: bool = False,
 
     Returns:
         ``{"teamId", "dryRun", "counts", "orphanedPlayerIds",
-        "unmatchedShares", "unmatchedAccessRecords", "warnings"}``. Here
+        "unmatchedShares", "unmatchedAccessRecords", "playersNamedElsewhere",
+        "warnings"}``. Here
         ``games`` counts games *deleted* and ``versions`` the backups
         destroyed with them.
         ``orphanedPlayerIds`` lists the players this leaves on no roster: all
@@ -2390,6 +2417,10 @@ def erase_team(team_id: str, *, dry_run: bool = False,
         erased with the team. ``unmatchedShares`` counts the damaged share
         links that are left because they could be any team's, and
         ``unmatchedAccessRecords`` the damaged invites and memberships.
+        ``playersNamedElsewhere`` is how many of the players erased with the
+        team are still in the documents of a team outside ``allowed_teams``:
+        the number in the warning that says so, for a caller that words its
+        own (``account_deletion``). The API does not pass it on.
     """
     counts = _empty_counts()
     warnings: List[str] = []
@@ -2462,10 +2493,16 @@ def erase_team(team_id: str, *, dry_run: bool = False,
             f"{listed_public} game(s) are shared publicly — an active share "
             f"link lets anyone holding it watch without an account"
         )
+    # The app offers Erase for a player on a roster and lists no player who
+    # is on none, so a record this leaves behind has no button afterwards.
+    no_button = (
+        "the app has no button that erases a player who is on no roster"
+    )
     if orphans and not erase_orphaned_players:
         warnings.append(
-            f"orphans {len(orphans)} player(s) — they are on no other team and "
-            f"their records will remain until erased individually"
+            f"{len(orphans)} player(s) are on no other team. Unless they are "
+            f"erased with this team, their records stay on the server, on no "
+            f"team, and {no_button}: to have one erased later, {WRITE_TO_US}."
         )
     held_warning = (
         "{n} player(s) were put on another team's roster in the meantime and "
@@ -2476,15 +2513,15 @@ def erase_team(team_id: str, *, dry_run: bool = False,
         "{n} of the player(s) erased with this team are also in another team's "
         "games, events or email lists. Their records are erased; what another "
         "team has written down is that team's, and those documents are left as "
-        "they are"
+        "they are. To have a name taken out there, " + WRITE_TO_US + "."
     )
     if named_elsewhere:
         warnings.append(elsewhere_warning.format(n=len(named_elsewhere)))
     if not exists and anything_stored:
         warnings.append(
             "This team's own record is already gone, and with it the roster. "
-            "Player records that were only on this team are not erased here; "
-            "erase those players one by one."
+            "Player records that were only on this team are not erased here, "
+            f"and {no_button}: to have one erased, {WRITE_TO_US}."
         )
     if unmatched_shares:
         logger.warning("Share record(s) that cannot be matched to a team: %s",
@@ -2523,6 +2560,7 @@ def erase_team(team_id: str, *, dry_run: bool = False,
             "orphanedPlayerIds": orphans,
             "unmatchedShares": len(unmatched_shares),
             "unmatchedAccessRecords": len(unmatched_access),
+            "playersNamedElsewhere": len(named_elsewhere),
             "warnings": warnings,
         }
 
@@ -2560,6 +2598,7 @@ def erase_team(team_id: str, *, dry_run: bool = False,
     # while the data dir is otherwise settled. Their games are already gone, so
     # this reduces to deleting each record and its index rows.
     survivors = list(orphans)
+    elsewhere: List[str] = []
     if erase_orphaned_players:
         erased, refused, elsewhere = erase_players(
             orphans, allowed_teams=own, requested_by=requested_by, report_left=True)
@@ -2599,5 +2638,6 @@ def erase_team(team_id: str, *, dry_run: bool = False,
         "orphanedPlayerIds": survivors,
         "unmatchedShares": len(unmatched_shares),
         "unmatchedAccessRecords": len(unmatched_access),
+        "playersNamedElsewhere": len(elsewhere),
         "warnings": warnings,
     }

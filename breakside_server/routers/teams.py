@@ -667,8 +667,12 @@ async def erase_team_endpoint(
     erase those left on no other team — the count is in the preview so that
     choice can be made with the number in view. A player on no other roster
     who is still in another team's games, events or email lists is erased
-    with this team only if the caller coaches that team too; otherwise they
-    are left, and listed in ``orphanedPlayerIds``.
+    with this team all the same. That team's documents are rewritten only if
+    the caller coaches it too; otherwise they are left as they are, and a
+    warning says for how many players. ``orphanedPlayerIds`` lists the
+    players who were not erased with the team: all of those on no other
+    roster without the option, and with it only one that another team put on
+    its roster in the meantime.
 
     Idempotent for whoever did it: re-running returns zero counts rather
     than an error.

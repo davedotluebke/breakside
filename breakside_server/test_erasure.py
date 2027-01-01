@@ -687,7 +687,8 @@ class TestTeamErasure:
         assert set(result["orphanedPlayerIds"]) == {env["alice"]["id"], env["cara"]["id"]}
         assert player_exists(env["alice"]["id"])
         assert player_exists(env["bob"]["id"])
-        assert any("orphans 2 player" in w for w in result["warnings"])
+        assert any(w.startswith("2 player(s) are on no other team.")
+                   for w in result["warnings"])
 
     def test_opting_in_erases_the_orphans_and_spares_the_survivor(self, env):
         from storage import erase_team, player_exists
