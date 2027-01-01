@@ -60,6 +60,7 @@ If `ENFORCE_ON` in `scripts/cloudfront-csp-function.js` names the staging host, 
   ssh breakside 'sudo bash -s' < scripts/deploy-backend.sh
   ```
   `breakside` is an SSH alias on the maintainer's machine (tunnels over AWS SSM; the box has no port 22). The script pulls, byte-compiles, restarts, and health-checks, aborting before the restart on any failure. It is piped rather than run in place because it lives in the repo it updates. Do not hand-chain `git pull && systemctl restart`: `/opt/breakside` is root-owned (so the app can never rewrite its own source, and the service user cannot build its own `.pyc` cache; the script compiles as root), and piping the pull through anything hides its exit status from `set -e`. Only mention a backend deploy when changes touch `breakside_server/`.
+- **Packages**: a backend deploy installs none. After one that changes `breakside_server/requirements.lock`, run `scripts/install-server-packages.sh` the same piped way, first with no argument (it only looks), then with `-- --install`. It takes a file only if its SHA-256 is in the lock. See `breakside_server/README.md` § Installing the packages.
 - Operator detail (aliases, rollback, verification): `breakside-ops`, `runbooks/deploy.md`.
 
 ### Version tracking

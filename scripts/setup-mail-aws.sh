@@ -444,7 +444,9 @@ print_status() {
     note "BREAKSIDE_MAIL_INBOUND_BUCKET=${BUCKET:-<bucket>}"
     note "BREAKSIDE_MAIL_QUEUE_URL=${q}"
     note "BREAKSIDE_MAIL_CONFIGURATION_SET=$NAME"
-    bold "Then on the box: pip install from requirements.lock (boto3 is new), deploy, and watch"
+    bold "Then on the server: boto3 is among the packages of requirements.lock, so see that they are installed"
+    note "ssh <server> 'sudo bash -s' < scripts/install-server-packages.sh    # looks only; breakside_server/README.md says how to install"
+    bold "Then deploy, and watch"
     note "journalctl -u breakside -f | grep 'mail:'"
 }
 

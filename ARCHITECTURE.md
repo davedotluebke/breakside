@@ -1197,11 +1197,45 @@ export PATH="/Library/Frameworks/Python.framework/Versions/3.12/bin:$PATH"
 | Component | Details |
 |-----------|---------|
 | **Runtime** | Python 3.12 venv (`/opt/breakside/venv`) on Amazon Linux 2023 — migrated 2026-09-03 from AL2 / Python 3.8, which had frozen PyJWT and Pillow below their security fixes |
+| **Packages** | The exact set in `breakside_server/requirements.lock`, installed with every file checked against its SHA-256 (*Python packages* below) |
 | **Framework** | FastAPI with uvicorn |
 | **Web Server** | nginx (reverse proxy, SSL termination) |
 | **Process Manager** | systemd |
 | **Data Storage** | JSON files on filesystem |
 | **SSL** | Let's Encrypt (certbot) |
+
+### Python packages
+
+`breakside_server/requirements.lock` is the set a server runs: one exact
+version of each package, and under each the SHA-256 of every wheel PyPI lists
+for it. `scripts/install-server-packages.sh` installs from it with
+`pip install --require-hashes --only-binary :all: --no-deps`, so a downloaded
+file is taken only if its hash is in the lock, nothing is built from source,
+and nothing is installed that the lock does not list.
+`scripts/lock-hashes.py` writes the hash lines from PyPI's list of files, and
+its `--check` says when that list has changed. How to install, on a server
+and in a venv of your own, and how to move one package to another version:
+[breakside_server/README.md § Installing the packages](breakside_server/README.md#installing-the-packages).
+
+What is easy to get wrong:
+
+- **A deploy does not install packages.** `scripts/deploy-backend.sh` pulls,
+  compiles and restarts. A changed lock reaches the server's checkout with a
+  deploy, and the install script, which reads the lock from that checkout,
+  is run after it. Code that needs a package the server does not have yet
+  goes out after the lock, not with it.
+- **An installed package is not checked again.** pip compares the installed
+  version with the lock's and stops there. The hashes are checked for what is
+  downloaded.
+- **`pip --isolated` still reads the machine's and the venv's `pip.conf`.**
+  The install script also sets `PIP_CONFIG_FILE=/dev/null`, with which pip
+  reads no configuration file, and starts pip with an empty environment.
+- **The lock holds requirements and comments, nothing else.** pip would also
+  follow an option line in it, such as `--extra-index-url`. The install
+  script reads the file first and stops on any other line, and
+  `tests/unit/requirementsLock.test.mjs` holds the committed file to the same
+  form.
+- **pip is not in the lock.** It is the program that does the checking.
 
 ### TLS, cron PATH, and outbound mail
 
@@ -1986,7 +2020,8 @@ breakside_server/
 ├── image_errand.py      # The process each team-icon errand runs in (§ Team icon fetch)
 ├── image_fetch.py       # The errand itself: fetch a picture, make an icon (§ Team icon fetch)
 ├── quotas.py            # Counts and daily allowances (§ How much an account or a team may make or use)
-├── requirements.txt     # Python dependencies
+├── requirements.txt     # What the code needs, lowest versions (development)
+├── requirements.lock    # The exact set a server runs, with a SHA-256 for every file (§ Python packages)
 │
 ├── routers/             # API endpoints, one APIRouter per group
 │   ├── __init__.py
@@ -3284,7 +3319,7 @@ Audio-driven regression suite in `breakside_server/tests/narration/`. Each scena
 
 `tools/generate_synthetic_audio.py` produces FLAC audio from a text script via OpenAI's TTS API for cheap deterministic scenarios (~$0.002 each). Hand-recorded scenarios go in the same shape and let us measure outdoor / multi-speaker robustness.
 
-Test deps (`websockets`, `soundfile`) are listed in `requirements.txt` under a "Test-only deps" comment.
+Test deps (`websockets`, `soundfile`) are listed in `requirements.txt` under a "Test-only deps" comment. `soundfile` is not in `requirements.lock`, so a venv built from the lock runs everything but these opt-in scenarios.
 
 ### Lineup Narration (Lines tab)
 
@@ -4455,7 +4490,10 @@ tracked copies of the box's config files, and the mail setup behind
 
 To self-host, everything needed is here: `breakside_server/` (the API),
 `scripts/deploy-backend.sh` (assumes a root-owned clone at `/opt/breakside`
-and a systemd unit named `breakside`), `scripts/deploy-staging.sh`
+and a systemd unit named `breakside`), `scripts/install-server-packages.sh`
+(installs the Python packages of `breakside_server/requirements.lock` into
+that clone's venv, every file checked; § Python packages),
+`scripts/deploy-staging.sh`
 (parameterised by `STAGING_BUCKET`, `STAGING_CF_DIST`, `AWS_PROFILE`),
 `scripts/backup-data.sh` (run by root's cron; it reads the data directory as
 the account that owns it, so that account needs the instance role too, and it

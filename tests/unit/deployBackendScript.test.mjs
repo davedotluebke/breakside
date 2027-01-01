@@ -12,7 +12,8 @@
  * comments out and continued lines joined. It leaves out what only names an
  * interpreter (an assignment, a [[ test ]], the text of a message) and looks
  * at every other mention, so a line it cannot place is reported rather than
- * passed over.
+ * passed over. The reader is ./shellPythonStarts.mjs, which the tests of
+ * scripts/install-server-packages.sh use too; it is tested here.
  *
  * THE CHECKS AFTER THE PULL. The script stops, with nothing compiled and
  * nothing restarted, when there is a symbolic link under the server's source
@@ -30,38 +31,10 @@ import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { pythonStarts } from './shellPythonStarts.mjs';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SCRIPT = readFileSync(join(repoRoot, 'scripts', 'deploy-backend.sh'), 'utf8');
-
-const PROGRAM = String.raw`(?:[^\s"'();|&=]*/)?(?:python|pip)[\d.]*`;
-
-/** Every start of Python or pip in a shell script, as { line, isolated }. */
-function pythonStarts(script) {
-    const lines = script.replace(/\\\n\s*/g, ' ').split('\n').filter(line => !/^\s*#/.test(line));
-    // Names that stand for an interpreter: VENV_PY="$REPO/venv/bin/python"
-    const names = lines.map(line => line.match(new RegExp(`^\\s*(\\w+)=["']?${PROGRAM}["']?\\s*$`))).filter(Boolean).map(m => m[1]);
-    const variable = names.length ? String.raw`|\$\{?(?:${names.join('|')})\b\}?` : '';
-    const mention = new RegExp(String.raw`(?<![\w./$-])["']?(?:${PROGRAM}${variable})["']?(?![\w./-])`, 'g');
-
-    const starts = [];
-    for (const line of lines) {
-        const code = line
-            // A value that runs nothing, alone on its line
-            .replace(/^\s*\w+=(?:"[^"`]*"|'[^']*'|[^\s"'`]*)\s*$/, whole => (whole.includes('$(') ? whole : ''))
-            .replace(/\[\[ .*? \]\]/g, whole => (/\$\(|`/.test(whole) ? whole : ''))
-            .replace(/\b(?:red|bold|fail|echo|printf)\s+(?:"[^"]*"|'[^']*')/g, whole => (/\$\(|`/.test(whole) ? whole : ''));
-        for (const found of code.matchAll(mention)) {
-            const before = code.slice(0, found.index);
-            const after = code.slice(found.index + found[0].length);
-            const isPip = /pip[\d.]*["']?$/.test(found[0]);
-            // `-m pip` belongs to the interpreter before it, which is looked at itself.
-            if (isPip && /\s-m\s+$/.test(before)) continue;
-            starts.push({ line: line.trim(), isolated: !isPip && /^\s+-I(?=\s|$)/.test(after) });
-        }
-    }
-    return starts;
-}
 
 test('every Python the backend deploy starts is started in isolated mode', () => {
     const starts = pythonStarts(SCRIPT);

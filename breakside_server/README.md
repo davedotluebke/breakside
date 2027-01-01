@@ -22,6 +22,10 @@ python main.py
 
 Server runs at http://localhost:8000
 
+`requirements.txt` gives the lowest version of each package and takes
+whatever is newest that day. The exact set a server runs, and how to build it
+on your own machine, is under [Installing the packages](#installing-the-packages).
+
 ### API Documentation
 
 The interactive docs are development-only — they are served only when
@@ -96,6 +100,114 @@ curl -X POST http://localhost:8000/api/games/test-game/sync \
   -H "Content-Type: application/json" \
   -d '{"team": "My Team", "opponent": "Other Team"}'
 ```
+
+## Installing the packages
+
+There are two lists.
+
+- `requirements.txt` names what the code needs, each with a lowest version
+  and no highest. It is for development, and it includes what only the tests
+  use.
+- `requirements.lock` is the exact set a server runs: one version of every
+  package, and under each the SHA-256 of every wheel PyPI has for that
+  version (all platforms, no source archive). Install a server from this
+  file. The head of the file tells how the set came about.
+
+### Why the hashes
+
+pip is told `--require-hashes`. It then installs a downloaded file only if
+its SHA-256 is one of those in the lock, so a file that was changed or
+swapped after the lock was written is refused, whoever serves it. With
+`--only-binary :all:` pip takes no source archive, so nothing is built (and
+no build script is run) on the machine. With `--no-deps` it installs what the
+lock lists and nothing a package asks for besides; `pip check` says
+afterwards whether the set fits together.
+
+Two things the hashes do not do. A package that is already installed at the
+version the lock names is left as it is: pip compares versions and does not
+look at the installed files again. And pip itself is not in the lock: it is
+the program that does the checking, and it is upgraded on its own.
+
+### In a venv of your own
+
+For running the test suite on the server's exact set, on Python 3.12:
+
+```bash
+python3.12 -m venv .venv-lock          # .venv*/ is ignored by git and by the deploys
+.venv-lock/bin/python -m pip install --require-hashes --only-binary :all: --no-deps \
+    -r breakside_server/requirements.lock
+.venv-lock/bin/python -m pip check
+.venv-lock/bin/python -m pytest breakside_server/ -q
+```
+
+`soundfile` is not in the lock. Only the recorded narration scenarios read
+audio with it, and those run only when asked for (`NARRATION_LIVE_TESTS=1`;
+they call paid services). Nothing else in the suite uses it.
+
+### On a server
+
+`scripts/install-server-packages.sh` does the same with the venv of a server
+set up as `scripts/deploy-backend.sh` expects (a root-owned checkout at
+`/opt/breakside`, its venv at `/opt/breakside/venv`, a systemd unit named
+`breakside`). Like the deploy script it is piped to the server:
+
+```bash
+ssh <server> 'sudo bash -s' < scripts/install-server-packages.sh                # look only
+ssh <server> 'sudo bash -s -- --install' < scripts/install-server-packages.sh   # install
+```
+
+- **Looking** changes nothing. It prints what an install would change, from
+  pip's own dry run: each package with its old and new version, the file pip
+  chose for this machine, and that file's hash. Packages that are installed
+  and not in the lock are listed too; an install leaves those alone.
+- **Installing** copies the venv first, installs, runs `pip check`, and
+  restarts the service if a package changed, with the same checks as a
+  deploy. If nothing would change it installs nothing and restarts nothing.
+- **It installs from the lock in the server's checkout**, which must be the
+  committed file. So a changed lock goes to the server with a backend deploy
+  first, and the packages follow with this script. The deploy does not
+  install packages. Code that needs a package the server does not have yet
+  therefore goes out after the lock, not in the same deploy: the lock alone
+  first (deploy, then install), then the code.
+- **Nothing from outside reaches pip.** It is started with an empty
+  environment, `PIP_CONFIG_FILE=/dev/null` and `--isolated`, so no `PIP_*`
+  variable and no `pip.conf` (the user's, the machine's or the venv's) can
+  add an index or switch a check off. `--isolated` alone still reads the
+  machine's and the venv's `pip.conf`. A server that reaches PyPI only
+  through a proxy needs the script changed to say so.
+- **If an install fails.** pip downloads and checks every file before it
+  changes anything, so a file that cannot be had, or whose hash is not in the
+  lock, leaves the venv as it was. A failure after that can leave some
+  packages new and some old. The service is then not restarted, and the
+  script prints the commands that put the copy of the venv back. The copies
+  (`/opt/breakside-venv-before-<time>`) are yours to delete.
+- **The first time**, make the venv (`sudo python3.12 -m venv /opt/breakside/venv`)
+  and install the systemd unit before you run it with `--install`.
+
+### Moving one package to another version
+
+1. Change its `name==version` line in `requirements.lock`, and its floor in
+   `requirements.txt` if the code now needs the new version. Leave the hash
+   lines; the next step replaces them. If the new version needs another
+   package moved or added, do the same for that one (a new line needs no
+   hash lines yet): step 3 says so.
+2. `python3 scripts/lock-hashes.py` writes the hash lines from PyPI's list of
+   files for the versions now named. It chooses no version, and it refuses a
+   line that is not `name==version` and a version that has no wheel.
+3. Build a venv from the lock as above. `pip check` must find nothing
+   broken, and the backend suite must pass on it.
+4. `node --test 'tests/unit/*.test.mjs'`, which holds the lock to its form.
+5. Say what moved and why in the head of the lock, and commit both lists.
+6. On the server: deploy, look, install (above).
+
+To take a package out, remove its lines and, on the server, uninstall it by
+hand: an install adds and replaces, it removes nothing.
+
+`python3 scripts/lock-hashes.py --check` changes nothing and exits 1 when the
+lock differs from PyPI's list. That happens without anybody touching the
+lock when a wheel for a new platform or a new Python is added to a version
+that is pinned; pip could then pick a file the lock does not have, and would
+refuse it. Run the script without `--check` and commit the result.
 
 ## Production Deployment
 
