@@ -285,7 +285,15 @@ def _consider(inb: _Inbound, team_id: str, directory: Dict[str, Any], kind: str,
     if verdict and verdict[0] == "drop":
         return _Plan("drop", verdict[1], None, base_entry, [])
 
+    # Who gets it, and who may write, depends on who the coaches are. A
+    # message is passed on once, so not while one of them may be missing.
+    storage.assert_coaches_known(team_id)
     contacts = directory_mod.effective_contacts(team_id, directory)
+    if kind == "player" and not force and not policy.find_player_contact(contacts, alias or ""):
+        # No player here has the address. ``cudo-states@`` can also be the
+        # event list of a team ``cudo`` that nobody can tell of just now, and
+        # then it is not for the coaches of ``states`` to review.
+        storage.assert_mail_names_known()
     decision = policy.decide(directory, kind, alias, inb.author_email, contacts, force=force)
     if force:
         if verdict and decision.action == "relay" and config.MAIL_RELEASE_FAILED_CHECKS == "refuse":
@@ -330,6 +338,15 @@ def process_inbound(raw: bytes, *, envelope_recipients: Optional[Sequence[str]] 
     ``duplicate``). Where an attempt stopped part-way, the next one sends
     only to the addresses that do not have the message yet (``_send``). And
     a message already held for a list is not held twice (``_quarantine``).
+
+    Raises:
+        RecordsUnreadable: Whom one of its addresses is for cannot be told,
+            for want of a file that the server cannot read. Nobody on that
+            list has it then, and the other addresses have been served. The
+            message stays in the queue, and is not dropped: once the file has
+            been put right, it goes to that list as well.
+            (If it is the directory of one of the teams that is damaged, what
+            is raised is what came of reading it. The rest is the same.)
     """
     inb = _read(raw, envelope_from=envelope_from, verdicts=verdicts, source=source)
     slugs = storage.list_mail_slugs()
@@ -343,11 +360,17 @@ def process_inbound(raw: bytes, *, envelope_recipients: Optional[Sequence[str]] 
     # afterwards so the order still follows the envelope.
     pending: Dict[str, List[_PlayerTarget]] = {}
     planned: Dict[str, int] = defaultdict(int)
-    seen_locals: set = set()
+    seen: set = set()
+    cannot_tell: Optional[Exception] = None
     for local_in, dom in target_addresses(inb.msg, envelope_recipients):
         target = _resolve(local_in, dom, slugs.keys(), event_locals)
         if target is None:
             address = f"{local_in}@{dom}"
+            try:
+                storage.assert_mail_names_known()
+            except storage.RecordsUnreadable as exc:
+                cannot_tell = exc
+                continue
             logger.info("mail: dropped message to unknown address %s from %s", address,
                         addresses.mask_address(inb.author_email))
             results.append(RelayResult(address, None, "drop", "unknown-address"))
@@ -364,13 +387,18 @@ def process_inbound(raw: bytes, *, envelope_recipients: Optional[Sequence[str]] 
             continue
         kind, slug, alias = target.kind, target.slug, target.alias
         local = target.local
-        if local in seen_locals:
+        if (slug, local) in seen:
             # The same list under two spellings on one envelope is one list.
+            # Lists of two teams can have one name (mail_storage._index_entry_add).
             continue
-        seen_locals.add(local)
+        seen.add((slug, local))
         address = directory_mod.preferred_address(kind, slug, alias)
         team_id = slugs[slug]
-        directory = storage.get_mail_directory(team_id)
+        try:
+            directory = storage.get_mail_directory(team_id)
+        except Exception as exc:  # noqa: BLE001 — a damaged directory keeps no other team's mail back
+            cannot_tell = exc
+            continue
         if directory is None:
             results.append(RelayResult(address, team_id, "drop", "no-directory"))
             continue
@@ -381,7 +409,11 @@ def process_inbound(raw: bytes, *, envelope_recipients: Optional[Sequence[str]] 
             results.append(RelayResult(address, team_id, "drop", "duplicate"))
             continue
 
-        plan = _consider(inb, team_id, directory, kind, alias, local, is_own=is_own, planned=planned[team_id])
+        try:
+            plan = _consider(inb, team_id, directory, kind, alias, local, is_own=is_own, planned=planned[team_id])
+        except storage.RecordsUnreadable as exc:
+            cannot_tell = exc
+            continue
         if plan.action == "relay":
             if kind == "player":
                 # Sent after the loop, with the team's other aliases: until
@@ -404,6 +436,8 @@ def process_inbound(raw: bytes, *, envelope_recipients: Optional[Sequence[str]] 
         grouped = _relay_player_group(inb, team_id, targets)
         for target, result in zip(targets, grouped):
             results[target.index] = result
+    if cannot_tell:
+        raise cannot_tell
     return [r for r in results if r is not None]
 
 

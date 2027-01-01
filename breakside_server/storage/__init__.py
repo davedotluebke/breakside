@@ -76,6 +76,8 @@ from .user_storage import (
     set_admin,
 )
 
+from .json_index import RecordsUnreadable
+
 from .membership_storage import (
     ROLES,
     GAME_RECORDER_ROLES,
@@ -84,9 +86,16 @@ from .membership_storage import (
     create_membership,
     update_membership_role,
     delete_membership,
+    delete_memberships,
+    remove_member,
     get_user_memberships,
     get_team_memberships,
     get_user_team_membership,
+    assert_memberships_readable,
+    assert_memberships_known,
+    assert_coaches_known,
+    stored_memberships,
+    stored_memberships_of,
     get_user_team_role,
     get_user_teams,
     get_team_coaches,
@@ -123,9 +132,11 @@ from .invite_storage import (
     create_invite,
     list_all_invites,
     list_team_invites,
+    stored_invites,
     redeem_invite,
     revoke_invite,
     delete_invite,
+    delete_invites,
     rebuild_invite_index,
 )
 
@@ -140,6 +151,7 @@ from .event_storage import (
     get_event_mtime_ns,
     list_team_events,
     MAX_EVENT_GAMES,
+    listed_game_ids,
     add_game_to_event,
     remove_game_from_event,
 )
@@ -147,6 +159,7 @@ from .event_storage import (
 from .mail_storage import (
     list_mail_slugs,
     resolve_mail_slug,
+    assert_mail_names_known,
     get_mail_slug_for_team,
     get_mail_directory,
     create_mail_directory,
@@ -335,6 +348,8 @@ __all__ = [
     "delete_user",
     "list_users",
     "set_admin",
+    # Damaged records (json_index)
+    "RecordsUnreadable",
     # Membership storage
     "ROLES",
     "GAME_RECORDER_ROLES",
@@ -343,9 +358,16 @@ __all__ = [
     "create_membership",
     "update_membership_role",
     "delete_membership",
+    "delete_memberships",
+    "remove_member",
     "get_user_memberships",
     "get_team_memberships",
     "get_user_team_membership",
+    "assert_memberships_readable",
+    "assert_memberships_known",
+    "assert_coaches_known",
+    "stored_memberships",
+    "stored_memberships_of",
     "get_user_team_role",
     "get_user_teams",
     "get_team_coaches",
@@ -378,9 +400,11 @@ __all__ = [
     "create_invite",
     "list_all_invites",
     "list_team_invites",
+    "stored_invites",
     "redeem_invite",
     "revoke_invite",
     "delete_invite",
+    "delete_invites",
     "rebuild_invite_index",
     # Event storage
     "generate_event_id",
@@ -393,11 +417,13 @@ __all__ = [
     "get_event_mtime_ns",
     "list_team_events",
     "MAX_EVENT_GAMES",
+    "listed_game_ids",
     "add_game_to_event",
     "remove_game_from_event",
     # Mail (team mailing lists — storage/mail_storage.py)
     "list_mail_slugs",
     "resolve_mail_slug",
+    "assert_mail_names_known",
     "get_mail_slug_for_team",
     "get_mail_directory",
     "create_mail_directory",

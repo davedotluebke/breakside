@@ -399,14 +399,13 @@ class TestWhatAnEventShareShows:
             self, client, world, monkeypatch):
         """A list from before there was a limit can be longer than it. What
         does not fit is the oldest, not the game being played today."""
-        from routers import shares
-        from storage import game_storage
+        from storage import event_storage, game_storage
         newest = "2026-10-05_Team-A_vs_Team-I_1791000000005"
         game_storage.save_game_version(newest, {
             "id": newest, **game_body(TEAM_A, "Team A", "Team I", world["event_a"],
                                       started="2026-10-05T10:00:00Z")})
         list_directly(world["event_a"], newest)
-        monkeypatch.setattr(shares, "MAX_EVENT_GAMES", 2)
+        monkeypatch.setattr(event_storage, "MAX_EVENT_GAMES", 2)
         link = share_of(client, COACH_A, world["event_a"])
 
         cards = client.get(f"/api/share/{link}").json()["games"]

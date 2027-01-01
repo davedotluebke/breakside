@@ -9,6 +9,7 @@ from typing import List, Optional
 
 from ._config import config
 from .entity_store import JsonEntityStore
+from .file_utils import entity_lock
 from .id_utils import generate_entity_id
 
 PLAYERS_DIR = config.PLAYERS_DIR
@@ -26,6 +27,13 @@ _store = JsonEntityStore(
     # record that has none does not gain one.
     server_fields=('createdBy',),
 )
+
+
+def player_lock(player_id: str):
+    """The lock an update of this player's file holds from its read to its
+    write, and a delete of it holds. For anything else that reads the file and
+    writes it back."""
+    return entity_lock(f"{_store.key}:{player_id}")
 
 
 def generate_player_id(name: str) -> str:

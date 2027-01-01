@@ -132,6 +132,17 @@ def list_team_events(team_id: str) -> List[dict]:
     return [e for e in all_events if e.get('teamId') == team_id]
 
 
+def listed_game_ids(event: dict) -> List[str]:
+    """The game IDs on an event's list, at most ``MAX_EVENT_GAMES`` of them.
+    A list from before there was a limit can be longer: the newest are kept,
+    since a game joins at the end. A share link to the event shows those of
+    them that are stored and are the event's team's (``routers/shares.py``)."""
+    listed = event.get("gameIds")
+    if not isinstance(listed, list):
+        return []
+    return [g for g in listed[-MAX_EVENT_GAMES:] if isinstance(g, str) and g]
+
+
 def add_game_to_event(event_id: str, game_id: str) -> bool:
     """Add a game ID to an event's gameIds list (idempotent).
 

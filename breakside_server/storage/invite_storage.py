@@ -24,20 +24,24 @@ Invite data structure:
 
 Storage: One JSON file per invite, stored as {invite_id}.json
 Also maintain an index file for fast lookups by code and team.
+
+What counts is the invite's own file: the index only says where to look. A
+file that is damaged lets nobody in (what that means, and what becomes of a
+damaged index: json_index). The log names an invite by its ID and never by
+its code, which is all that anybody needs to join the team.
 """
 
-import json
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Literal
+from typing import Dict, Any, FrozenSet, Iterable, List, NamedTuple, Optional, Literal
 
 from . import tombstones
 from ._config import config
-from .file_utils import atomic_write_json, entity_lock
-from .json_index import JsonIndex, add_to_bucket, remove_from_bucket
+from .file_utils import atomic_write_json
+from .json_index import JsonIndex, add_to_bucket, made_at, record_ids
 from .membership_storage import (
-    GAME_RECORDER_ROLES, Role, create_membership, get_user_team_membership,
+    GAME_RECORDER_ROLES, ROLES, Role, create_membership, get_user_team_membership,
 )
 
 INVITES_DIR = config.INVITES_DIR
@@ -61,12 +65,14 @@ INVITE_CODE_LENGTH = 8
 # Index file for fast lookups
 INDEX_FILE = INVITES_DIR / "_index.json"
 
-# Serialized (locked) read-modify-write of the invite index.
-_index = JsonIndex(
-    path_getter=lambda: INDEX_FILE,
-    lock_key="invite-index",
-    empty=lambda: {"byCode": {}, "byTeam": {}},
-)
+# What an invite's file has to hold, besides a role. Also the end and the
+# limit it says it does not have: a file that lacks them says nothing about
+# either, and an invite with none is good for ever and for everybody.
+_KINDS = {
+    "code": str, "teamId": str,
+    "expiresAt": (str, type(None)), "maxUses": (int, type(None)),
+    "uses": int, "usedBy": list,
+}
 
 
 def _invite_file(invite_id: str) -> Path:
@@ -89,23 +95,43 @@ def generate_invite_code() -> str:
     return ''.join(secrets.choice(INVITE_ALPHABET) for _ in range(INVITE_CODE_LENGTH))
 
 
+def _is_invite(invite_id: str, record: Dict[str, Any]) -> bool:
+    """Whether what a file holds is an invite, and this one: the copy of
+    another invite's file is not a second invite."""
+    return (
+        record.get("id") == invite_id
+        and record.get("role") in ROLES
+        and all(field in record and isinstance(record[field], kind)
+                for field, kind in _KINDS.items())
+    )
+
+
 def _index_entry_add(index: Dict[str, Any], invite: Dict[str, Any]) -> None:
     """Record one invite in the index (byCode, uppercase, + byTeam)."""
     index["byCode"][invite["code"].upper()] = invite["id"]
     add_to_bucket(index, "byTeam", invite["teamId"], invite["id"])
 
 
-def _update_index_add(invite: Dict[str, Any]) -> None:
-    """Add an invite to the index (serialized read-modify-write)."""
-    with _index.update() as index:
-        _index_entry_add(index, invite)
+# The index, and with it the lock that serializes every change to an invite
+# or to the index. Paths are looked up on each use, so tests can patch them.
+_index = JsonIndex(
+    what="invite",
+    path_getter=lambda: INDEX_FILE,
+    maps={"byCode": str, "byTeam": list},
+    stored_ids=lambda: record_ids(INVITES_DIR),
+    file_of=_invite_file,
+    is_record=_is_invite,
+    add_entry=_index_entry_add,
+    id_prefix="inv_",
+)
 
 
-def _update_index_remove(invite: Dict[str, Any]) -> None:
-    """Remove an invite from the index (serialized read-modify-write)."""
-    with _index.update() as index:
-        index["byCode"].pop(invite["code"].upper(), None)
-        remove_from_bucket(index, "byTeam", invite["teamId"], invite["id"])
+def records_lock():
+    """The lock that whatever makes, changes or deletes a stored invite holds,
+    from reading it to writing it: one that is written back after another
+    request deleted it could be used again. Taken after
+    ``tombstones.write_gate()`` and before the memberships' ``records_lock``."""
+    return _index.lock()
 
 
 def invite_exists(invite_id: str) -> bool:
@@ -114,13 +140,9 @@ def invite_exists(invite_id: str) -> bool:
 
 
 def get_invite(invite_id: str) -> Optional[Dict[str, Any]]:
-    """Get an invite by ID."""
-    invite_file = _invite_file(invite_id)
-    if not invite_file.exists():
-        return None
-
-    with open(invite_file, "r") as f:
-        return json.load(f)
+    """Get an invite by ID, or None if there is none. Raises
+    RecordsUnreadable if its file could not be read."""
+    return _index.get(invite_id)
 
 
 def get_invite_by_code(code: str) -> Optional[Dict[str, Any]]:
@@ -133,14 +155,20 @@ def get_invite_by_code(code: str) -> Optional[Dict[str, Any]]:
 
     Returns:
         Invite dict or None if not found
+
+    Raises:
+        RecordsUnreadable: There is one, and its file could not be read. Or
+            most invites could not, and nothing says what their codes are
     """
+    code = code.upper()
     index = _index.load()
-    invite_id = index.get("byCode", {}).get(code.upper())
-
+    invite_id = index["byCode"].get(code)
     if not invite_id:
+        _index.assert_may_say_none(index)
         return None
-
-    return get_invite(invite_id)
+    invite = get_invite(invite_id)
+    # The code is what lets somebody in, so it has to be this invite's own.
+    return invite if invite and invite["code"].upper() == code else None
 
 
 def is_invite_valid(invite: Dict[str, Any]) -> bool:
@@ -226,53 +254,44 @@ def create_invite(
     if expires_days > 0:
         expires_at = (now + timedelta(days=expires_days)).isoformat().replace("+00:00", "Z")
 
-    # Generate unique code (retry if collision)
-    code = generate_invite_code()
-    while get_invite_by_code(code) is not None:
+    with records_lock():
+        # Generate unique code (retry if collision). One that is filed is
+        # taken, also if the invite it leads to is damaged.
+        taken = _index.load()["byCode"]
         code = generate_invite_code()
+        while code in taken:
+            code = generate_invite_code()
 
-    invite = {
-        "id": _generate_invite_id(),
-        "code": code,
-        "teamId": team_id,
-        "role": role,
-        "createdBy": created_by,
-        "createdAt": now.isoformat().replace("+00:00", "Z"),
-        "expiresAt": expires_at,
-        "maxUses": max_uses,
-        "uses": 0,
-        "usedBy": [],
-        "revokedAt": None,
-        "revokedBy": None,
-    }
-
-    # Ensure directory exists
-    INVITES_DIR.mkdir(parents=True, exist_ok=True)
-
-    # Save invite file
-    atomic_write_json(_invite_file(invite["id"]), invite)
-
-    # Update index
-    _update_index_add(invite)
+        invite = {
+            "id": _generate_invite_id(),
+            "code": code,
+            "teamId": team_id,
+            "role": role,
+            "createdBy": created_by,
+            "createdAt": now.isoformat().replace("+00:00", "Z"),
+            "expiresAt": expires_at,
+            "maxUses": max_uses,
+            "uses": 0,
+            "usedBy": [],
+            "revokedAt": None,
+            "revokedBy": None,
+        }
+        _index.add(invite)
 
     return invite
 
 
 def list_all_invites() -> List[Dict[str, Any]]:
     """Every invite of every team (including expired/revoked), in no
-    particular order. One file read per invite."""
-    index = _index.load()
-    invites = []
-    for invite_id in index.get("byCode", {}).values():
-        invite = get_invite(invite_id)
-        if invite:
-            invites.append(invite)
-    return invites
+    particular order, by the invites' own files. A damaged one is left out.
+    One file read per invite."""
+    return _index.records()
 
 
 def list_team_invites(team_id: str) -> List[Dict[str, Any]]:
     """
-    List all invites for a team (including expired/revoked).
+    List all invites for a team (including expired/revoked). A damaged one is
+    left out.
 
     Args:
         team_id: The team ID
@@ -280,19 +299,34 @@ def list_team_invites(team_id: str) -> List[Dict[str, Any]]:
     Returns:
         List of invite dicts, sorted by creation date (newest first)
     """
-    index = _index.load()
-    invite_ids = index.get("byTeam", {}).get(team_id, [])
-
-    invites = []
-    for invite_id in invite_ids:
-        invite = get_invite(invite_id)
-        if invite:
-            invites.append(invite)
+    filed = _index.load()["byTeam"].get(team_id, [])
+    invites = [i for i in _index.records(filed) if i["teamId"] == team_id]
 
     # Sort by creation date, newest first
-    invites.sort(key=lambda i: i.get("createdAt", ""), reverse=True)
+    invites.sort(key=made_at, reverse=True)
 
     return invites
+
+
+class StoredInvite(NamedTuple):
+    """An invite that is stored, whatever has become of its file."""
+    id: str
+    damaged: bool
+    teams: FrozenSet[str]       # The team it says it is for, and if it is
+                                # damaged, also what the index has it under
+    made_by: Optional[str]      # The account that made it, if it says
+
+
+def stored_invites() -> List[StoredInvite]:
+    """
+    Every invite that is stored, also a damaged one, which no list has. For
+    whoever has to find all of a team's or an account's (``erasure``,
+    ``account_deletion``). Reads every invite.
+    """
+    return [StoredInvite(stored.id, not stored.whole,
+                         frozenset(stored.about("teamId", "byTeam")),
+                         stored.record.get("createdBy"))
+            for stored in _index.stored()]
 
 
 def redeem_invite(code: str, user_id: str) -> Dict[str, Any]:
@@ -308,11 +342,14 @@ def redeem_invite(code: str, user_id: str) -> Dict[str, Any]:
     Returns:
         {"success": True, "membership": {...}} on success
         {"success": False, "error": "...", "reason": "..."} on failure
-    """
-    invite = get_invite_by_code(code)
 
-    if not invite:
-        return {"success": False, "error": "Invite not found", "reason": "not_found"}
+    Raises:
+        RecordsUnreadable: The invite, or a membership that the user may have
+            of its team, is there and could not be read
+    """
+    not_found = {"success": False, "error": "Invite not found", "reason": "not_found"}
+    if not get_invite_by_code(code):
+        return not_found
 
     # Serialize the validity-check + use-increment so two simultaneous redeems
     # of the same code can't both pass a maxUses check and double-count. The
@@ -320,9 +357,12 @@ def redeem_invite(code: str, user_id: str) -> Dict[str, Any]:
     # deleted takes no new member, and whoever closes a team holds the gate
     # while closing it, so the answer below holds until the membership is
     # written.
-    with tombstones.write_gate(), entity_lock(f"invite:{invite['id']}"):
-        # Re-read fresh under the lock in case another redeem just updated it.
-        invite = get_invite(invite["id"]) or invite
+    with tombstones.write_gate(), records_lock():
+        # Read under the lock: another redeem may just have used it up, or
+        # somebody have deleted it.
+        invite = get_invite_by_code(code)
+        if not invite:
+            return not_found
 
         # Check validity
         reason = get_invite_validity_reason(invite)
@@ -360,13 +400,13 @@ def redeem_invite(code: str, user_id: str) -> Dict[str, Any]:
                 team_id=invite["teamId"],
                 user_id=user_id,
                 role=invite["role"],
-                invited_by=invite["createdBy"]
+                invited_by=invite.get("createdBy")
             )
         except ValueError as e:
             return {"success": False, "error": str(e), "reason": "membership_error"}
 
         # Update invite usage
-        invite["uses"] = invite.get("uses", 0) + 1
+        invite["uses"] += 1
         invite["usedBy"].append({
             "userId": user_id,
             "usedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -389,20 +429,21 @@ def revoke_invite(invite_id: str, revoked_by: str) -> bool:
     Returns:
         True if invite was found and revoked, False if not found
     """
-    invite = get_invite(invite_id)
-    if not invite:
-        return False
+    with records_lock():
+        invite = get_invite(invite_id)
+        if not invite:
+            return False
 
-    # Already revoked?
-    if invite.get("revokedAt"):
-        return True  # Idempotent
+        # Already revoked?
+        if invite.get("revokedAt"):
+            return True  # Idempotent
 
-    # Mark as revoked
-    invite["revokedAt"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    invite["revokedBy"] = revoked_by
+        # Mark as revoked
+        invite["revokedAt"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        invite["revokedBy"] = revoked_by
 
-    # Save updated invite atomically
-    atomic_write_json(_invite_file(invite_id), invite)
+        # Save updated invite atomically
+        atomic_write_json(_invite_file(invite_id), invite)
 
     return True
 
@@ -419,26 +460,35 @@ def delete_invite(invite_id: str) -> bool:
     Returns:
         True if deleted, False if not found
     """
-    invite = get_invite(invite_id)
-    if not invite:
-        return False
+    return delete_invites([invite_id]) == 1
 
-    # Remove from index
-    _update_index_remove(invite)
 
-    # Delete file
-    _invite_file(invite_id).unlink()
+def delete_invites(invite_ids: Iterable[str]) -> int:
+    """
+    Permanently delete invites, whatever is in their files: the files, and
+    then their entries in the index, in one step.
 
-    return True
+    Returns:
+        How many invites were deleted
+    """
+    return _index.delete(invite_ids)
+
+
+def drop_entries_without_record() -> None:
+    """Take the entries that lead to no invite out of the index. Called at the
+    end when a team is erased or deleted: an earlier delete that stopped in
+    between can have left some, and they name the team."""
+    _index.drop_entries_without_record()
 
 
 def rebuild_invite_index() -> Dict[str, Any]:
     """
     Rebuild the invite index from all invite files.
 
-    Useful if the index gets corrupted or out of sync.
+    Useful if the index gets out of sync. (One that is damaged is made anew
+    by whoever comes across it.)
 
     Returns:
         The rebuilt index
     """
-    return _index.rebuild(INVITES_DIR, _index_entry_add)
+    return _index.rebuild()

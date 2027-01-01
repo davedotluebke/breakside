@@ -13,7 +13,7 @@ Usage:
         ...
 """
 
-from typing import Any, Dict, Callable, List, Optional
+from typing import Any, Callable, Collection, Dict, List, Optional
 from fastapi import Body, Depends, HTTPException, status, Request
 
 from .jwt_validation import get_current_user, get_optional_user
@@ -30,7 +30,8 @@ except ImportError:
 try:
     from storage.user_storage import get_user, user_exists
     from storage.membership_storage import (
-        GAME_RECORDER_ROLES, get_user_team_role, get_user_memberships, get_user_teams,
+        GAME_RECORDER_ROLES, ROLES, assert_memberships_readable, get_user_team_role,
+        get_user_memberships,
     )
     from storage.game_storage import game_exists, get_game_current
     from storage.event_storage import event_exists, get_event
@@ -48,7 +49,8 @@ try:
 except ImportError:
     from breakside_server.storage.user_storage import get_user, user_exists
     from breakside_server.storage.membership_storage import (
-        GAME_RECORDER_ROLES, get_user_team_role, get_user_memberships, get_user_teams,
+        GAME_RECORDER_ROLES, ROLES, assert_memberships_readable, get_user_team_role,
+        get_user_memberships,
     )
     from breakside_server.storage.game_storage import game_exists, get_game_current
     from breakside_server.storage.event_storage import event_exists, get_event
@@ -97,21 +99,30 @@ def is_admin(user_id: str) -> bool:
 def coach_team_ids(user_id: str) -> set:
     """Return the set of team ids where ``user_id`` holds the Coach role.
 
-    Lifted out of ``assert_player_edit_access`` so other checks can ask the
-    same question without duplicating the membership scan.
+    A membership that the server cannot read is not among them. Whoever is
+    about to refuse something because a team is missing here asks
+    ``holds_role`` instead.
     """
     return set(
         m["teamId"] for m in get_user_memberships(user_id) if m["role"] == "coach"
     )
 
 
-def recorder_team_ids(user_id: str) -> set:
-    """Return the set of team ids where ``user_id`` may record games: a Coach
-    or a Stat Keeper membership (``GAME_RECORDER_ROLES``)."""
-    return set(
-        m["teamId"] for m in get_user_memberships(user_id)
-        if m["role"] in GAME_RECORDER_ROLES
-    )
+def holds_role(user_id: str, roles: Collection[str],
+               teams: Optional[Collection[str]] = None) -> bool:
+    """Whether ``user_id`` has one of these ``roles`` on one of these
+    ``teams``, or on any team at all. For whoever refuses something if not.
+
+    Raises RecordsUnreadable if the server cannot tell
+    (``assert_memberships_readable``).
+    """
+    for _ in range(2):
+        if any(m["role"] in roles and (teams is None or m["teamId"] in teams)
+               for m in get_user_memberships(user_id)):
+            return True
+        assert_memberships_readable(user_id, teams)
+        # A file that was put right just now is found by the second look.
+    return False
 
 
 # The two team-role questions every write dependency below asks, with the
@@ -120,6 +131,7 @@ def recorder_team_ids(user_id: str) -> set:
 # (sync, controller roles) is open to any role in GAME_RECORDER_ROLES — the
 # Stat Keeper role exists precisely so someone can track a game without
 # being handed the team's contact lists.
+_COACH = frozenset({"coach"})
 COACH_ONLY_DETAIL = "Coach access required for this team"
 RECORDER_DETAIL = "Coach or stat keeper access required for this team"
 
@@ -177,7 +189,7 @@ def recheck_game_recorder(user: dict, team_id: Any) -> None:
 
 def assert_team_coach(user_id: str, team_id: str) -> None:
     """403 unless admin or Coach of ``team_id``."""
-    _assert_role(user_id, team_id, frozenset({"coach"}), COACH_ONLY_DETAIL)
+    _assert_role(user_id, team_id, _COACH, COACH_ONLY_DETAIL)
 
 
 def assert_team_recorder(user_id: str, team_id: str) -> None:
@@ -813,7 +825,7 @@ async def require_any_recorder(user: dict = Depends(get_current_user)) -> dict:
     if is_admin(user["id"]):
         return user
 
-    if not recorder_team_ids(user["id"]):
+    if not holds_role(user["id"], GAME_RECORDER_ROLES):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Coach or stat keeper access required"
@@ -862,18 +874,16 @@ def assert_player_edit_access(
     if is_admin(user["id"]):
         return
 
-    user_coach_teams = coach_team_ids(user["id"])
-
     # Case 1: brand-new record.
     if not player_id:
         if claimed_team_id is not None:
-            if claimed_team_id not in user_coach_teams:
+            if not holds_role(user["id"], _COACH, [claimed_team_id]):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Coach access required for this team"
                 )
             return
-        if user_coach_teams:
+        if holds_role(user["id"], _COACH):
             return
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -892,7 +902,7 @@ def assert_player_edit_access(
         )
 
     # Case 2: existing record on a roster.
-    if not (player_teams & user_coach_teams):
+    if not holds_role(user["id"], _COACH, player_teams):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You must be a Coach of a team with this player"
@@ -903,7 +913,8 @@ def can_edit_player(user: dict, player_id: str) -> bool:
     """Whether ``user`` may edit the EXISTING record ``player_id``.
 
     The yes-or-no form of ``assert_player_edit_access`` for a caller that has
-    to decide something about each of many players and must not raise.
+    to decide something about each of many players and must not raise. (Except
+    ``RecordsUnreadable``, when the server cannot tell: that is no "no".)
     """
     if not player_exists(player_id):
         return False
@@ -999,10 +1010,12 @@ def release_roster_entries(user: dict, player_id: str, keep_teams=()) -> int:
     if not auth_required():
         return 0
 
-    mine = coach_team_ids(user["id"]) | {
-        team for team in keep_teams if isinstance(team, str) and team
-    }
+    mine = {team for team in keep_teams if isinstance(team, str) and team}
     listing, remembering = scan_teams_for_player(player_id)
+    # Before anything is changed: if the server cannot tell whether one of
+    # them is the creator's, the player is created by the next try.
+    mine |= {team for team in {*listing, *remembering} - mine
+             if holds_role(user["id"], _COACH, [team])}
     kept = []
     released = 0
     for team_id in listing:
@@ -1104,8 +1117,7 @@ async def require_player_read_access(
             detail="You don't have access to this player"
         )
 
-    user_teams = set(get_user_teams(user["id"]))
-    if not (player_teams & user_teams):
+    if not holds_role(user["id"], ROLES, player_teams):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You don't have access to this player"
@@ -1166,9 +1178,14 @@ async def require_player_erase_access(
 def erase_scope(user: dict) -> Optional[set]:
     """The teams whose documents ``user`` may have rewritten by an erasure:
     the ones they coach. None means no limit (an administrator, or a server
-    running with sign-in switched off)."""
+    running with sign-in switched off).
+
+    Raises RecordsUnreadable if they may coach one more: an erasure that
+    takes a team of theirs for somebody else's leaves its documents as they
+    are, or is refused because of it."""
     if not auth_required() or is_admin(user["id"]):
         return None
+    assert_memberships_readable(user["id"])
     return coach_team_ids(user["id"])
 
 

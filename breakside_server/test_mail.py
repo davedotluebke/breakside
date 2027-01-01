@@ -5,6 +5,7 @@ clients, and the erasure hooks. Run: python -m pytest test_mail.py -v
 """
 import itertools
 import json
+import os
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1046,6 +1047,242 @@ class TestInbound:
         monkeypatch.setenv("BREAKSIDE_MAIL_QUEUE_URL", "https://sqs.example/q")
         poller = inbound.build_poller()
         assert poller is not None and poller.queue_url == "https://sqs.example/q"
+
+
+requires_nonroot = pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores file permissions")
+
+
+class TestWhileTheServerCannotTellWhoIsMeant:
+    """A message is passed on once. A coach whose membership the server
+    cannot read would never get it, and one to an address that it cannot
+    place would be dropped. Such a message stays in the queue, which hands it
+    over again, until somebody has put the file right."""
+
+    COACHES = f"coaches-cudo@{DOMAIN}"
+    OTHER_COACHES = f"coaches-other@{DOMAIN}"
+
+    @pytest.fixture
+    def two_teams(self, configured):
+        """The other team has lists too. ``membership`` has the file of
+        everybody's membership."""
+        from storage import mail_storage
+        mail_storage.create_mail_directory(configured["other_team"], "other", "Other")
+        return {**configured, "membership": {
+            json.loads(path.read_text())["userId"]: path
+            for path in (configured["tmp"] / "memberships").glob("mem_*.json")}}
+
+    @staticmethod
+    def leaves_the_queue(*to):
+        """The queue hands over a parent's message to these addresses.
+        Returns whether it is done with then."""
+        from mail import inbound
+        raw = raw_mail("Mom Smith <mom@x.test>", ", ".join(to))
+        poller = inbound.InboundPoller("q", region="us-east-1", bucket="bkt", hold_seconds=0,
+                                       sqs_client=FakeSQS([ses_received(list(to), "inbound/k1")]),
+                                       s3_client=FakeS3({("bkt", "inbound/k1"): raw}))
+        poller.poll_once()
+        return poller.sqs.deleted == ["h0"]
+
+    @requires_nonroot
+    def test_a_coach_whose_membership_cannot_be_opened_gets_it_later(self, two_teams):
+        from storage import mail_storage
+        file, team_id, outbox = two_teams["membership"][COACH["id"]], two_teams["team_id"], two_teams["outbox"]
+        file.chmod(0)
+
+        for _ in range(2):
+            assert not self.leaves_the_queue(self.COACHES)
+        assert outbox.sent() == [] and mail_storage.read_mail_log(team_id, 9) == []
+        assert mail_storage.list_mail_quarantine(team_id) == []
+
+        file.chmod(0o644)
+        assert self.leaves_the_queue(self.COACHES)
+        assert sent_to(outbox) == [["coach2@x.test", "coach@x.test"]]
+
+    @requires_nonroot
+    def test_whoever_can_have_it_gets_it_at_once_and_not_again(self, two_teams):
+        """It is for a list of the other team first, and then for a list and a
+        player's address of this one."""
+        file, outbox = two_teams["membership"][OUTSIDER["id"]], two_teams["outbox"]
+        to = (self.OTHER_COACHES, self.COACHES, f"alice-cudo@{DOMAIN}")
+        file.chmod(0)
+
+        assert not self.leaves_the_queue(*to)
+        at_once = sent_to(outbox)
+        assert set(itertools.chain(*at_once)) == {
+            "coach@x.test", "coach2@x.test", "mom@x.test", "dad@x.test"}
+        assert not self.leaves_the_queue(*to)
+        assert sent_to(outbox) == at_once
+
+        file.chmod(0o644)
+        assert self.leaves_the_queue(*to)
+        assert sent_to(outbox) == [*at_once, ["out@x.test"]]
+
+    def test_a_broken_membership_counts_for_nothing_unless_no_other_coach_is_left(self, two_teams):
+        """It will not come back by itself, so the others are not kept waiting."""
+        two_teams["membership"][COACH["id"]].write_text("{ torn")
+        assert self.leaves_the_queue(self.COACHES)
+        assert sent_to(two_teams["outbox"]) == [["coach2@x.test"]]
+
+        two_teams["membership"][OUTSIDER["id"]].write_text("{ torn")
+        assert not self.leaves_the_queue(self.OTHER_COACHES)
+        assert len(two_teams["outbox"].sent()) == 1
+
+    @requires_nonroot
+    def test_nobody_gets_it_while_hardly_any_membership_can_be_opened(self, two_teams):
+        """The look-up file cannot either, and the server was started anew: it
+        cannot tell that it does not know one of the coaches."""
+        from storage import membership_storage
+        files = [path for who, path in two_teams["membership"].items() if who != COACH2["id"]]
+        for path in (*files, two_teams["tmp"] / "memberships" / "_index.json"):
+            path.chmod(0)
+        membership_storage._index._last_good = (None, {})
+
+        assert not self.leaves_the_queue(self.COACHES)
+
+        for path in files:
+            path.chmod(0o644)
+        assert self.leaves_the_queue(self.COACHES)
+        assert sent_to(two_teams["outbox"]) == [["coach2@x.test", "coach@x.test"]]
+
+    @requires_nonroot
+    @pytest.mark.parametrize("remembered", [True, False])
+    def test_an_address_may_be_that_of_a_team_whose_directory_cannot_be_opened(self, two_teams, remembered):
+        """The look-up file of the addresses cannot be opened either, and the
+        server may not have seen it since it was started."""
+        from storage import mail_storage
+        directory = two_teams["tmp"] / "mail" / two_teams["other_team"] / "directory.json"
+        for path in (directory, two_teams["tmp"] / "mail" / "_slugs.json"):
+            path.chmod(0)
+        if not remembered:
+            mail_storage._slugs._last_good = (None, {})
+
+        assert not self.leaves_the_queue(self.OTHER_COACHES)
+        assert self.leaves_the_queue(self.COACHES)
+        assert sent_to(two_teams["outbox"]) == [["coach2@x.test", "coach@x.test"]]
+
+        directory.chmod(0o644)
+        assert self.leaves_the_queue(self.OTHER_COACHES)
+        assert sent_to(two_teams["outbox"])[1:] == [["out@x.test"]]
+        assert self.leaves_the_queue(f"coaches-nobody@{DOMAIN}")
+
+    @pytest.mark.parametrize("damage", [
+        pytest.param(lambda path: path.chmod(0), marks=requires_nonroot, id="may not be read"),
+        pytest.param(lambda path: path.write_text("{ torn"), id="is torn"),
+        pytest.param(lambda path: path.write_text("[7]"), id="is no object"),
+        pytest.param(lambda path: path.write_text("{}"), id="has nothing in it"),
+        pytest.param(lambda path: path.write_text(json.dumps({"teamId": path.parent.name})), id="has no name in it"),
+        pytest.param(lambda path: path.write_bytes(next(
+            other for other in path.parent.parent.glob("*/directory.json") if other != path).read_bytes()),
+            id="is the other team's")])
+    def test_a_team_whose_directory_is_damaged_keeps_no_other_waiting(self, two_teams, damage):
+        directory, outbox = two_teams["tmp"] / "mail" / two_teams["team_id"] / "directory.json", two_teams["outbox"]
+        good = directory.read_bytes()
+        damage(directory)
+
+        for _ in range(2):
+            assert not self.leaves_the_queue(self.COACHES, self.OTHER_COACHES)
+        assert sent_to(outbox) == [["out@x.test"]]
+
+        directory.chmod(0o644)
+        directory.write_bytes(good)
+        assert self.leaves_the_queue(self.COACHES, self.OTHER_COACHES)
+        assert sent_to(outbox)[1:] == [["coach2@x.test", "coach@x.test"]]
+
+    @requires_nonroot
+    def test_an_address_that_can_be_read_two_ways_does_not_go_to_the_wrong_team(self, two_teams):
+        """``cudo-other@`` is an event list of this team. If nobody can tell,
+        it reads as a player ``cudo`` of the other team, whose coaches would
+        be sent the beginning of the message, to review it."""
+        from storage import mail_storage
+        team_id, other_team, outbox = (two_teams[name] for name in ("team_id", "other_team", "outbox"))
+        mail_storage.update_mail_settings(other_team, slug="sharks")
+        mail_storage.add_mail_event(team_id, {
+            "slug": "other", "name": "Other", "playerIds": [two_teams["alice"]]})
+        mail_storage.update_mail_settings(other_team, slug="other")
+        directory = two_teams["tmp"] / "mail" / team_id / "directory.json"
+        for path in (directory, two_teams["tmp"] / "mail" / "_slugs.json"):
+            path.chmod(0)
+        mail_storage._slugs._last_good = (None, {})
+
+        assert not self.leaves_the_queue(f"cudo-other@{DOMAIN}")
+        assert outbox.sent() == [] and mail_storage.list_mail_quarantine(other_team) == []
+
+        directory.chmod(0o644)
+        assert self.leaves_the_queue(f"cudo-other@{DOMAIN}")
+        assert mail_storage.list_mail_quarantine(other_team) == []
+        assert "mom@x.test" in sent_to(outbox)[0] and "out@x.test" not in sent_to(outbox)[0]
+
+    def test_a_message_to_two_lists_with_one_name_goes_to_both(self, two_teams, monkeypatch):
+        """``cudo-states`` is an event list of this team. The other one took
+        it for its name while this one's directory was torn. In the subdomain
+        spelling each of the two still has an address of its own."""
+        import config
+        from storage import mail_storage
+        monkeypatch.setattr(config, "MAIL_BASE_DOMAIN", "breakside.test")
+        team_id, other_team = two_teams["team_id"], two_teams["other_team"]
+        mail_storage.add_mail_event(team_id, {
+            "slug": "states", "name": "States", "playerIds": [two_teams["alice"]]})
+        directory = two_teams["tmp"] / "mail" / team_id / "directory.json"
+        good = directory.read_bytes()
+        for path in (directory, two_teams["tmp"] / "mail" / "_slugs.json"):
+            path.write_text("{ torn")
+        mail_storage._slugs._last_good = (None, {})
+        mail_storage.update_mail_settings(other_team, slug="cudo-states")
+        directory.write_bytes(good)
+
+        assert self.leaves_the_queue("team@cudo-states.breakside.test", "states@cudo.breakside.test")
+
+        assert [row["list"] for team in (team_id, other_team)
+                for row in mail_storage.read_mail_log(team, 9)] == ["cudo-states", "cudo-states"]
+
+    @requires_nonroot
+    def test_what_is_certainly_the_teams_does_not_wait_for_that(self, two_teams, client):
+        """A message to a player who is there, and one that is held already."""
+        from storage import mail_storage
+        team_id = two_teams["team_id"]
+        assert self.leaves_the_queue(f"nobody-cudo@{DOMAIN}")
+        [held] = mail_storage.list_mail_quarantine(team_id)
+        assert held["reason"] == "unknown-alias"
+        _as(COACH)
+
+        def release():
+            answer = client.post(f"/api/teams/{team_id}/mail/quarantine/{held['id']}/release", json={})
+            return answer.status_code, answer.json()
+        before = release()
+        for path in (two_teams["tmp"] / "mail" / two_teams["other_team"] / "directory.json",
+                     two_teams["tmp"] / "mail" / "_slugs.json"):
+            path.chmod(0)
+        mail_storage._slugs._last_good = (None, {})
+
+        assert release() == before
+        assert self.leaves_the_queue(f"alice-cudo@{DOMAIN}")
+        assert ["dad@x.test", "mom@x.test"] in sent_to(two_teams["outbox"])
+        assert not self.leaves_the_queue(f"zoe-cudo@{DOMAIN}")
+
+    @requires_nonroot
+    def test_a_held_message_stays_held(self, two_teams, client):
+        """A coach releases it, and another one would not get it."""
+        from mail import relay
+        from storage import mail_storage
+        team_id, list_address = two_teams["team_id"], f"parents-cudo@{DOMAIN}"
+        relay.process_inbound(raw_mail("Eve <eve@x.test>", list_address), envelope_recipients=[list_address])
+        [held] = mail_storage.list_mail_quarantine(team_id)
+        sent = len(two_teams["outbox"].sent())  # The coaches were told that it is held
+        file = two_teams["membership"][COACH["id"]]
+        file.chmod(0)
+        _as(COACH2)
+
+        def release():
+            return client.post(f"/api/teams/{team_id}/mail/quarantine/{held['id']}/release", json={}).status_code
+        assert release() == 503
+        assert mail_storage.list_mail_quarantine(team_id) == [held]
+        assert len(two_teams["outbox"].sent()) == sent
+
+        file.chmod(0o644)
+        assert release() == 200
+        assert mail_storage.list_mail_quarantine(team_id) == []
+        assert "coach@x.test" in sent_to(two_teams["outbox"])[-1]
 
 
 # =============================================================================

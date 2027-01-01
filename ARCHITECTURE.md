@@ -1747,6 +1747,26 @@ alias reached and `sharedWith` names the other aliases of the same send. A
 player alias plus a group list (`alice-cudo` and `parents-cudo`) is still
 two separate relays, so coaches see both copies.
 
+**A message waits while the server cannot tell whom it is for.** It is passed on
+once, so a coach whose membership cannot be opened (§ Server-Side Index) would
+never get it. An address of a team whose directory cannot be opened, and that
+nothing else names, would look like nobody's, or like a player's of another
+team: `cudo-states@`, an event list of `cudo`, reads as a player `cudo` of a
+team `states`, whose coaches would be sent it to review. In these cases
+(`assert_coaches_known`, `assert_mail_names_known`), and if the directory of the
+team it is for is damaged, nobody on that list gets the message yet. The relay
+serves the other addresses of the message and then raises, which leaves the
+message in the queue. When the queue hands it over again, those are not served
+twice (The same message twice, above; only a forward, `help@`, is not remembered
+once the server has been started again). The queue tries five times, two minutes
+apart, and then moves the message to its dead-letter queue, which keeps it for
+two weeks (`scripts/setup-mail-aws.sh`): once the file has been put right, it
+can be sent back from there. What is broken will not come back by itself. So a
+coach whose membership is broken is left out, and only if the team has no other
+coach does the message wait; and the addresses of a broken directory that
+nothing else names are nobody's, as if the team had been deleted. A held message
+that a coach releases meanwhile stays held (`503`).
+
 **What a message costs, and what cannot be read.** One thread handles all
 teams' mail, one message at a time, so what it does for a message stays in
 proportion to the message's size, whatever is in it. The mail library takes
@@ -1774,7 +1794,11 @@ first for the older shape; bounces are recorded per address); every address
 receives list mail and any of them may post. The author receives their own
 post too, like any mailing list (Gmail merges it with the Sent copy).
 Directories written with the single-address shape
-are normalized on read, so no migration is needed.
+are normalized on read, so no migration is needed. A file that does not hold
+the directory of that very team is damaged, and is not used
+(`get_mail_directory`), another team's included: this team's mail would go to
+their people, and what its coaches change would be stored there.
+
 **Bounces.** SES publishes bounce and complaint events to the same queue
 the inbound poller reads (delivery and delay events arrive there too; see
 Delivery tracking below). Those two are the sending identity's
@@ -1985,7 +2009,7 @@ breakside_server/
 │   ├── file_utils.py    # atomic_write_json + entity_lock (crash/race safety)
 │   ├── id_utils.py      # Shared {name}-{hash} ID generation
 │   ├── entity_store.py  # JsonEntityStore: shared CRUD for player/team/event
-│   ├── json_index.py    # JsonIndex: locked, atomic _index.json plumbing
+│   ├── json_index.py    # JsonIndex: the look-up files (_index.json), made anew from the records when damaged
 │   ├── game_storage.py  # Game versioning, merge, pruning
 │   ├── team_storage.py  # Team CRUD operations
 │   ├── player_storage.py# Player CRUD operations
@@ -2283,7 +2307,8 @@ Cross-entity index for efficient queries:
   the index says.
 
 Memberships, invites and share links each have a look-up file of their own
-(`_index.json` in their folder, `storage/json_index.py`). The memberships' one
+(`_index.json` in their folder, `storage/json_index.py`), and so have the
+addresses of the email lists (`mail/_slugs.json`). The memberships' one
 files every membership twice, under its team and under its user, and every
 look-up goes from an entry to the membership's file. An entry with no file
 behind it is therefore nobody's membership: no role, no place among the
@@ -2295,7 +2320,121 @@ The share links' one files a link under its hash, which is what a guest's
 request brings, and under the game or the event it opens. Deleting a game or
 an event deletes its links, the records and what is filed about them (§ Share
 Links, "How long a link lasts"). Erasing a team ends by taking out every entry
-that leads to no record, whosever it was.
+that leads to no record, whosever it was, there and from the invites' one.
+
+**The records count; a look-up file only says where to look.** Who is on a
+team, and as what, is what the membership's own file says, and what a code
+opens is what the invite's own file says. A look-up file holds nothing that
+cannot be worked out from the records. So one that cannot be used is made anew
+from them at once, by whichever request comes across it first, reader or
+writer, under the lock that every writer holds (`JsonIndex.load`). It cannot be
+used if it may not be opened, is torn, is not text or holds something else, or
+if it is missing while records are stored. The log says once that it happened.
+Such a file is never taken for an empty one: that would put everybody on no
+team, and the next new membership, written back into it, would make that last.
+(The other way would have been to refuse the write until somebody repairs the
+file. That stops every new team, member and invite, and every erase, for as
+long as it takes, for the sake of a file that says nothing of its own.) A
+look-up file that can be made but not written is made for each request: slow,
+and right. If the folder of the records cannot even be listed, there is nothing
+to make it from. The answer is a `503` then, nothing is written, and the log
+names the folder.
+
+**A damaged record** is one whose file is there and does not hold such a
+record. It gives nobody anything, and no list stops at it: it is left out, and
+the log names it once, by its ID, which is random. An invite's code is never
+logged, since it is all that anybody needs to join, nor is the ID of a team or
+an account. (A team's email directory is stored under the team's ID, so of a
+damaged one the log only says that there is one. The error that is logged when a
+message to that team cannot be passed on may have the path in it.) There are two
+kinds, and they differ for whoever asks for that very record:
+
+- *Unreadable*: the file cannot be opened, most likely because of its owner or
+  its mode (a script that was run as the wrong user). It can come back as it
+  was, so "no" would be a guess. The answer is a `503` with `Retry-After`
+  (`RecordsUnreadable`, `main.py`), which the app takes as a request to wait. A
+  `403` it would take for a refusal, and after five of those it sets the change
+  aside for good (§ Offline Support). So somebody whose membership of a team
+  cannot be opened is not let in, and is not told that they are not a member
+  either (`assert_memberships_readable`): not when they send a game, not when
+  they redeem an invite to the team, and not when they create a team under its
+  ID. (A check that refuses something for want of a role asks for just that
+  role, `get_user_team_role` or `holds_role`. A list of somebody's teams can
+  lack one, so whoever needs the whole list, as an erase does, asks first
+  whether it can be had: `erase_scope`.) If it is the only membership they have,
+  every list that goes by their teams is a `503` as well (`/api/auth/teams`,
+  `/api/teams`, `/api/games`, `/api/players`), since an empty one says "no" too:
+  the app would show "No teams yet" and offer to create one, and on an error it
+  shows what it has saved. A list that is only shorter is sent as it is. What
+  this costs: the queue on their device waits at that change, and their changes
+  for other teams wait behind it.
+- *Broken*: the file is torn, is not text, or holds something else, the copy of
+  another record included. Nothing is left in it that could count, so it counts
+  for nothing. The person is on the team no more and can join again.
+
+A file among the records that has a name which no record is ever given (the
+copy somebody made by hand, a file of the operating system) is not a damaged
+record. It counts for nothing, and nothing waits for it.
+
+**Whose a damaged record is**, only the look-up file still says. So the record
+keeps its entries there, also when the file is made anew. They come from the
+file that is there, as far as it reads, and from the last one that was whole,
+which the server keeps in memory for this. They are entered before those of the
+others, so an address name that a damaged directory has goes to no team that did
+not have it before. An erase goes by them (§ Erasure). The look-up file also
+names the damaged records, under `damaged`. Every request looks at those again,
+and the first one that finds a record put right, or gone, makes the look-up file
+anew once more.
+
+Both can be lost at once: a record that cannot be opened, and the look-up file
+beside it, which the server has not read yet since it was started. Then nothing
+says whose the record is. It is nobody's, and the person it is about is told
+"no" until somebody puts the file right. That is wrong for one person. The other
+way, a `503` for whoever is about to be told "no", would hold up every newcomer
+for the sake of one file. It is another matter if there are more such records
+than others, because the whole folder has the wrong owner, say. Then nobody is
+told that there is nothing of theirs (`JsonIndex.assert_may_say_none`), and no
+account is deleted. The addresses of the email lists are stricter, since they
+are chosen and not random: while one team's directory cannot be opened and
+nothing says whose it is, no team can take a new address name, for itself, an
+event list or a player. It could be that team's. What a torn one had is free. If
+somebody puts it right after another team has taken its name, or the address of
+one of its event lists, the older of the two directories has that address again
+once both can be read, and the log says so. The other team keeps the rest of its
+own (which is nothing if the two have the same name) and has to choose another
+name for what it lost. Its coach is told on saving the settings of the email
+lists, if that is the team's own name. A player's address is not looked at then:
+mail to one that another team has taken by now goes to that team.
+
+**Two memberships of one team.** Somebody whose membership is broken is on no
+list and can join again. Once the first file is put right, they have two. They
+are on the team once, with the stronger role of the two, since both were given
+to them and nobody has taken either away. Whoever takes them off the team takes
+both (`remove_member`), and a damaged one goes too: it would let them in again
+one day. One of which nothing says whose it is has to stay, since it can be
+somebody else's. The log names it, for whoever puts it right.
+
+**A look-up file that is whole and wrong** is not noticed. It gives nobody more
+than the records do: a membership counts only for the account and the team that
+it names itself, an invite only for its own code and team, a share link only
+for its own hash and what it opens. But it can lack something, and whoever has
+that is told "no".
+`rebuild_membership_index` (`rebuild_invite_index`, `rebuild_share_index`)
+makes it anew.
+
+**The order of the two writes.** A new membership or invite goes into the
+look-up file first and is stored then; a delete takes the record first and its
+entries then. Either one, stopped in between, leaves entries that lead nowhere,
+and never a record that nothing finds and that counts again once the look-up
+file is made anew. For each kind there is one lock (`records_lock`), which
+whatever makes, changes or deletes a record holds from reading it to writing
+it, so a record that is changed while somebody else deletes it is not written
+back. The locks are taken in this order: `tombstones.write_gate()`, the
+invites', the memberships'. (A team's address name changes under the lock of
+its email directory and then the one of `mail/_slugs.json`, until the directory
+is stored: `mail_storage._changing_names`. If it cannot be stored, the two
+differ until the settings of the email lists are saved once more, with either
+name.) `test_damaged_records.py` pins all of this.
 
 ### Roster Snapshots
 
@@ -3771,22 +3910,26 @@ A deployment that keeps its games under version control loses that history for t
 
 A team's share links are those whose record names the team and those that open one of its games or events. They are found by reading the records and not by the look-up file, which can lack one, and the preview and the receipt count them that way (a link made while the erase runs goes too, and may be missing from the number). A record that cannot be read stops nobody's erase. It is the team's if the look-up file has it under one of the team's games or events. If the look-up file has it under nothing that is stored, it could be any team's: it is left, the preview and the receipt say how many such links there are (so do those of an account deletion that takes a team with it), and the log names them by their IDs, which are random.
 
+A team's invites and memberships are found in the same way, by reading them all (`stored_invites`, `stored_memberships`). A damaged one (§ Server-Side Index) is the team's if the look-up file has it under the team, or if its file still names the team, and it goes with the rest, in an erase and in the plain delete. One that nothing places could be any team's. It stays, the log names it, and the preview and the receipt of an erase say how many of those there are: such a file lets nobody in, but it may have been this team's. Once somebody has put it right it counts again. For a team that was erased this means nothing, since an erased ID is never used again. The ID of a team that was only deleted can be: whoever puts such a file right should look which team it names, and delete it if that one is gone.
+
 All of that data is keyed to the team's ID, and it can outlive the record (an older delete, an interrupted erase). **An ID with data still stored under it belongs to the coaches whose memberships of it are still there** (`team_dependants`, `may_claim_team_id`): creating a team under such an ID works for one of them or an admin and is `409` for anyone else, and the erase routes work on it for the same people. An ID with nothing stored under it is free. Whoever erased a team is answered when they ask again; everyone else gets the same `403` whatever the state of the ID.
 
 **While an erasure is at work.** The server does not stop for an erasure: a game syncs, a coach saves the roster, a delivery report comes in. Each of those has to land wholly before the erasure or wholly after it, and the first kind has to be found.
 
 - **One lock for game writes and for the list of erased IDs** (`tombstones.write_gate()`, which is the save lock of `game_storage`). A game write holds it from reading the stored game to writing the new one and its index rows, and an erasure is put on the list under it. So a game write is either done by then, and what it stored is on disk for the erasure to find, or it starts afterwards and is refused or cleaned as it is stored. What a route decided when the request came in may no longer hold by then, so the write asks again under the lock: `save_game_version` takes a `guard` (the sync route's checks that the caller may still record for the team, and takes erased players out of the incoming game and of the stored copy it merges with), and storage itself refuses a game whose team takes no writes (`TeamClosed`, which every route answers with `410`, or `409` while a delete is at work). `PATCH …/phase`, `…/end` and `…/scrimmage` go through the same check. A stored game keeps its team: a sync body without `teamId` does not take it off.
-- **A team erase retires the ID first.** Then it lists what is stored under the ID, deletes that, deletes the record before the memberships, and looks once more for anything a request already under way stored in the meantime. The share links go before the games and events they open: if a link's record cannot be read, only its game or its event says which team it belongs to. They go in one step, because whoever makes a link or turns one off meanwhile has to wait for it (`share_storage.delete_shares`). The index files come last, and lose what an erase that stopped partway left in them. A look-up file of the share links that is itself damaged is left as it is, and the log says so: it can still name the team's games. From the first step the team takes no writes: the team routes, the game writes and every route that needs a coach or a recorder answer `410` (after the role check, so nobody without the role learns anything about an ID). An erase that stops partway leaves the team like that until a coach of it, whoever asked for the erase, or an admin sends the same request again, which finishes it.
+- **A team erase retires the ID first.** Then it lists what is stored under the ID, deletes that, deletes the record before the memberships, and looks once more for anything a request already under way stored in the meantime. The share links go before the games and events they open: if a link's record cannot be read, only its game or its event says which team it belongs to. They go in one step, because whoever makes a link or turns one off meanwhile has to wait for it (`share_storage.delete_shares`). The index files come last, and lose what an erase that stopped partway left in them. The first look at what there is needs all four look-up files (memberships, invites, share links, addresses of the email lists), so a damaged one is made anew before anything is deleted, and if one cannot be had, the erase is a `503` with nothing gone. (An account deletion looks at them before the sign-in identity goes.) What is damaged of another team's holds up nobody's erase. From the first step the team takes no writes: the team routes, the game writes and every route that needs a coach or a recorder answer `410` (after the role check, so nobody without the role learns anything about an ID). An erase that stops partway leaves the team like that until a coach of it, whoever asked for the erase, or an admin sends the same request again, which finishes it.
 - **`DELETE /api/teams/{id}`** closes the ID for as long as it takes to see that the team has nothing but members and to remove it (`delete_team_if_empty`). That mark is in memory only.
 - **A player erasure** writes the player down, then looks again at whatever was stored since it began its search (a sync that landed in between was stored as it came; `_written_since` keeps that second look to the game folders that changed). It rewrites each document under the lock that document's other writers hold: a game's current file under the save lock, a team or event file under that record's own lock. A request that read the file a moment earlier therefore cannot write its copy back over the cleaned one. Records are deleted under the same lock (`JsonEntityStore.delete`), so an update under way cannot put a deleted record back.
-- **Email lists.** A team's mail folder is made by `create_mail_directory` and by nothing else. The log, the delivery records and held mail are written only while it is there, under locks that `delete_mail_directory` takes too, so a message on its way through the relay while its team is erased leaves nothing behind. A delivery report is recorded only for an address still among that send's recipients: reports come in for days after a send, and an erased address is no longer one of them.
+- **Email lists.** A team's mail folder is made by `create_mail_directory` and by nothing else. The log, the delivery records and held mail are written only while it is there, under locks that `delete_mail_directory` takes too, so a message on its way through the relay while its team is erased leaves nothing behind. A delivery report is recorded only for an address still among that send's recipients: reports come in for days after a send, and an erased address is no longer one of them. A damaged directory goes with its team like the rest of the folder, and the preview and the receipt say that the contacts in it cannot be counted. An account deletion and the erase of a player look through the directories of other teams as well, and pass over a damaged one. What it holds stays. The log says that there is one, and the preview and the receipt of a player's erase say it of the teams it searched.
 
 Two things are not exact. A tournament event, invite, share link, email list or membership is refused for a retired ID where the request's access is checked, and the erase's last look removes one stored while it ran; a request held up between that check and its write for longer than the rest of the erase could still store one (a delete has no last look). And a roster or event save that was already under way when a player was written down can carry the erased ID until that document is next written, which strips it. All of this holds within one server process, which is how the server runs (the controller state of § Game Controller State needs the same).
 
 **Accounts.** `DELETE /api/auth/me` deletes the caller's own account and nothing in the request can name another. The sign-in identity at Supabase goes first, and a failure there stops everything before a local file is touched. Then:
 
 - A team whose only member was this account is erased exactly as above, including what is left under an ID whose record is already gone. The request must confirm it (`confirm_erase_teams`), and the preview names those teams. A team where the account is the last coach but others still belong must be handed over first (`409`).
-- A team that carries on is changed in one way only: the account's ID is taken out of its records. Share links the account made stay live for that team (the preview counts those that still work, to games and to events, on teams it has left as well); invites it made do not, on whatever team: an invite lets somebody in on the word of a person who is no longer there.
+- **No team goes with an account on a guess.** An erase cannot be taken back, and a membership whose file is damaged (§ Server-Side Index) does not say as what somebody is on a team, and perhaps not on which. If it is somebody else's, on a team whose last coach is this account, it counts as another member: `409`, and the preview says that a membership of the team cannot be read, because the list of members does not show it. If it is the account's own, on a team with no other coach, or if a team is to go and one that cannot be opened could be of any team, the server cannot tell: `503`, nothing is deleted, the sign-in identity included, and the log names the memberships to put right. (One that is broken, and that nothing places, will never say more than it does now, so nobody waits for it.) The same goes for every account while most memberships cannot be opened. The account's own damaged memberships go with it wherever the team has another coach.
+- A damaged invite or membership that nothing matches to an account stays, and the preview says how many there are.
+- A team that carries on is changed in one way only: the account's ID is taken out of its records, each under the lock that a delete of that record holds (one deleted at that moment would otherwise be written back). Share links the account made stay live for that team (the preview counts those that still work, to games and to events, on teams it has left as well); invites it made do not, on whatever team: an invite lets somebody in on the word of a person who is no longer there.
 - Player records the account created that are on no roster are erased with it. What another team's documents say about such a player stays as it is, and the preview says so.
 - Erasures the account asked for stay on the list without naming it.
 - The access token already in the browser stays validly signed until it expires, so the account goes on a second list, `deleted-accounts.json` (`storage/deleted_accounts.py`: a salted digest and an end date, eight days, longer than any token can live). A verified token of a listed account is a `401`, on every route, so it can neither read anything nor write the user record back.
@@ -4204,7 +4347,11 @@ then on it is a 404, whatever state it was in: nothing is kept about it.
 Which links are a game's or an event's is read from the records themselves,
 since the look-up file is worked out from them; a record that cannot be read
 goes by where the look-up file has it (`share_storage.stored_shares`). A list
-of links leaves such a record out, and the log names it. The records go before
+of links leaves such a record out, and the log names it; a look-up file that
+cannot be used is made anew (§ Server-Side Index). The link itself opens
+nothing while its record is damaged: `503` if the file cannot be opened, so
+that a page which is open keeps what it shows and asks again, and `404` if the
+file is broken. The records go before
 their entries, so a delete that stops between the two leaves entries that lead
 nowhere and not a link that opens something; the end of the next team erase
 takes those out. Whatever in the server changes or deletes a stored record
@@ -4235,7 +4382,7 @@ How it is off, layer by layer:
 | Backend | `config.public_listing_enabled()` reads `BREAKSIDE_PUBLIC_LISTING` (default `false`; production leaves it unset). While off, `?listed=true` is coerced to `false` (not rejected — a cached PWA build still gets a working link), `GET /api/games/{id}/shares` reports `listed` as `false` for every row, and `GET /api/public/games` is 404. `test_shares.py::TestPublicListingDisabled` pins this; the listing tests run with the flag on |
 | PWA | `PUBLIC_LISTING_ENABLED = false` in `game/shareGame.js` hides the checkbox and the "Public" badge and drops `listed=` from the create call. Cosmetic only; the backend gate is the one that matters |
 | Landing | The section markup and the `<script src="publicGames.js">` tag are removed from `landing/index.html` (the file and its CSS remain). The script fails safe to hidden on a 404 anyway |
-| Erasure preview | The "shared publicly" warning now counts games with a currently-valid share link rather than `listed` shares |
+| Erasure preview | The "shared publicly" warning now counts games that a currently-valid share link opens, a link to the game or to an event that lists it, rather than `listed` shares |
 
 Shares minted while listing was on keep `listed: true` on disk; nothing
 reads it while the flag is off.

@@ -10,12 +10,12 @@ from fastapi.concurrency import run_in_threadpool
 
 from ._shared import (
     admit_roster_entries,
+    assert_memberships_readable,
     assert_team_edit_access,
     delete_team_if_empty,
     erase_scope,
     erase_team,
     create_membership,
-    delete_membership,
     former_player_ids,
     get_current_user,
     game_exists,
@@ -26,7 +26,6 @@ from ._shared import (
     get_team_memberships,
     get_team_players,
     get_user,
-    get_user_team_membership,
     get_user_memberships,
     get_user_team_role,
     get_user_teams,
@@ -39,6 +38,7 @@ from ._shared import (
     may_claim_team_id,
     player_exists,
     refuse_if_closed,
+    remove_member,
     roster_ids,
     strip_erased_from_team,
     require_team_access,
@@ -46,6 +46,7 @@ from ._shared import (
     require_team_erase_access,
     save_team,
     set_former_player_ids,
+    stored_memberships_of,
     team_closed_error,
     team_dependants,
     team_exists,
@@ -99,8 +100,8 @@ async def list_team_members(
     # Coaches administer the roster (they invite and remove people), so they
     # see addresses. Everyone always sees their own.
     may_see_all_emails = (
-        get_user_team_role(user["id"], team_id) == "coach"
-        or is_admin(user["id"])
+        is_admin(user["id"])
+        or get_user_team_role(user["id"], team_id) == "coach"
     )
 
     # Enrich with user info
@@ -111,7 +112,7 @@ async def list_team_members(
             "userId": membership["userId"],
             "membershipId": membership["id"],
             "role": membership["role"],
-            "joinedAt": membership["joinedAt"],
+            "joinedAt": membership.get("joinedAt"),
             "displayName": user_info.get("displayName") if user_info else None,
         }
         if may_see_all_emails or membership["userId"] == user["id"]:
@@ -139,21 +140,22 @@ async def remove_team_member(
     if not team_exists(team_id):
         raise HTTPException(status_code=404, detail=f"Team {team_id} not found")
 
-    # Check if target is a member
-    target_membership = get_user_team_membership(target_user_id, team_id)
-    if not target_membership:
+    # Check if target is a member. Somebody whose membership is damaged is on
+    # no list, and is taken off all the same: it could be put right one day.
+    held = stored_memberships_of(target_user_id, team_id)
+    if not held:
+        assert_memberships_readable(target_user_id, [team_id])
         raise HTTPException(status_code=404, detail="User is not a member of this team")
 
-    # Last coach protection
-    if target_membership["role"] == "coach":
-        coaches = get_team_coaches(team_id)
-        if len(coaches) == 1 and target_user_id in coaches:
+    # Last coach protection. A damaged membership (no role) may be a coach's.
+    if any(membership.role in ("coach", None) for membership in held):
+        if set(get_team_coaches(team_id)) <= {target_user_id}:
             raise HTTPException(
                 status_code=400,
                 detail="Cannot remove the last coach. Add another coach first, or delete the team."
             )
 
-    delete_membership(target_membership["id"])
+    remove_member(target_user_id, team_id)
 
     return {
         "status": "removed",
@@ -367,7 +369,11 @@ async def create_team(
                 _log_repairs(provided_id, repairs)
                 return _team_answer("updated", provided_id, admitted)
 
-            # Create new team: one more for this account to coach.
+            # Create new team: one more for this account to coach. Not before
+            # the server can tell that they can be made its coach: a team
+            # written without one would be nobody's.
+            assert_memberships_readable(
+                user["id"], [provided_id] if provided_id else [])
             quotas.may_create_team(user["id"], lambda: sum(
                 1 for membership in get_user_memberships(user["id"])
                 if membership.get("role") == "coach"))

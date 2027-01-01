@@ -43,7 +43,6 @@ import json
 import logging
 import secrets
 import threading
-from contextlib import nullcontext
 from typing import Any, Dict, List, Optional
 
 from starlette.concurrency import run_in_threadpool
@@ -52,17 +51,19 @@ try:  # Both import modes — see routers/_shared.py.
     import config
     from storage import (
         deleted_accounts, erasure, invite_storage, mail_storage,
-        player_storage, share_storage, tombstones,
+        membership_storage, player_storage, share_storage, tombstones,
     )
     from storage.file_utils import atomic_write_json
     from storage.game_storage import list_all_games
     from storage.index_storage import get_team_games, rebuild_index, roster_ids
-    from storage.invite_storage import delete_invite, list_all_invites
+    from storage.invite_storage import StoredInvite, delete_invites, stored_invites
+    from storage.json_index import RecordsUnreadable
     from storage.membership_storage import (
-        delete_membership,
-        get_team_memberships,
-        get_user_memberships,
+        StoredMembership,
+        assert_memberships_known,
+        delete_memberships,
         remove_user_from_membership_index,
+        stored_memberships,
     )
     from storage.share_storage import is_share_valid, list_all_shares
     from storage.team_storage import get_team, list_teams, team_exists
@@ -71,19 +72,23 @@ except ImportError:  # pragma: no cover - exercised by the package import mode
     from breakside_server import config
     from breakside_server.storage import (
         deleted_accounts, erasure, invite_storage, mail_storage,
-        player_storage, share_storage, tombstones,
+        membership_storage, player_storage, share_storage, tombstones,
     )
     from breakside_server.storage.file_utils import atomic_write_json
     from breakside_server.storage.game_storage import list_all_games
     from breakside_server.storage.index_storage import (
         get_team_games, rebuild_index, roster_ids,
     )
-    from breakside_server.storage.invite_storage import delete_invite, list_all_invites
+    from breakside_server.storage.invite_storage import (
+        StoredInvite, delete_invites, stored_invites,
+    )
+    from breakside_server.storage.json_index import RecordsUnreadable
     from breakside_server.storage.membership_storage import (
-        delete_membership,
-        get_team_memberships,
-        get_user_memberships,
+        StoredMembership,
+        assert_memberships_known,
+        delete_memberships,
         remove_user_from_membership_index,
+        stored_memberships,
     )
     from breakside_server.storage.share_storage import is_share_valid, list_all_shares
     from breakside_server.storage.team_storage import get_team, list_teams, team_exists
@@ -432,8 +437,8 @@ def _scrub_json_file(path, user_id: str, tombstone: str, dry_run: bool) -> int:
     the user). Raw read/modify/write rather than the storage modules' save()
     helpers deliberately: this must not bump ``updatedAt``, re-run defaults, or
     re-index somebody else's record just to redact one audit field.
-    Called under the lock of the records in question, where they have one:
-    a file deleted between the read and the write would be there again.
+    Called under the lock that a delete of the record holds: a file deleted
+    between the read and the write would be there again.
     """
     try:
         with open(path, "r") as handle:
@@ -448,7 +453,8 @@ def _scrub_json_file(path, user_id: str, tombstone: str, dry_run: bool) -> int:
         if data.get(field) == user_id:
             data[field] = tombstone
             changed += 1
-    for entry in data.get("usedBy") or []:
+    used_by = data.get("usedBy")
+    for entry in used_by if isinstance(used_by, list) else ():
         if isinstance(entry, dict) and entry.get("userId") == user_id:
             entry["userId"] = tombstone
             changed += 1
@@ -476,21 +482,22 @@ def _scrub_user_references(
     """
     doomed = set(skip_team_ids)
     changed = 0
+    # Each with the lock that a delete of one of its records holds.
     dirs = [
-        (getattr(player_storage, "PLAYERS_DIR", None), nullcontext),
-        (getattr(share_storage, "SHARES_DIR", None), share_storage.records_lock),
-        (getattr(invite_storage, "INVITES_DIR", None), nullcontext),
-        (_memberships_dir(), nullcontext),
+        (player_storage.PLAYERS_DIR, player_storage.player_lock),
+        (share_storage.SHARES_DIR, lambda _: share_storage.records_lock()),
+        (invite_storage.INVITES_DIR, lambda _: invite_storage.records_lock()),
+        (membership_storage.MEMBERSHIPS_DIR, lambda _: membership_storage.records_lock()),
     ]
-    for directory, lock in dirs:
-        if not directory or not directory.exists():
+    for directory, lock_of in dirs:
+        if not directory.exists():
             continue
         for path in directory.glob("*.json"):
             if path.name.startswith("_"):  # index files, not entities
                 continue
             if doomed and _entity_team_id(path) in doomed:
                 continue
-            with lock():
+            with lock_of(path.stem):
                 changed += _scrub_json_file(path, user_id, tombstone, dry_run)
     return changed
 
@@ -502,15 +509,8 @@ def _entity_team_id(path) -> Optional[str]:
             data = json.load(handle)
     except (OSError, ValueError, RecursionError):
         return None
-    return data.get("teamId") if isinstance(data, dict) else None
-
-
-def _memberships_dir():
-    try:
-        from storage import membership_storage
-    except ImportError:  # pragma: no cover
-        from breakside_server.storage import membership_storage
-    return getattr(membership_storage, "MEMBERSHIPS_DIR", None)
+    team_id = data.get("teamId") if isinstance(data, dict) else None
+    return team_id if isinstance(team_id, str) else None
 
 
 # =============================================================================
@@ -583,43 +583,73 @@ def plan_account_deletion(user_id: str) -> Dict[str, Any]:
     * **Not the sole coach (or only a viewer)** → nothing special. The
       membership goes, the team carries on.
 
+    A membership whose file is damaged (``storage/json_index.py``) does not
+    say as what, and perhaps not of which team, and an erase cannot be taken
+    back. So nobody is told that a team is theirs alone while such a file may
+    say otherwise. Somebody else's makes them a member like any other, but no
+    coach. If it is the account's own and there is no other coach, or if a
+    team is to go with the account and one that cannot be opened could be of
+    any team, the server cannot tell, and nothing is deleted until the file
+    has been put right. (One that is torn, and that nothing places, will never
+    say more than it does now. It keeps nobody.)
+
     Returns a superset of the spec's preview shape: ``willErase`` + ``warnings``
     plus the structured fields the confirm dialog needs.
 
     Reads every game's current file, so call it off the event loop.
+
+    Raises:
+        RecordsUnreadable: The server cannot tell, as above, or because most
+            memberships cannot be opened.
     """
-    memberships = get_user_memberships(user_id)
+    assert_memberships_known()
+    stored = stored_memberships()
+    mine = [m for m in stored if user_id in m.users]
+    of_any_team = [m for m in stored if m.unreadable and not m.teams]
+    # What the account is on each of its teams: more than one thing if it
+    # joined again because its membership was damaged (that one has no role).
+    roles: Dict[str, set] = {}
+    for membership in mine:
+        for team_id in sorted(membership.teams):
+            roles.setdefault(team_id, set()).add(membership.role)
 
     blocking_teams: List[Dict[str, Any]] = []
     cascade_team_ids: List[str] = []
+    unclear = [m for m in mine if not m.teams]
 
-    for membership in memberships:
-        team_id = membership["teamId"]
-        if membership.get("role") != "coach":
+    for team_id, held in roles.items():
+        others = _other_members(team_id, user_id, stored)
+        if any(m.role == "coach" for m in others):
             continue
-        team_members = get_team_memberships(team_id)
-        other_coaches = [
-            m for m in team_members
-            if m.get("role") == "coach" and m["userId"] != user_id
-        ]
-        if other_coaches:
+        if held.isdisjoint({"coach", None}):
             continue
-        others = [m for m in team_members if m["userId"] != user_id]
-        if others:
+        if not others and not team_exists(team_id) and not _has_content_left(team_id):
+            # The membership points at nothing: it is deleted with the rest,
+            # and there is no team to erase.
+            continue
+        if "coach" not in held:
+            unclear.extend(m for m in mine if team_id in m.teams)
+        elif others:
             blocking_teams.append({
                 "teamId": team_id,
                 "name": _team_name(team_id),
-                "otherMemberCount": len(others),
+                "otherMemberCount": len({m.users or m.id for m in others}),
+                "damagedMembershipCount": sum(1 for m in others if m.role is None),
             })
-        elif team_id in cascade_team_ids:
-            continue
-        elif team_exists(team_id) or _has_content_left(team_id):
-            # The second case is a team whose record was deleted while its
-            # games or lists stayed behind. This account is the only one that
-            # can still reach them, so they go with it like a team would.
+        else:
+            # Also a team whose record was deleted while its games or lists
+            # stayed behind. This account is the only one that can still
+            # reach them, so they go with it like a team would.
             cascade_team_ids.append(team_id)
-        # Otherwise the membership points at nothing: it is deleted with the
-        # rest, and there is no team to erase.
+            unclear.extend(of_any_team)
+
+    if unclear:
+        logger.warning(
+            "Account deletion: stopped, and nothing was deleted. It might "
+            "leave a team without a coach, or take one that others are still "
+            "on, and what would say so is damaged. Memberships to put right: %s",
+            ", ".join(sorted({m.id for m in unclear})))
+        raise RecordsUnreadable()
 
     counts = _empty_counts()
     teams_to_erase: List[Dict[str, Any]] = []
@@ -646,11 +676,7 @@ def plan_account_deletion(user_id: str) -> Dict[str, Any]:
     # Memberships on surviving teams, plus the invites this user minted there.
     # The cascade already counted the memberships and invites of the teams it
     # erases, so only the remainder is added here.
-    cascaded = set(cascade_team_ids)
-    surviving_team_ids = [
-        m["teamId"] for m in memberships if m["teamId"] not in cascaded
-    ]
-    counts["memberships"] += len(surviving_team_ids)
+    counts["memberships"] += sum(1 for m in mine if m.teams.isdisjoint(cascade_team_ids))
     counts["invites"] += len(_invites_made_by(user_id, going=cascade_team_ids))
 
     warnings: List[str] = []
@@ -706,6 +732,14 @@ def plan_account_deletion(user_id: str) -> Dict[str, Any]:
             "a team and will remain. Such a link opens nothing, but it may "
             "have belonged to a team that is erased with your account."
         )
+    records_left = len(_damaged_access_records(going=cascade_team_ids))
+    if records_left:
+        warnings.append(
+            f"{_plural(records_left, 'damaged invite or membership', 'damaged invites or memberships')} "
+            "cannot be matched to an account and will remain. "
+            f"{'It lets' if records_left == 1 else 'They let'} nobody in, but "
+            "may have to do with yours."
+        )
     if counts["games"]:
         warnings.append(
             f"{counts['games']} game{'s' if counts['games'] != 1 else ''} and "
@@ -728,18 +762,25 @@ def plan_account_deletion(user_id: str) -> Dict[str, Any]:
     return {
         "willErase": counts,
         "warnings": warnings,
-        "blockers": [
-            f"You are the only coach of \"{t['name']}\", which has "
-            f"{t['otherMemberCount']} other member"
-            f"{'s' if t['otherMemberCount'] != 1 else ''}."
-            for t in blocking_teams
-        ],
+        "blockers": [_blocker(team) for team in blocking_teams],
         "blockingTeams": blocking_teams,
         "teamsToErase": teams_to_erase,
         "canDelete": not blocking_teams,
         "requiresTeamCascadeConfirmation": bool(teams_to_erase),
         "user": _public_user(user_id),
     }
+
+
+def _blocker(team: Dict[str, Any]) -> str:
+    """Why the account cannot be deleted yet, for one team, as the user reads it."""
+    said = (f"You are the only coach of \"{team['name']}\", which has "
+            f"{_plural(team['otherMemberCount'], 'other member')}.")
+    damaged = team["damagedMembershipCount"]
+    if damaged:
+        said += (f" {_plural(damaged, 'membership')} of this team cannot be read, "
+                 "so the app does not show it. Whoever runs the server has to put "
+                 "that right.")
+    return said
 
 
 def _public_user(user_id: str) -> Optional[Dict[str, Any]]:
@@ -753,7 +794,7 @@ def _public_user(user_id: str) -> Optional[Dict[str, Any]]:
     }
 
 
-def _invites_made_by(user_id: str, going=()) -> List[Dict[str, Any]]:
+def _invites_made_by(user_id: str, going=()) -> List[StoredInvite]:
     """Every invite this account made, on whatever team, but for the teams
     in ``going``, whose invites go with them.
 
@@ -762,9 +803,19 @@ def _invites_made_by(user_id: str, going=()) -> List[Dict[str, Any]]:
     remaining coaches can issue a new one in two taps. That holds as much for
     a team the account has left since as for one it is still on.
     """
-    going = set(going)
-    return [invite for invite in list_all_invites()
-            if invite.get("createdBy") == user_id and invite.get("teamId") not in going]
+    return [invite for invite in stored_invites()
+            if invite.made_by == user_id and invite.teams.isdisjoint(going)]
+
+
+def _damaged_access_records(going=()) -> List[str]:
+    """The damaged invites and memberships that nothing matches to an account,
+    but for those of the teams in ``going``, by their IDs, which are random.
+    They stay: one that this account made, or that was its own, cannot be told
+    from anybody else's."""
+    return [invite.id for invite in stored_invites()
+            if invite.damaged and not invite.made_by and invite.teams.isdisjoint(going)
+            ] + [membership.id for membership in stored_memberships()
+                 if not membership.users and membership.teams.isdisjoint(going)]
 
 
 def _live_shares_made_by(user_id: str, going=()) -> int:
@@ -918,15 +969,20 @@ def _plan_and_hold(user_id: str, confirm_erase_teams: bool,
         tombstones.close_team_for_delete(team["teamId"])
         held_teams.append(team["teamId"])
     # Closed now. Whoever joined between the look above and here is a member.
+    stored = stored_memberships()
     joined = [team for team in plan["teamsToErase"]
-              if _other_members(team["teamId"], user_id)]
+              if _other_members(team["teamId"], user_id, stored)]
     if joined:
         raise TeamsChanged(joined)
     return plan
 
 
-def _other_members(team_id: str, user_id: str) -> List[Dict[str, Any]]:
-    return [m for m in get_team_memberships(team_id) if m["userId"] != user_id]
+def _other_members(team_id: str, user_id: str,
+                   stored: List[StoredMembership]) -> List[StoredMembership]:
+    """The memberships of a team that are not this account's, as far as anybody
+    can tell: a damaged one is somebody else's unless the look-up file has it
+    under the account."""
+    return [m for m in stored if team_id in m.teams and m.users != {user_id}]
 
 
 def report_unfinished() -> int:
@@ -976,7 +1032,9 @@ def _delete_local_data(user_id: str, plan: Dict[str, Any]) -> Dict[str, Any]:
     # on one of them. One run by hand looks again: a team somebody has joined
     # since is theirs as well now, and nothing can be refused any more.
     planned = [t["teamId"] for t in plan["teamsToErase"]]
-    teams_kept = [team_id for team_id in planned if _other_members(team_id, user_id)]
+    stored = stored_memberships()
+    teams_kept = [team_id for team_id in planned
+                  if _other_members(team_id, user_id, stored)]
     if teams_kept:
         logger.warning(
             "Account deletion: %d team(s) that were to go with the account "
@@ -990,19 +1048,22 @@ def _delete_local_data(user_id: str, plan: Dict[str, Any]) -> Dict[str, Any]:
 
     # Step 3 — the invites this account made on teams that carry on. Those
     # of the teams erased above went with them.
-    for invite in _invites_made_by(user_id):
-        if delete_invite(invite["id"]):
-            erased["invites"] += 1
+    erased["invites"] += delete_invites(
+        invite.id for invite in _invites_made_by(user_id))
 
     # Step 4 — remaining memberships. Re-read rather than reusing the plan's
     # list: the cascade above already removed its own.
-    for membership in get_user_memberships(user_id):
-        if delete_membership(membership["id"]):
-            erased["memberships"] += 1
+    erased["memberships"] += delete_memberships(
+        membership.id for membership in stored_memberships()
+        if user_id in membership.users)
     # ...and what the index of memberships still files under the account
     # with no membership behind it. Nothing above comes across such an entry,
     # and the account's ID is its key there.
     remove_user_from_membership_index(user_id)
+    left = _damaged_access_records()
+    if left:
+        logger.warning("Account deletion: damaged invites and memberships that could not "
+                       "be matched to an account are left: %s", ", ".join(left))
 
     # Step 5 — player records only this account could reach. Each is erased
     # unless a roster lists the player by now; what another team's documents

@@ -233,6 +233,34 @@ class TestEntryBeforeTheRecord:
             "name": "Team A", "playerIds": [env["alice"], env["bob"], self.NEW_ID]})
         assert self.NEW_ID in _roster(env["team_a"])
 
+    @pytest.mark.parametrize("role", ["viewer", "statkeeper"])
+    def test_it_ends_on_a_team_where_the_creator_is_no_coach(self, client, env, role):
+        from storage import membership_storage
+        own = _own_team(client, NEWCOMER, playerIds=[self.NEW_ID])
+        membership_storage.create_membership(own, COACH_A["id"], role)
+
+        act_as(COACH_A)
+        assert client.post("/api/players",
+                           json={"id": self.NEW_ID, "name": "Dana"}).status_code == 200
+
+        assert _roster(own) == []
+        assert _linked_teams(self.NEW_ID) == []
+
+    def test_what_a_team_remembers_of_it_ends_too_unless_the_creator_coaches_it(self, client, env):
+        """...of a player of that ID, who was on the roster once and whose
+        record is gone."""
+        from storage import team_storage
+        own = _own_team(client, NEWCOMER)
+        for team in (own, env["team_a"]):
+            team_storage.set_former_player_ids(team, [self.NEW_ID])
+
+        act_as(COACH_A)
+        assert client.post("/api/players",
+                           json={"id": self.NEW_ID, "name": "Dana"}).status_code == 200
+
+        assert team_storage.former_player_ids(own) == []
+        assert team_storage.former_player_ids(env["team_a"]) == [self.NEW_ID]
+
     def test_a_link_left_in_the_index_does_not_survive_the_creation(self, client, env):
         """The index is a cache; a stale row must not outlive the check."""
         from storage import index_storage
@@ -314,6 +342,20 @@ class TestOrdinaryRosterWrites:
             "playerIds": [env["alice"], env["bob"], "Dana-d4d4"]})
         assert response.status_code == 200
         assert _roster(env["team_a"]) == [env["alice"], env["bob"], "Dana-d4d4"]
+
+    @pytest.mark.parametrize("role", ["viewer", "statkeeper"])
+    def test_only_its_coach_creates_a_player_for_a_team(self, client, env, role):
+        """Somebody who is on it as something else does not, whatever team
+        they coach themselves."""
+        from storage import membership_storage, player_storage
+        _own_team(client, NEWCOMER)
+        membership_storage.create_membership(env["team_a"], NEWCOMER["id"], role)
+
+        created = client.post("/api/players", json={
+            "id": "Dana-d4d4", "name": "Dana", "teamId": env["team_a"]})
+
+        assert created.status_code == 403
+        assert not player_storage.player_exists("Dana-d4d4")
 
     def test_a_player_created_without_a_team_can_be_rostered_by_its_creator(
             self, client, env):

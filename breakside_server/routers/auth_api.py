@@ -9,6 +9,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
 
 from ._shared import (
+    assert_memberships_readable,
     create_or_update_user,
     forget_signed_in_user,
     get_current_user,
@@ -273,7 +274,11 @@ async def get_user_teams_endpoint(user: dict = Depends(get_current_user)):
     """
     Get all teams the current user has access to.
 
-    Returns teams with the user's role for each.
+    Returns teams with the user's role for each. A membership whose file is
+    damaged is left out. If that leaves nothing, and there may be one that
+    cannot be opened for now, this answers 503 and not with an empty list: the
+    app then shows the teams it has saved, where it would otherwise say "No
+    teams yet" and offer to create one.
     """
     memberships = get_user_memberships(user["id"])
 
@@ -284,12 +289,14 @@ async def get_user_teams_endpoint(user: dict = Depends(get_current_user)):
             teams_with_roles.append({
                 "team": team,
                 "role": membership["role"],
-                "joinedAt": membership["joinedAt"],
+                "joinedAt": membership.get("joinedAt"),
             })
         except (FileNotFoundError, KeyError):
             # Team may have been deleted
             continue
 
+    if not teams_with_roles:
+        assert_memberships_readable(user["id"])
     return {
         "teams": teams_with_roles,
         "count": len(teams_with_roles)
