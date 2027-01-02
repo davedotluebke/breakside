@@ -47,7 +47,7 @@ import {
 import { renderFunStats, clearFunStats } from '../ui/funStatsView.js';
 import {
     createPlayerOffline, syncPlayerToCloud, syncTeamToCloud, syncEventToCloud,
-    notePlayerTakenOff, checkForUpdates, syncUserTeams, listServerGames,
+    checkForUpdates, syncUserTeams, lookAtStoredTeam, listServerGames,
     listTeamEvents, loadGameFromCloud,
 } from '../store/sync.js';
 import { buildTeamWorkbook, buildEventWorkbook, buildGameWorkbook } from '../utils/exportWorkbook.js';
@@ -1064,17 +1064,11 @@ function addNewLine() {
  * Store the team after a change to its lines, and show its roster. The lines
  * are part of the stored team: a change that is made only here is undone by
  * the next refresh that takes the stored team over.
- *
- * During a game it stays on this device all the same. The teams are refreshed
- * then only on the teams screen and at the start of the app, so what this
- * device has of the team can be as old as the game, and an upload carries all
- * of it: it would undo what another coach has changed since.
+ * @param {object[]} [deleted] - the lines that were deleted, if any were
  */
-function storeLines() {
+function storeLines(deleted = []) {
     saveAllTeamsData();
-    const game = currentGame();
-    const duringGame = game && !game.gameEndTimestamp;
-    if (currentTeam.id && !duringGame) syncTeamToCloud(currentTeam);
+    if (currentTeam.id) syncTeamToCloud(currentTeam, { removed: { lines: deleted } });
     updateTeamRosterDisplay();
 }
 
@@ -1159,10 +1153,7 @@ function showDeleteLineDialog() {
             const chosen = listed[parseInt(selectedRadio.value)];
             const index = currentTeam.lines.findIndex(line =>
                 line.name === chosen.name && line.players.join() === chosen.players.join());
-            if (index !== -1) {
-                currentTeam.lines.splice(index, 1);
-                storeLines();
-            }
+            if (index !== -1) storeLines(currentTeam.lines.splice(index, 1));
         }
         document.body.removeChild(overlay);
     });
@@ -1662,8 +1653,7 @@ function deletePlayer() {
     // Phase 4: Sync team update to cloud (player removed from team)
     // Note: We don't delete the player entity itself - they may be on other teams
     if (typeof syncTeamToCloud === 'function' && currentTeam.id) {
-        notePlayerTakenOff(currentTeam.id, playerId);
-        syncTeamToCloud(currentTeam);
+        syncTeamToCloud(currentTeam, { removed: { playerIds: [playerId] } });
     }
 
     // Save changes
@@ -1998,19 +1988,15 @@ async function pollRosterOnce() {
         return;
     }
     
-    // Don't poll during active game
-    if (typeof currentGame === 'function') {
-        try {
-            const game = currentGame();
-            if (game && !game.gameEndTimestamp) {
-                return;
-            }
-        } catch (e) {
-            // No current game
-        }
-    }
-    
     try {
+        // The teams are not refreshed during a game. Whom another coach has
+        // added to this one appears all the same.
+        const game = currentTeam ? currentGame() : null;
+        if (game && !game.gameEndTimestamp) {
+            await lookAtStoredTeam(currentTeam.id, game.id);
+            return;
+        }
+
         // Check for updates
         if (typeof checkForUpdates === 'function') {
             const hasUpdates = await checkForUpdates();

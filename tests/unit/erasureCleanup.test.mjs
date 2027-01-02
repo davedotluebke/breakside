@@ -143,6 +143,21 @@ test('scrubs the player out of queued team and event payloads without dropping t
     assert.equal(JSON.stringify(result.queue).includes('Alice'), false);
 });
 
+test('scrubs the player out of the note of what was removed from a team', () => {
+    // Taken off the team here before they were erased, and the upload that
+    // says so still waits. The player's id has their name in it.
+    const queue = [{
+        type: 'team', id: 'Riverside-aa11', data: team({ playerIds: [BOB], teamRoster: [], lines: [] }),
+        changes: { fields: [], removed: { playerIds: [ALICE], lines: [{ name: 'O', players: ['Alice', 'Bob'] }] } },
+    }];
+    const out = purgePlayerFromQueue(queue, ALICE, 'Alice');
+
+    assert.equal(out.scrubbed, 1);
+    assert.doesNotMatch(JSON.stringify(out.queue), /Alice/);
+    // The server took the player out of that line as well, so it is found.
+    assert.deepEqual(out.queue[0].changes.removed.lines, [{ name: 'O', players: ['Bob'] }]);
+});
+
 test('never drops a queued game — unsynced work outranks a local tidy-up', () => {
     const queue = [
         { type: 'game', action: 'update', id: 'g-1', data: { teamId: 'Riverside-aa11' } },

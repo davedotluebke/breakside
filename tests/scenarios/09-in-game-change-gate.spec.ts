@@ -66,6 +66,15 @@ function countFullGameFetches(page: Page, gameId: string) {
   return state;
 }
 
+/** Every request for a stored team, or for its players. */
+function countTeamFetches(page: Page) {
+  const state = { count: 0 };
+  page.on('request', (req) => {
+    if (req.method() === 'GET' && req.url().startsWith(`${BACKEND_URL}/api/teams`)) state.count++;
+  });
+  return state;
+}
+
 /** Count controller pings, to prove the loop is alive rather than dead. */
 function countPings(page: Page, gameId: string) {
   const state = { count: 0 };
@@ -128,6 +137,7 @@ test.describe('in-game change gating', () => {
     await page.waitForTimeout(5_000);
 
     const fetches = countFullGameFetches(page, gameId);
+    const teamFetches = countTeamFetches(page);
     const pings = countPings(page, gameId);
 
     // Long enough to clear several refresh ticks AND to contain several pings:
@@ -145,6 +155,8 @@ test.describe('in-game change gating', () => {
       fetches.count,
       `idle game should not pull the full payload; got ${fetches.count}: ${fetches.urls.join(', ')}`,
     ).toBe(0);
+    // Nor the team, which it follows by a stamp on the ping as well.
+    expect(teamFetches.count, 'an idle game should not ask for the team').toBe(0);
 
     // ...and the reason must be "nothing changed", not "everything stopped".
     expect(pings.count, 'the controller ping must still be running').toBeGreaterThan(0);

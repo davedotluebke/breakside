@@ -4,9 +4,12 @@
  * picked for a point in a game.
  */
 import { test, expect, Page } from '@playwright/test';
-import { BACKEND_URL } from '../helpers/constants';
-import { goToApp, setupTeamWithPlayers, startGame, selectAllPlayers, DEFAULT_PLAYERS } from '../helpers/app';
-import { coachHeaders } from '../helpers/controllerApi';
+import {
+  goToApp, setupTeamWithPlayers, backToStartGame, startGame, selectAllPlayers, DEFAULT_PLAYERS,
+} from '../helpers/app';
+import {
+  teamWithAlice, everythingStored, storeElsewhere, storedTeam, storedNames, storedLines,
+} from '../helpers/storedTeam';
 
 /** Make a line of these players on the roster screen of a game. */
 async function createLineInGame(page: Page, name: string, players: string[]) {
@@ -39,30 +42,20 @@ test('a line can be made during a game that has players picked for the point', a
   await expectLine(page, 'Handlers', [first, second]);
 });
 
-// During a game the app does not refresh the teams. What this device has of
-// the team can be as old as the game, and an upload stores all of it.
-test('a line made during a game does not take off a player whom another coach has added', async ({ page }) => {
-  const headers = coachHeaders('test-user');
-  const [first] = DEFAULT_PLAYERS.map(p => p.name);
-  await goToApp(page);
-  const uploaded = page.waitForRequest(r => r.url().endsWith('/api/teams') && r.method() === 'POST');
-  await setupTeamWithPlayers(page, 'Lines Test Team');
-  const teamId = (await uploaded).postDataJSON().id as string;
+// During a game the app does not refresh the teams: what the other coach has
+// changed is not on this device yet (48-team-upload.spec.ts).
+test('a line made during a game is stored at once, next to what another coach has changed', async ({ page }) => {
+  const teamId = await teamWithAlice(page);
+  await backToStartGame(page);
   await startGame(page, 'offense');
-  const stored = async () => (await page.request.get(`${BACKEND_URL}/api/teams/${teamId}`, { headers })).json();
-  await expect.poll(async () => (await stored()).playerIds.length).toBe(DEFAULT_PLAYERS.length);
+  await storeElsewhere(page, teamId, [{ id: 'Nora-e1d1', name: 'Nora', gender: 'FMP', number: 8 }], {
+    lines: [{ name: 'Zone', players: ['Alice', 'Nora'] }],
+    teamSymbol: 'RTT',
+  });
 
-  const team = await stored();
-  const playerIds = [...team.playerIds, 'Nora-e1d1'];
-  await page.request.post(`${BACKEND_URL}/api/players`,
-    { headers, data: { id: 'Nora-e1d1', name: 'Nora', gender: 'FMP', number: 8, teamId } });
-  await page.request.post(`${BACKEND_URL}/api/teams`,
-    { headers, data: { ...team, playerIds, updatedAt: new Date().toISOString() } });
-
-  await createLineInGame(page, 'Handlers', [first]);
-  await expectLine(page, 'Handlers', [first]);
-  await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('breakside_sync_queue') || '[]').length))
-    .toBe(0);
-  expect((await stored()).playerIds).toEqual(playerIds);
+  await createLineInGame(page, 'Handlers', ['Alice']);
+  await everythingStored(page);
+  expect(await storedLines(page, teamId)).toEqual(['Zone: Alice, Nora', 'Handlers: Alice']);
+  expect(await storedNames(page, teamId)).toEqual(['Alice', 'Nora']);
+  expect((await storedTeam(page, teamId)).teamSymbol).toBe('RTT');
 });

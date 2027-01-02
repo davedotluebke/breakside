@@ -975,7 +975,9 @@ mostly earns that; the app *shell* does not. Four problems, roughly by severity:
       coach's app has the refresh that leaves a waiting change alone: an older
       one can still store a team that is a player short. Today the next change
       from another device puts that player back; a refresh that takes players
-      off would drop them there as well.
+      off would drop them there as well. (A line that another coach deleted
+      comes back in the same way, but only from a device that has not refreshed
+      the team since.)
 
 - [ ] **Times from the server carry no time zone.** The server writes them with
       `datetime.now().isoformat()` (`storage/entity_store.py`), and the app
@@ -983,36 +985,31 @@ mostly earns that; the app *shell* does not. Four problems, roughly by severity:
       the server they look older than they are: what another coach changed on a
       player, or in a team's settings, is not taken over by a device that
       changed the same one within the hours of the difference, and its next
-      change then writes over it. (West of the server they look newer, which a
-      refresh allows for.) The repair has two halves: times with a zone from
-      the server, and the old ones read as being in the server's zone.
+      change to that player then writes over it. (West of the server they look
+      newer, which a refresh allows for.) The repair has two halves: times with
+      a zone from the server, and the old ones read as being in the server's
+      zone.
 
-- [ ] **A player added during a game can take another coach's off the team.**
-      During a game the teams are refreshed only on the teams screen and at the
-      start of the app (`autoSyncOnce()` and `pollRosterOnce()` rest), and an
-      upload stores the whole team. When two coaches each add somebody while a
-      game is on, the stored team has only the one who was added last, until
-      the next change from the other device brings theirs back. A change made without a connection, or right after a
-      game, can do the same. The upload could ask for the stored team first and
-      keep whoever is on it and was not taken off here (`takenOffHere`,
-      `store/sync.js`). A line made during a game stays on the device for this
-      reason (`storeLines()`, `teams/rosterManagement.js`), so a later refresh
-      can still remove it. That goes for every game this device has not seen
-      end: when another coach ended it, until it is opened here again. With
-      such an upload a line could be stored at once like any other.
+- [ ] **Two uploads of a team at the same moment.** An upload is made from the
+      stored team as it was one round trip earlier (`withStoredTeam()`,
+      `store/sync.js`). What another coach stores in between is replaced, and
+      is back only with the next change to the team on their device. Two phones
+      that come out of the same dead spot can do that. The server could refuse
+      an upload that was made from an older team: the app would send the
+      `updatedAt` it started from, and on a refusal ask again. That needs a
+      backend deploy.
 
 - [ ] **Adding a player clears the ticks for a new line.** So does sorting the
       roster, another scope or stats level, and an edit of a player: each draws
       the roster again (`updateTeamRosterDisplay()`), and only a redraw that the
       coach did not ask for keeps the ticks (`keepTicks`).
 
-- [ ] **A team icon counts before Save is pressed.** Team Settings puts it on
+- [ ] **A team icon shows before Save is pressed.** Team Settings puts it on
       the team as soon as it is loaded or removed (`fetchAndCacheIcon()`,
-      `clearTeamIcon()`, `teams/teamSettings.js`). Without Save it shows on this
-      device until a refresh puts the stored one back, and any other change to
-      the team stores it for everybody. The settings could keep it to themselves
-      until Save; "Icon loaded and cached!" would then have to say that Save is
-      still to come.
+      `clearTeamIcon()`, `teams/teamSettings.js`). Without Save it is not
+      stored, but shows on this device until a refresh puts the stored one
+      back. The settings could keep it to themselves until Save; "Icon loaded
+      and cached!" would then have to say that Save is still to come.
 
   **Worth knowing about the upgrade path generally:** upgrading does *not* itself
   delete data. `forceAppUpdate()` clears Cache Storage only, and the SW's

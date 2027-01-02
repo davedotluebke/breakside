@@ -94,6 +94,7 @@ import './store/models.js';
 import './store/pendingLineLogic.js';
 import './store/authFetchLogic.js';
 import './store/syncQueuePolicy.js';
+import './store/teamMerge.js';
 import './store/pointTimerNormalizer.js';
 import './store/gameInfo.js';
 import './store/localTeamView.js';

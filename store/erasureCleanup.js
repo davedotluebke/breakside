@@ -174,8 +174,12 @@ export function purgePlayerFromQueue(queue, playerId, playerNames) {
             if (item && item.type === 'game') queuedGames += 1;
             continue;
         }
-        if (item.type === 'team' && stripPlayerFromTeamRecord(item.data, playerId, playerNames)) {
-            scrubbed += 1;
+        if (item.type === 'team') {
+            // The team, and the note of who and what was removed from it
+            // (store/teamMerge.js).
+            const found = [item.data, item.changes?.removed]
+                .map(record => stripPlayerFromTeamRecord(record, playerId, playerNames));
+            if (found.includes(true)) scrubbed += 1;
         } else if (item.type === 'event' && stripPlayerFromEventRecord(item.data, playerId)) {
             scrubbed += 1;
         } else if (item.type === 'game') {

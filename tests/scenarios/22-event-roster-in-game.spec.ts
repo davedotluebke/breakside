@@ -20,7 +20,7 @@
 import { test, expect, Page } from '@playwright/test';
 import { TEST_PARAMS, BACKEND_URL } from '../helpers/constants';
 import {
-  createTeam, openEditRoster, addPlayer, backToStartGame, startGame,
+  createTeam, openEditRoster, addPlayer, backToStartGame, startGame, lineTabNames,
 } from '../helpers/app';
 import { coachHeaders, waitForGameOnServer } from '../helpers/controllerApi';
 
@@ -79,19 +79,6 @@ async function eventCard(page: Page) {
   }
   await expect(ev.locator('.group-body')).toBeVisible();
   return ev;
-}
-
-/** The names on the Line tab: the players this game can field. */
-async function lineTabNames(page: Page): Promise<string[]> {
-  const table = page.locator('#panelActivePlayersTable');
-  if (!(await table.isVisible())) {
-    await page.click('#headerSegControl button[data-tab="line"]');
-  }
-  await expect(table).toBeVisible({ timeout: 8_000 });
-  const boxes = table.locator('tbody input.active-checkbox');
-  await expect(boxes.first()).toBeAttached({ timeout: 8_000 });
-  const names = await boxes.evaluateAll(els => els.map(e => (e as HTMLElement).dataset.playerName || ''));
-  return names.sort();
 }
 
 /** Open Event Roster + Stats from the in-game menu. */

@@ -858,7 +858,7 @@ function saveTeamSets() {
     currentTeam.updatedAt = new Date().toISOString();
     if (typeof saveAllTeamsData === 'function') saveAllTeamsData();
     if (typeof syncTeamToCloud === 'function' && currentTeam.id) {
-        syncTeamToCloud(currentTeam);
+        syncTeamToCloud(currentTeam, { fields: ['setsEnabled', 'sets'] });
     }
 
     if (saveBtn) {
@@ -891,7 +891,7 @@ function saveViewerStatsSetting() {
     currentTeam.updatedAt = new Date().toISOString();
     if (typeof saveAllTeamsData === 'function') saveAllTeamsData();
     if (typeof syncTeamToCloud === 'function' && currentTeam.id) {
-        syncTeamToCloud(currentTeam);
+        syncTeamToCloud(currentTeam, { fields: ['viewerStatsLevel'] });
     }
 }
 
@@ -935,7 +935,7 @@ function saveSquadNames() {
     currentTeam.updatedAt = new Date().toISOString();
     if (typeof saveAllTeamsData === 'function') saveAllTeamsData();
     if (typeof syncTeamToCloud === 'function' && currentTeam.id) {
-        syncTeamToCloud(currentTeam);
+        syncTeamToCloud(currentTeam, { fields: ['squadNames'] });
     }
     log(`🥏 Squad names saved: ${teamSquadNames(currentTeam).X} vs ${teamSquadNames(currentTeam).Y}`);
 
@@ -1200,7 +1200,7 @@ function saveTeamIdentity() {
             iconUrl: typeof currentTeam.iconUrl === 'string' && currentTeam.iconUrl
                 ? `${currentTeam.iconUrl.substring(0, 50)}...` : null
         });
-        syncTeamToCloud(currentTeam);
+        syncTeamToCloud(currentTeam, { fields: ['teamSymbol', 'iconUrl'] });
     } else {
         console.warn('⚠️ Cannot sync team: syncTeamToCloud=', typeof syncTeamToCloud, 'teamId=', currentTeam?.id);
     }

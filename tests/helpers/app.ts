@@ -94,6 +94,19 @@ export async function startGame(page: Page, side: 'offense' | 'defense', opponen
 
 // ─── Player Selection & Points ──────────────────────────────────────────────
 
+/** The names on the Line tab, sorted: the players this game can field. */
+export async function lineTabNames(page: Page): Promise<string[]> {
+  const table = page.locator('#panelActivePlayersTable');
+  if (!(await table.isVisible())) {
+    await page.click('#headerSegControl button[data-tab="line"]');
+  }
+  await expect(table).toBeVisible({ timeout: 8_000 });
+  const boxes = table.locator('tbody input.active-checkbox');
+  await expect(boxes.first()).toBeAttached({ timeout: 8_000 });
+  const names = await boxes.evaluateAll(els => els.map(e => (e as HTMLElement).dataset.playerName || ''));
+  return names.sort();
+}
+
 /**
  * Check all player checkboxes in the panel table.
  *

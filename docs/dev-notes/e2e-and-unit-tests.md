@@ -1,6 +1,6 @@
 # Running the test suites
 
-Status: current as of 2026-09-05; the two sections on sign-in specs and on specs that serve the site their own way were added 2026-12-27, and the backend section was brought up to date 2026-12-29.
+Status: current as of 2026-09-05; the two sections on sign-in specs and on specs that serve the site their own way were added 2026-12-27, the backend section was brought up to date 2026-12-29, and the section on two tests with one game was added 2026-12-30.
 
 ## Backend
 
@@ -77,6 +77,10 @@ Added 2026-12-27. `35-content-security-policy` does not use the suite's static s
 ### A page the browser keeps for the Back button
 
 Playwright's Chromium runs with the back/forward cache off, so `page.goBack()` always loads the page afresh, and a test cannot get a page back with what it had in memory. `44-device-changes-hands` stands in for it in three steps: it closes the way out, so that the page stays where it is when it tries to leave (`page.route(/\/landing\//, route => route.abort('aborted'))`, which the browser takes for a cancelled navigation; answering with a 204 hangs Playwright); it changes on the device what should have changed meanwhile, from inside that page, which hears no `storage` event for its own changes; and it dispatches `new PageTransitionEvent('pageshow', { persisted: true })`.
+
+### Two tests that end up with one game
+
+A game's ID is made of the date, the two names and the time in milliseconds (`generateGameId`, `store/sync.js`). Spec files run side by side, and with `--fully-parallel` the tests of one file do as well. Those go through the same steps at the same pace, so two of them can create a game in the same millisecond. If the names are the same too, both games have one ID, and the later upload replaces the other test's game. Nothing is refused, because access is not checked on the test server. What it looks like: the page that made the game still has it, and the team's list on a second page says "0 games". Give each run a team name of its own (`teamWithAlice` in `tests/helpers/storedTeam.ts`, `uniqueTeamName` in `18-intrasquad-scrimmage.spec.ts`). Seen 2026-12-30 in about one run of 20, with five workers.
 
 ### Boots that never reach the first screen (connection resets)
 
