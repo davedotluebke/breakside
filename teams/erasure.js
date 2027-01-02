@@ -35,9 +35,9 @@
 import { authFetch, API_BASE_URL, purgeErasedPlayerFromSync, purgeErasedTeamFromSync }
     from '../store/sync.js';
 import {
-    teams, currentTeam, setCurrentTeam, saveAllTeamsData,
+    teams, currentTeam, currentEvent, setCurrentTeam, saveAllTeamsData,
 } from '../store/storage.js';
-import { stripPlayerFromTeamRecord } from '../store/erasureCleanup.js';
+import { stripPlayerFromTeamRecord, stripPlayerFromEventRecord } from '../store/erasureCleanup.js';
 import { survivorNote } from './erasureNotes.js';
 import { isPointInProgress } from '../utils/helpers.js';
 import { escapeHtml, safeNumber } from '../utils/escapeHtml.js';
@@ -481,6 +481,14 @@ function renderReceipt(receipt, cleanup) {
  * loads a game from the cloud replaces the local one, so a cached game
  * self-heals on its next refresh. The receipt says so rather than implying the
  * device is instantly clean.
+ *
+ * The event that is on (`currentEvent`: a game of it is being set up or
+ * played) is cleaned, though. Its roster lists the player by ID, and the app
+ * sends the whole event when the next thing about it changes, such as a
+ * player added during the game. The copy is replaced from the server when the
+ * coach is back in the game; until then, and without a connection, this is
+ * what keeps the erased ID out of the next upload that waits here. Nothing is
+ * sent for it: the server took the player off its copy in the erase.
  */
 function cleanUpAfterPlayerErase(playerId, displayNames) {
     let rosters = 0;
@@ -489,8 +497,10 @@ function cleanUpAfterPlayerErase(playerId, displayNames) {
     }
     if (rosters) saveAllTeamsData();
 
+    const eventOn = stripPlayerFromEventRecord(currentEvent, playerId, displayNames);
+
     const sync = purgeErasedPlayerFromSync(playerId, displayNames);
-    return { rosters, ...sync };
+    return { rosters, eventOn, ...sync };
 }
 
 /**

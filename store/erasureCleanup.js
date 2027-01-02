@@ -14,7 +14,9 @@
  * forever, and the payload it keeps retrying *contains the erased name*, which
  * is the thing the coach asked to be rid of.
  *
- * So the queue is cleaned, not just the display copy.
+ * So the queue is cleaned, not just the display copy. So is the list of
+ * uploads that were set aside after repeated errors: those are never sent, so
+ * the server never gets to clean them.
  *
  * Deliberately NOT cleaned: queued `{type:'game'}` payloads. A player is
  * referenced deep inside a game's points, possessions and events, and a queued
@@ -29,7 +31,8 @@
  * fetch, no DOM. store/sync.js applies the queue and entity-cache transforms to
  * its own in-memory state (which is authoritative — writing localStorage behind
  * its back would just be overwritten by the next saveSyncQueue()), and
- * teams/erasure.js applies the team-record transform to the live `teams` array.
+ * teams/erasure.js applies the team-record transform to the live `teams` array
+ * and the event-record transform to the event that is on.
  *
  * Unit-tested in tests/unit/erasureCleanup.test.mjs.
  */
@@ -116,30 +119,82 @@ export function stripPlayerFromTeamRecord(team, playerId, playerNames) {
 }
 
 /**
- * Remove one player from a tournament-event payload, in place.
- * Events carry a roster as an ID list plus optional per-event overrides.
+ * Remove one player from a tournament event, in place.
  *
+ * Handles a live `TournamentEvent` and the payload that waits in the sync
+ * queue (store/storage.js serializeTournamentEvent): both keep their people
+ * under `roster`, in three places, and the server takes an erased player out
+ * of the same three (`scrub_tournament_event`):
+ *
+ *   `playerIds`      the team's players who are at the event. IDs and nothing
+ *                    else, so only the ID is compared: a name could only ever
+ *                    match somebody else, whose ID is spelled like it.
+ *   `overrides`      what is set for one player at this event (position,
+ *                    line), filed under the player's ID.
+ *   `pickupPlayers`  the records of players who are on no team. A record's ID
+ *                    decides; a record without one goes by its name.
+ *
+ * @param {object} event - TournamentEvent or serialized event payload. Mutated.
+ * @param {string} playerId
+ * @param {string|string[]} [playerNames] - Display names (name and nickname),
+ *   for a pickup record that has no ID.
  * @returns {boolean} whether anything was removed.
  */
-export function stripPlayerFromEventRecord(event, playerId) {
+export function stripPlayerFromEventRecord(event, playerId, playerNames) {
     if (!event || typeof event !== 'object' || !playerId) return false;
+    const roster = event.roster;
+    if (!roster || typeof roster !== 'object') return false;
+    const names = displayNameSet(playerNames);
     let changed = false;
 
-    if (Array.isArray(event.playerIds)) {
-        const kept = event.playerIds.filter(id => id !== playerId);
-        if (kept.length !== event.playerIds.length) {
-            event.playerIds = kept;
+    if (Array.isArray(roster.playerIds)) {
+        const kept = roster.playerIds.filter(id => id !== playerId);
+        if (kept.length !== roster.playerIds.length) {
+            roster.playerIds = kept;
             changed = true;
         }
     }
 
-    if (event.playerOverrides && typeof event.playerOverrides === 'object'
-        && Object.prototype.hasOwnProperty.call(event.playerOverrides, playerId)) {
-        delete event.playerOverrides[playerId];
+    if (Array.isArray(roster.pickupPlayers)) {
+        const isThem = p => !!p && typeof p === 'object'
+            && (p.id ? p.id === playerId : names.has(p.name));
+        const kept = roster.pickupPlayers.filter(p => !isThem(p));
+        if (kept.length !== roster.pickupPlayers.length) {
+            roster.pickupPlayers = kept;
+            changed = true;
+        }
+    }
+
+    const overrides = roster.overrides;
+    if (overrides && typeof overrides === 'object' && !Array.isArray(overrides)
+        && Object.prototype.hasOwnProperty.call(overrides, playerId)) {
+        delete overrides[playerId];
         changed = true;
     }
 
     return changed;
+}
+
+/**
+ * Remove one player from what an upload carries of a team or an event, in
+ * place: an item of the sync queue, or one that was set aside.
+ *
+ * @param {object} item - { type, id, data, changes? }
+ * @returns {boolean} whether anything was removed.
+ */
+function stripPlayerFromUpload(item, playerId, playerNames) {
+    if (!item || !item.data) return false;
+    if (item.type === 'team') {
+        // The team, and the note of who and what was removed from it
+        // (store/teamMerge.js).
+        const found = [item.data, item.changes?.removed]
+            .map(record => stripPlayerFromTeamRecord(record, playerId, playerNames));
+        return found.includes(true);
+    }
+    if (item.type === 'event') {
+        return stripPlayerFromEventRecord(item.data, playerId, playerNames);
+    }
+    return false;
 }
 
 /**
@@ -174,13 +229,7 @@ export function purgePlayerFromQueue(queue, playerId, playerNames) {
             if (item && item.type === 'game') queuedGames += 1;
             continue;
         }
-        if (item.type === 'team') {
-            // The team, and the note of who and what was removed from it
-            // (store/teamMerge.js).
-            const found = [item.data, item.changes?.removed]
-                .map(record => stripPlayerFromTeamRecord(record, playerId, playerNames));
-            if (found.includes(true)) scrubbed += 1;
-        } else if (item.type === 'event' && stripPlayerFromEventRecord(item.data, playerId)) {
+        if (stripPlayerFromUpload(item, playerId, playerNames)) {
             scrubbed += 1;
         } else if (item.type === 'game') {
             queuedGames += 1;
@@ -248,22 +297,38 @@ export function dropFromEntityMap(map, matches) {
 }
 
 /**
- * Filter the quarantined dead-letter list.
+ * Clean the list of uploads that were set aside (`syncDeadLetter`).
  *
- * Each entry is a whole payload the client failed to sync — for an erased
- * player or team that is a full roster snapshot, complete with names, sitting
- * in localStorage after the coach was told the record was destroyed. It is
- * never retried, so dropping it costs nothing.
+ * Each entry is a whole payload the client failed to sync, and it is never
+ * sent again: the server, which takes erased players out of whatever it is
+ * sent, never sees it. Left alone it would sit in localStorage, names and
+ * all, until the device is signed out, after the coach was told the record
+ * was destroyed.
  *
- * @param {Array} entries
- * @param {{playerId?: string, teamId?: string, gameIds?: string[]}} target
- * @returns {{entries: Array, dropped: number}}
+ * An upload of the erased player, or of anything of the erased team, is
+ * dropped: there is nothing else in it. A set-aside team or event that only
+ * *lists* an erased player is cleaned and kept. What else it holds is a
+ * coach's work that never reached the server; a sign-out counts it and asks
+ * before erasing it, and a copy of it is kept then (auth/deviceData.js,
+ * auth/signOutBackup.js). Nothing of that is the erased player's.
+ *
+ * A set-aside game is left as it is, as a queued one is (see the top of this
+ * file).
+ *
+ * @param {Array} entries - Not mutated; team and event payloads inside the
+ *   returned entries are (they are the same objects).
+ * @param {{playerId?: string, playerNames?: string|string[], teamId?: string,
+ *          gameIds?: string[]}} target
+ * @returns {{entries: Array, dropped: number, scrubbed: number}}
+ *   `dropped`: entries removed outright. `scrubbed`: team and event entries
+ *   that listed the erased player and no longer do.
  */
 export function purgeDeadLetter(entries, target = {}) {
     const list = Array.isArray(entries) ? entries : [];
-    const { playerId, teamId } = target;
+    const { playerId, playerNames, teamId } = target;
     const gameIdSet = new Set(target.gameIds || []);
     let dropped = 0;
+    let scrubbed = 0;
 
     const kept = list.filter(entry => {
         if (!entry) return true;
@@ -279,5 +344,11 @@ export function purgeDeadLetter(entries, target = {}) {
         return true;
     });
 
-    return { entries: kept, dropped };
+    if (playerId) {
+        for (const entry of kept) {
+            if (stripPlayerFromUpload(entry, playerId, playerNames)) scrubbed += 1;
+        }
+    }
+
+    return { entries: kept, dropped, scrubbed };
 }

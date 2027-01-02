@@ -29,6 +29,7 @@ import {
 
 const ALICE = 'Alice-7f3a';
 const BOB = 'Bob-1c2d';
+const NORA = 'Nora-5e6f';
 
 /** A team shaped like the real serialized payload (store/storage.js serializeTeam). */
 function team(overrides = {}) {
@@ -47,6 +48,31 @@ function team(overrides = {}) {
             { name: 'D', players: ['Alice', 'Bob'] },
         ],
         ...overrides,
+    };
+}
+
+/**
+ * A tournament event as it is queued (store/storage.js serializeTournamentEvent):
+ * its people are under `roster`, as a list of IDs, a table of settings by
+ * player ID, and the records of the pickup players.
+ */
+function tournamentEvent(roster = {}) {
+    return {
+        id: 'Regionals-9k2m',
+        name: 'Regionals',
+        teamId: 'Riverside-aa11',
+        status: 'open',
+        defaults: { alternateGenderRatio: 'No', alternateGenderPulls: false, playersPerSide: 7 },
+        roster: {
+            playerIds: [ALICE, BOB],
+            pickupPlayers: [{ id: NORA, name: 'Nora', gender: 'FMP', number: '12' }],
+            overrides: { [ALICE]: { position: 'handler' }, [BOB]: { defaultLine: 'D' } },
+            ...roster,
+        },
+        gameIds: ['g-1'],
+        phases: ['Day 1'],
+        createdAt: '2026-12-01T10:00:00.000Z',
+        updatedAt: '2026-12-01T10:00:00.000Z',
     };
 }
 
@@ -101,16 +127,76 @@ test('survives malformed teams instead of throwing mid-cleanup', () => {
 
 // ── stripPlayerFromEventRecord ──────────────────────────────────────────
 
-test('strips the player from an event roster and its per-event overrides', () => {
-    const event = {
-        id: 'Regionals-99',
-        teamId: 'Riverside-aa11',
-        playerIds: [ALICE, BOB],
-        playerOverrides: { [ALICE]: { position: 'handler' }, [BOB]: { position: 'cutter' } },
-    };
+test('strips the player from an event roster and from the settings filed under their ID', () => {
+    const event = tournamentEvent();
+    assert.equal(stripPlayerFromEventRecord(event, ALICE, 'Alice'), true);
+
+    assert.deepEqual(event.roster.playerIds, [BOB]);
+    assert.deepEqual(Object.keys(event.roster.overrides), [BOB]);
+    // Nobody else's entry is touched, and neither is the rest of the event.
+    assert.deepEqual(event.roster.pickupPlayers.map(p => p.id), [NORA]);
+    assert.deepEqual(event.gameIds, ['g-1']);
+    assert.doesNotMatch(JSON.stringify(event), /Alice/);
+});
+
+test('strips a pickup player, whose record is in the event itself', () => {
+    const event = tournamentEvent();
+    assert.equal(stripPlayerFromEventRecord(event, NORA, 'Nora'), true);
+
+    assert.deepEqual(event.roster.pickupPlayers, []);
+    assert.deepEqual(event.roster.playerIds, [ALICE, BOB]);
+    assert.doesNotMatch(JSON.stringify(event), /Nora/);
+});
+
+test('a pickup record with an ID goes by the ID, one without goes by the name', () => {
+    // Another Alice came as a pickup player. Her record has its own ID, so
+    // erasing the Alice of the team does not take her.
+    const event = tournamentEvent({
+        pickupPlayers: [
+            { id: 'Alice-0b0b', name: 'Alice', gender: 'FMP', number: '4' },
+            { name: 'Alice', gender: 'FMP', number: '9' },
+            { name: 'Nora', gender: 'FMP', number: '12' },
+        ],
+    });
+    assert.equal(stripPlayerFromEventRecord(event, ALICE, ['Alice', 'Ali']), true);
+
+    assert.deepEqual(event.roster.pickupPlayers, [
+        { id: 'Alice-0b0b', name: 'Alice', gender: 'FMP', number: '4' },
+        { name: 'Nora', gender: 'FMP', number: '12' },
+    ]);
+});
+
+test('a name never takes an entry out of the list of IDs', () => {
+    // A player whose ID is spelled like the erased player's name is somebody else.
+    const event = tournamentEvent({ playerIds: ['Alice', BOB], overrides: { Alice: { position: 'cutter' } } });
+    assert.equal(stripPlayerFromEventRecord(event, ALICE, 'Alice'), false);
+    assert.deepEqual(event.roster.playerIds, ['Alice', BOB]);
+    assert.deepEqual(Object.keys(event.roster.overrides), ['Alice']);
+});
+
+test('finds the settings in a table without a prototype, as the app keeps them', () => {
+    const overrides = Object.create(null);
+    overrides[ALICE] = { position: 'handler' };
+    const event = tournamentEvent({ overrides });
     assert.equal(stripPlayerFromEventRecord(event, ALICE), true);
-    assert.deepEqual(event.playerIds, [BOB]);
-    assert.deepEqual(Object.keys(event.playerOverrides), [BOB]);
+    assert.deepEqual(Object.keys(event.roster.overrides), []);
+});
+
+test('leaves an event that never had the player untouched, and reports no change', () => {
+    const event = tournamentEvent({ playerIds: [BOB], overrides: {} });
+    const before = JSON.stringify(event);
+    assert.equal(stripPlayerFromEventRecord(event, ALICE, 'Alice'), false);
+    assert.equal(JSON.stringify(event), before);
+});
+
+test('survives malformed events instead of throwing mid-cleanup', () => {
+    assert.equal(stripPlayerFromEventRecord(null, ALICE), false);
+    assert.equal(stripPlayerFromEventRecord({}, ALICE), false);
+    assert.equal(stripPlayerFromEventRecord({ roster: null }, ALICE), false);
+    assert.equal(stripPlayerFromEventRecord({ roster: 'everyone' }, ALICE), false);
+    assert.equal(stripPlayerFromEventRecord(
+        { roster: { playerIds: 'all', pickupPlayers: [null, 'Alice'], overrides: [] } }, ALICE, 'Alice'), false);
+    assert.equal(stripPlayerFromEventRecord(tournamentEvent(), ''), false);
 });
 
 // ── purgePlayerFromQueue ────────────────────────────────────────────────
@@ -129,7 +215,7 @@ test('drops the erased player own queued write — the re-POST that would 410', 
 test('scrubs the player out of queued team and event payloads without dropping them', () => {
     const queue = [
         { type: 'team', action: 'update', id: 'Riverside-aa11', data: team() },
-        { type: 'event', action: 'update', id: 'Regionals-99', data: { playerIds: [ALICE, BOB] } },
+        { type: 'event', action: 'update', id: 'Regionals-9k2m', data: tournamentEvent() },
     ];
     const result = purgePlayerFromQueue(queue, ALICE, 'Alice');
 
@@ -138,7 +224,8 @@ test('scrubs the player out of queued team and event payloads without dropping t
     assert.equal(result.dropped, 0);
     assert.equal(result.scrubbed, 2);
     assert.deepEqual(result.queue[0].data.playerIds, [BOB]);
-    assert.deepEqual(result.queue[1].data.playerIds, [BOB]);
+    assert.deepEqual(result.queue[1].data.roster.playerIds, [BOB]);
+    assert.deepEqual(Object.keys(result.queue[1].data.roster.overrides), [BOB]);
     // And the name is genuinely gone from the payload that stays on the device.
     assert.equal(JSON.stringify(result.queue).includes('Alice'), false);
 });
@@ -243,6 +330,47 @@ test('drops quarantined payloads for the erased player', () => {
 
     assert.equal(result.dropped, 1);
     assert.equal(JSON.stringify(result.entries).includes('Alice'), false);
+});
+
+test('cleans the erased player out of a set-aside team or event, and keeps the upload', () => {
+    // Never sent again, so the server never cleans these: without this they
+    // list the player until the device is signed out.
+    const entries = [
+        { type: 'team', id: 'Riverside-aa11', data: team(), retryCount: 5,
+          changes: { fields: [], removed: { playerIds: [ALICE], lines: [] } } },
+        { type: 'event', id: 'Regionals-9k2m', data: tournamentEvent(), retryCount: 5 },
+        { type: 'player', id: BOB, data: { name: 'Bob' }, retryCount: 5 },
+    ];
+    const result = purgeDeadLetter(entries, { playerId: ALICE, playerNames: ['Alice'] });
+
+    // Still three: what else each upload holds is work that never reached the
+    // server, and a sign-out still asks about it.
+    assert.equal(result.dropped, 0);
+    assert.equal(result.scrubbed, 2);
+    assert.deepEqual(result.entries.map(e => e.id), ['Riverside-aa11', 'Regionals-9k2m', BOB]);
+    assert.deepEqual(result.entries[0].data.playerIds, [BOB]);
+    assert.deepEqual(result.entries[0].changes.removed.playerIds, []);
+    assert.deepEqual(result.entries[1].data.roster.playerIds, [BOB]);
+    assert.doesNotMatch(JSON.stringify(result.entries), /Alice/);
+});
+
+test('reports nothing cleaned when no set-aside upload lists the player', () => {
+    const entries = [
+        { type: 'team', id: 'Riverside-aa11', data: team({ playerIds: [BOB], teamRoster: [], lines: [] }) },
+        { type: 'event', id: 'Regionals-9k2m', data: tournamentEvent({ playerIds: [BOB], overrides: {} }) },
+    ];
+    const result = purgeDeadLetter(entries, { playerId: ALICE, playerNames: ['Alice'] });
+    assert.equal(result.dropped, 0);
+    assert.equal(result.scrubbed, 0);
+});
+
+test('leaves a set-aside game as it is', () => {
+    // As in the queue: a game that did not reach the server is not rewritten here.
+    const game = { type: 'game', id: 'g-1', data: { teamId: 'Riverside-aa11', rosterSnapshot: { players: [{ id: ALICE, name: 'Alice' }] } } };
+    const result = purgeDeadLetter([game], { playerId: ALICE, playerNames: ['Alice'] });
+    assert.equal(result.dropped, 0);
+    assert.equal(result.scrubbed, 0);
+    assert.deepEqual(result.entries, [game]);
 });
 
 test('drops quarantined payloads for the erased team, its games and its events', () => {
